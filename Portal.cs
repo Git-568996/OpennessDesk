@@ -27,6 +27,18 @@ namespace OpennessDesk
         private static IEnumerable<DeviceItem> Items(DeviceItem item) =>
             new[] { item }.Concat(item.DeviceItems.SelectMany(Items));
 
+        private static Device[] ProjectDevices(Project p) =>
+            p.Devices.Concat(p.DeviceGroups.SelectMany(Devices))
+                .Concat(p.UngroupedDevicesGroup.Devices).Distinct().ToArray();
+
+        // Discovery and subsequent operations must resolve exactly the same PLC software objects.
+        private static IEnumerable<(DeviceItem Item, PlcSoftware Plc)> Controllers(IEnumerable<Device> devices)
+        {
+            foreach (var item in devices.SelectMany(d => d.DeviceItems).SelectMany(Items))
+                if (item.GetService<SoftwareContainer>()?.Software is PlcSoftware plc)
+                    yield return (item, plc);
+        }
+
         private static IEnumerable<PlcBlock> Blocks(PlcBlockGroup group) =>
             group.Blocks.Concat(group.Groups.SelectMany(Blocks));
 
@@ -36,11 +48,8 @@ namespace OpennessDesk
         private Portal(Project p, Policy policy)
         {
             project = p;
-            devices = p.Devices.Concat(p.DeviceGroups.SelectMany(Devices))
-                .Concat(p.UngroupedDevicesGroup.Devices).Distinct().ToArray();
-            var plcs = devices.SelectMany(d => d.DeviceItems).SelectMany(Items)
-                .Select(item => new { Item = item, Plc = item.GetService<SoftwareContainer>()?.Software as PlcSoftware })
-                .Where(item => item.Plc != null && item.Plc.Name == policy.PlcName).ToArray();
+            devices = ProjectDevices(p);
+            var plcs = Controllers(devices).Where(item => item.Plc.Name == policy.PlcName).ToArray();
             if (plcs.Length != 1 || (policy.CpuType.Length > 0 && plcs[0].Item.TypeIdentifier != policy.CpuType))
                 throw new InvalidOperationException("PLC 软件名不存在、不唯一或 CPU 型号不匹配。");
             sw = plcs[0].Plc;
@@ -317,26 +326,53 @@ namespace OpennessDesk
             return endpoint.Pid;
         }
 
+        internal static PlcInfo[] ListPlcs(string path)
+        {
+            void Check() => Policy.RequireProjectFile(path);
+            Check();
+            PlcInfo[] result = null;
+            WithProject(path, false, "plcs", Check, (project, access) =>
+            {
+                Check();
+                // Retain duplicate names so the picker can flag ambiguous targets. No TIA object escapes the session.
+                result = Controllers(ProjectDevices(project))
+                    .Select(c => new PlcInfo(c.Plc.Name, c.Item.TypeIdentifier))
+                    .OrderBy(c => c.Name, StringComparer.Ordinal).ToArray();
+            });
+            Check();
+            return result;
+        }
+
         internal static NetworkResult Execute(Request request, Policy p, Imports inputs, Action check, Action<string> authorize)
         {
             p.RequireProject();
             NetworkResult result = null;
-            var endpoint = Endpoint.Select(Endpoint.List(), p.Project, request.Field);
+            WithProject(p.Project, request.Field, request.Command, check, (original, access) =>
+            {
+                var portal = new Portal(original, p);
+                check();
+                if (request.Command == "adapters") result = Field.Adapters(portal.cpu);
+                else if (request.Command == "search")
+                {
+                    portal.Offline(true);
+                    result = Field.Search(portal.cpu, request.SearchCard(p), check);
+                }
+                else portal.Run(request, p, inputs, access, check, authorize);
+            });
+            return result;
+        }
+
+        private static void WithProject(string path, bool requireUi, string command, Action check,
+            Action<Project, ExclusiveAccess> work)
+        {
+            var endpoint = Endpoint.Select(Endpoint.List(), path, requireUi);
             void Work(TiaPortal tia, Project original)
             {
-                using (var access = tia.ExclusiveAccess("OpennessDesk " + request.Command))
+                using (var access = tia.ExclusiveAccess("OpennessDesk " + command))
                 {
-                    if (!Paths.Same(original.Path.FullName, p.Project)) throw new IOException("工程路径变化。");
+                    if (!Paths.Same(original.Path.FullName, path)) throw new IOException("工程路径变化。");
                     Console.WriteLine(original.Path.FullName);
-                    var portal = new Portal(original, p);
-                    check();
-                    if (request.Command == "adapters") result = Field.Adapters(portal.cpu);
-                    else if (request.Command == "search")
-                    {
-                        portal.Offline(true);
-                        result = Field.Search(portal.cpu, p, check);
-                    }
-                    else portal.Run(request, p, inputs, access, check, authorize);
+                    work(original, access);
                 }
             }
 
@@ -346,16 +382,15 @@ namespace OpennessDesk
                 Console.WriteLine("Attach PID " + endpoint.Pid);
                 endpoint.WithAttached(Work);
                 Console.WriteLine("Detached. Original TIA verified PID=" + endpoint.Pid);
-                return result;
+                return;
             }
             Console.WriteLine("Open offline in private TIA");
             using (var owned = new TiaPortal(TiaPortalMode.WithoutUserInterface))
             {
-                var original = owned.Projects.Open(new FileInfo(p.Project));
+                var original = owned.Projects.Open(new FileInfo(path));
                 try { Work(owned, original); }
                 finally { original.Close(); }
             }
-            return result;
         }
     }
 }

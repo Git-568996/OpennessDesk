@@ -18,7 +18,7 @@ $exe = Join-Path $build $binary
 $tests = Join-Path $stage 'OfflineTests.exe'
 $engineFiles = 'Paths.cs','Policy.cs','Field.cs','PlcPassword.cs','Portal.cs','Imports.cs','Snapshot.cs','EngineAssembly.cs'
 $engineSources = $engineFiles | ForEach-Object { Join-Path $PSScriptRoot $_ }
-$appSources = 'Bootstrap','Program','Panel','NetworkPanel','LogView','Guide','Updates','Version' |
+$appSources = 'Bootstrap','Program','Panel','Appearance','ProjectPanel','NetworkPanel','LogView','Guide','Updates','Version' |
     ForEach-Object { Join-Path $PSScriptRoot "$_.cs" }
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
 

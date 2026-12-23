@@ -73,20 +73,6 @@ namespace OpennessDesk
             }
         }
 
-        private static string TrustStatus()
-        {
-            try
-            {
-                switch (Trust())
-                {
-                    case "MATCH": return "博图允许列表已匹配当前程序";
-                    case "NOT_FOUND": return "尚未检测到博图长期授权";
-                    default: return "博图授权记录与当前程序不完全匹配";
-                }
-            }
-            catch (Exception) { return "无法读取博图允许列表，请使用连接按钮验证"; }
-        }
-
         private static string AuthorizePortal()
         {
             using (var job = new Mutex(true, @"Local\OpennessDesk.Job", out bool created))
@@ -99,7 +85,7 @@ namespace OpennessDesk
                     active.RequireProject();
                     int pid = Portal.AttachOnly(active.Project);
                     Paths.Log("connect", "attached and released " + pid);
-                    return "已断开 Openness 连接，原博图实例及工程仍在（PID " + pid + "）。" + TrustStatus() + "。";
+                    return "连接测试成功，已自动断开。博图和工程仍保持打开。";
                 }
                 catch (Exception ex)
                 {
@@ -130,34 +116,45 @@ namespace OpennessDesk
                         return false;
                     p = new Policy();
                 }
-                return Panel.Edit(p, AuthorizePortal, TrustStatus, draft => {
+                return Panel.Edit(p, AuthorizePortal, Trust, draft => {
                     draft.Save();
                     draft.Revision = Policy.Read().Revision;
-                    Paths.Log("settings", "saved " + Path.GetFileName(draft.Project) + " / " + draft.PlcName + "  " +
+                    Paths.Log("settings", "saved " + Path.GetFileName(draft.Project) + " / 默认 " + draft.PlcName +
+                        "  共享权限 PLC  " + string.Join("、", draft.Plcs.Select(x => x.Name)) + "  " +
                         string.Join("  ", Policy.Actions.Select(op => op.Title + "=" + draft.Modes[op.Key])));
-                }, args.ElementAtOrDefault(1) ?? "", args.ElementAtOrDefault(2) ?? "", Query);
+                }, args.ElementAtOrDefault(1) ?? "", args.ElementAtOrDefault(2) ?? "", Query, ListPlcs);
             }
         }
 
-        private static NetworkResult Query(string command, string revision)
+        // Invoked only by an explicit project selection or refresh in the settings panel.
+        // The draft path has no CLI grants. Never use it for status, network access or writes.
+        private static PlcInfo[] ListPlcs(string path) =>
+            WithJob("plcs", () => {
+                Paths.Log("plcs", "confirmed " + path);
+                return Portal.ListPlcs(path);
+            }, items => $"   读取到 {items.Length} 台 PLC");
+
+        private static NetworkResult Query(Request req, string revision)
         {
-            if (command != "adapters" && command != "search") throw new ArgumentException("不支持该查询。");
-            return RunJob(new Request(new[] { command }), revision);
+            if (!req.Discovery) throw new ArgumentException("不支持该查询。");
+            return RunJob(req, revision);
         }
 
-        private static NetworkResult RunJob(Request req, string revision = null)
+        private static NetworkResult RunJob(Request req, string revision = null) =>
+            WithJob(req.Command, () => Execute(req, revision), result => result == null ? "" : req.Command == "search"
+                ? $"   发现 {result.Stations.Length} 个可访问设备" : $"   {result.Cards.Length} 个 PN/IE 接口");
+
+        private static T WithJob<T>(string command, Func<T> run, Func<T, string> summary)
         {
             Paths.CheckInstalled();
             using (var job = new Mutex(true, @"Local\OpennessDesk.Job", out bool created))
             {
                 if (!created) throw new InvalidOperationException("已有工程操作在进行，未排队，请核实进度。");
-                Paths.Log(req.Command, "requested");
+                Paths.Log(command, "requested");
                 try
                 {
-                    var result = Execute(req, revision);
-                    string count = result == null ? "" : req.Command == "search"
-                        ? $"   发现 {result.Stations.Length} 个可访问设备" : $"   {result.Cards.Length} 个 PN/IE 接口";
-                    Paths.Log(req.Command, "completed" + count);
+                    var result = run();
+                    Paths.Log(command, "completed" + summary(result));
                     return result;
                 }
                 catch (Exception e)
@@ -165,7 +162,7 @@ namespace OpennessDesk
                     bool denied = e is UnauthorizedAccessException;
                     string reason = denied || e is InvalidDataException || e is InvalidOperationException
                         ? e.Message : e.GetType().Name;
-                    try { Paths.Log(req.Command, (denied ? "denied " : "aborted ") + reason); }
+                    try { Paths.Log(command, (denied ? "denied " : "aborted ") + reason); }
                     catch (Exception logError) { Console.Error.WriteLine("未能追加操作记录。" + logError.Message); }
                     throw;
                 }
@@ -177,27 +174,31 @@ namespace OpennessDesk
             Policy p = Policy.Read();
             if (revision != null && p.Revision != revision)
                 throw new UnauthorizedAccessException("权限已发生变化，请重新打开面板并核对设置。");
+            if (req.PlcName != null) p = p.ForPlc(req.PlcName);
             bool ask = req.NeedsConfirmation(p, DateTime.UtcNow.Ticks);
             p.RequireProject();
             var inputs = req.Sources.Length == 0 ? null : Imports.Load(req.Sources, p.Sources());
             string summary = p.Project + "\r\n" + p.PlcName + "   " + p.CpuType + "\r\n" +
                 (req.Download && p.PasswordBlob.Length > 0 ? "如目标请求安全密码验证，将使用本机已保存的 PLC 访问密码。\r\n" : "") +
-                (req.Command == "search" ? $"仅在 PN/IE  {p.Adapter}  #{p.Number} 搜索。会向该网络发送发现请求。\r\n" :
-                    req.Field ? "目标  " + p.Target + "\r\n" : "") +
+                (req.Command == "search" ? $"仅在 PN/IE  {req.SearchCard(p)} 搜索。\r\n" :
+                    req.VerifyTarget ? "目标  " + p.Target + "\r\n" : "") +
+                (req.Download ? "下载前将通过指定网卡核对目标 IP 和 MAC，未唯一匹配则中止。\r\n" : "") +
                 (req.Command == "adapters" ? "读取本机 PN/IE 网卡和工程 CPU 型号，不搜索网络。" :
+                    req.Command == "probe" ? "在指定网卡核对目标 IP 和 MAC。" :
                     string.Join("\r\n", req.Required.Select(op => op.Title + "    " + op.Detail))) +
                 (inputs == null ? "" : "\r\n" + inputs.Summary);
             Action check = () => req.Recheck(p);
             void Authorize(string context)
             {
                 string details = summary + context;
-                if (ask && !Panel.Confirm(req.Command == "adapters" ? "读取网卡" : req.Required[0].Title, details, req.Field))
+                if (ask && !Panel.Confirm(req.Required[0].Title, details, req.Field))
                     throw new UnauthorizedAccessException("已取消本次请求。");
                 check();
                 Paths.Log(req.Command, (ask ? "confirmed " : "allowed ") + details);
             }
             // For download the approval belongs to the project held under TIA exclusive access.
-            if (!req.Download) Authorize("");
+            if (req.Required.Length == 0) Paths.Log(req.Command, summary);
+            else if (!req.Download) Authorize("");
             return Portal.Execute(req, p, inputs, check, Authorize);
         }
 
@@ -218,10 +219,14 @@ namespace OpennessDesk
                 if (cmd == "help" || cmd == "--help")
                 {
                     Console.WriteLine("OpennessDesk " + Version + "  ·  V21\n--version | settings | setup [工程.ap21 [源目录]] | doctor | permissions | guide | inspect <输入...>");
-                    Console.WriteLine("adapters              列出本机 PN/IE 网卡及工程 CPU 型号，使用读取工程权限");
+                    Console.WriteLine("以下命令可在命令名后加 --plc <名称> 指定一台已保存的 PLC，省略时使用默认 PLC。");
+                    Console.WriteLine("adapters              列出本机 PN/IE 网卡及工程 CPU 型号，无需工具授权");
+                    Console.WriteLine("search                在指定 PLC 已保存的网卡上搜索可访问设备，无需工具授权");
+                    Console.WriteLine("probe                 核对指定 PLC 的 IP 和 MAC，无需工具授权。下载前始终强制核对");
                     foreach (var op in Policy.Actions)
                         Console.WriteLine("{0,-21} {1}   {2}", op.Key == "stop" || op.Key == "start" ? "  --" + op.Key : op.Key,
                             op.Title, op.Detail);
+                    Console.WriteLine("三种下载均需工程归档权限，提交前自动核对目标，无需预先执行 search 或 probe。");
                     Console.WriteLine("输入  类型:相对路径[:组名]   支持 scl、udt、block、type、tags 或 ua:相对路径.xml:接口名。");
                     return 0;
                 }
@@ -242,7 +247,15 @@ namespace OpennessDesk
                 {
                     Paths.CheckInstalled();
                     var p = Policy.Read();
-                    Console.WriteLine("Project=" + p.Project + "\nPLC=" + p.PlcName + "  " + p.CpuType + "\nTarget=" + p.Target);
+                    Console.WriteLine("Project=" + p.Project);
+                    if (p.Project.Length > 0)
+                    {
+                        Console.WriteLine("PLC=" + p.PlcName + "  " + p.CpuType + "\nTarget=" + p.Target);
+                        Console.WriteLine("共享权限 PLC（* 默认）");
+                        foreach (var plc in p.Plcs)
+                            Console.WriteLine((plc.Name == p.PlcName ? "* " : "  ") + plc.Name + "  " + plc.CpuType + "  " + plc.InterfaceText +
+                                (plc.IP.Length == 0 ? "  未绑定现场地址" : "  " + plc.IP + "  " + plc.Mac));
+                    }
                     foreach (var op in Policy.Actions)
                         Console.WriteLine("{0,-21} {1,-6}  {2}", op.Key, p.Effective(op, DateTime.UtcNow.Ticks), op.Title);
                     if (p.Until != 0) Console.WriteLine("Field expiry " + new DateTime(p.Until, DateTimeKind.Utc).ToLocalTime().ToString("s"));

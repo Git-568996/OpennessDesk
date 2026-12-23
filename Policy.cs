@@ -22,6 +22,25 @@ namespace OpennessDesk
         }
     }
 
+    internal sealed class PlcInfo
+    {
+        internal string Name, CpuType;
+        internal string Adapter = "", IP = "", Mac = "", PasswordBlob = "";
+        internal int Number = 1;
+        internal string InterfaceText => Adapter.Length == 0 ? "未选网卡" : $"{Adapter}    #{Number}";
+        internal bool HasTarget => Adapter.Length > 0 && IP.Length > 0 && Mac.Length > 0 &&
+            !string.IsNullOrWhiteSpace(CpuType);
+
+        internal PlcInfo(string name, string cpuType)
+        {
+            Name = name;
+            CpuType = cpuType;
+        }
+
+        internal PlcInfo Copy() => (PlcInfo)MemberwiseClone();
+        public override string ToString() => Name;
+    }
+
     internal sealed class Policy
     {
         internal static readonly Operation[] Actions = {
@@ -31,8 +50,6 @@ namespace OpennessDesk
             new Operation("trial", "副本试编", "从归档还原，按清单导入并编译副本"),
             new Operation("compile", "编译原工程", "编译 PLC 软件并保存，先归档"),
             new Operation("apply", "写回原工程", "副本验证后导入、编译、保存并归档"),
-            new Operation("search", "搜索 PLC", "只读搜索已选 PN/IE 网卡上的可访问设备", true),
-            new Operation("probe", "核对设备", "在指定网卡核对目标 IP 和 MAC", true),
             new Operation("download-changes", "软件增量下载", "更新有变化的程序，可能立即影响运行", true),
             new Operation("download-software", "完整软件下载", "下载全部软件，可能改变数据及输出", true),
             new Operation("download-all", "硬件和软件下载", "更改设备组态与全部软件", true),
@@ -41,13 +58,61 @@ namespace OpennessDesk
         };
 
         internal Dictionary<string, Mode> Modes = Actions.ToDictionary(a => a.Key, a => a.Field ? Mode.Deny : Mode.Ask);
-        internal string Project = "", SourceRoot = "", PlcName = "Main", CpuType = "";
-        internal string IP = "", Mac = "", Adapter = "";
-        internal string PasswordBlob = "";
-        internal int Number = 1;
+        internal string Project = "", SourceRoot = "";
+        internal PlcInfo[] Plcs { get; private set; } = Array.Empty<PlcInfo>();
+        private PlcInfo selected;
+        internal string PlcName => selected?.Name ?? "";
+        internal string CpuType => selected?.CpuType ?? "";
+        internal string IP { get => selected?.IP ?? ""; set => selected.IP = value; }
+        internal string Mac { get => selected?.Mac ?? ""; set => selected.Mac = value; }
+        internal string PasswordBlob { get => selected?.PasswordBlob ?? ""; set => selected.PasswordBlob = value; }
+        internal string Adapter { get => selected?.Adapter ?? ""; set => selected.Adapter = value; }
+        internal int Number { get => selected?.Number ?? 1; set => selected.Number = value; }
         internal long Until;
         internal string Revision = "default";
         internal string Target => $"{IP}   {Mac}   PN/IE  {Adapter}  #{Number}";
+        internal bool HasTarget => selected?.HasTarget == true;
+
+        private static bool InvalidField(string value) =>
+            value == null || value.Length > 255 || value.Any(char.IsControl);
+
+        internal static void ValidateCard(string name, int number)
+        {
+            if (InvalidField(name) || name.Length == 0 || name != name.Trim() || number < 0)
+                throw new InvalidDataException("请在“现场 PLC”中为所选 PLC 选择有效的 PN/IE 网卡。");
+        }
+
+        internal static void CheckNames(PlcInfo[] items)
+        {
+            if (items.Length == 0) throw new InvalidDataException("工程中未找到 PLC 软件。");
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var plc in items)
+            {
+                if (string.IsNullOrWhiteSpace(plc.Name) || InvalidField(plc.Name) || InvalidField(plc.CpuType))
+                    throw new InvalidDataException("工程中的 PLC 软件名称或 CPU 型号无效。");
+                if (!names.Add(plc.Name))
+                    throw new InvalidDataException("工程中有重名的 PLC 软件，请先在博图中区分名称。" + plc.Name);
+            }
+        }
+
+        internal void SetPlcs(PlcInfo[] items, string defaultName)
+        {
+            CheckNames(items);
+            int index = Array.FindIndex(items, item => item.Name == defaultName);
+            if (index < 0) throw new InvalidDataException("请选择工程中的默认 PLC。");
+            Plcs = items;
+            selected = items[index];
+        }
+
+        // This view selects a single address and credential. Grants and expiry belong to the project.
+        internal Policy ForPlc(string name)
+        {
+            int index = Array.FindIndex(Plcs, item => item.Name == name);
+            if (index < 0) throw new UnauthorizedAccessException("该 PLC 不在已保存的授权清单中。请刷新 PLC 并核对设置。");
+            var view = (Policy)MemberwiseClone();
+            view.selected = Plcs[index];
+            return view;
+        }
 
         internal static string NormalizeMac(string value) =>
             (value ?? "").Replace(":", "").Replace("-", "").Replace(".", "").ToUpperInvariant();
@@ -56,12 +121,25 @@ namespace OpennessDesk
             Regex.IsMatch(path, @"^[A-Za-z]:\\") && path.IndexOf(':', 2) == -1 &&
             path == Path.GetFullPath(path) && path == path.Trim();
 
+        private static void CheckProjectPath(string path)
+        {
+            if (InvalidField(path) || !LocalPath(path) ||
+                !".ap21".Equals(Path.GetExtension(path), StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("请选择本地 TIA V21 工程（.ap21）。");
+        }
+
+        internal static void RequireProjectFile(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) throw new InvalidDataException("请在项目设置中选择工程并保存。");
+            CheckProjectPath(path);
+            if (!File.Exists(path)) throw new FileNotFoundException("未找到所选的本地工程。", path);
+            Paths.RejectLink(path);
+        }
+
         internal void RequireProject()
         {
             Validate();
-            if (Project.Length == 0) throw new InvalidDataException("请在项目设置中选择工程并保存。");
-            if (!File.Exists(Project)) throw new FileNotFoundException("未找到已绑定的本地工程。", Project);
-            Paths.RejectLink(Project);
+            RequireProjectFile(Project);
         }
 
         internal DirectoryInfo Sources()
@@ -76,23 +154,33 @@ namespace OpennessDesk
         {
             if (Modes.Count != Actions.Length || Actions.Any(a => !Modes.ContainsKey(a.Key) ||
                     !Enum.IsDefined(typeof(Mode), Modes[a.Key])) || Until < 0 || Until > DateTime.MaxValue.Ticks ||
-                Number < 0 || new[] { IP, Mac, Adapter, Project, SourceRoot, PlcName, CpuType }.Any(v => v == null || v.Length > 255 || v.Any(char.IsControl)))
+                InvalidField(Project) || InvalidField(SourceRoot))
                 throw new InvalidDataException("权限配置无效。");
-            if (Project.Length > 0 && (!LocalPath(Project) ||
-                !".ap21".Equals(Path.GetExtension(Project), StringComparison.OrdinalIgnoreCase)))
-                throw new InvalidDataException("请选择本地 TIA V21 工程（.ap21）。");
+            if (Project.Length > 0) CheckProjectPath(Project);
             if (SourceRoot.Length > 0 && (!LocalPath(SourceRoot) || Path.GetPathRoot(SourceRoot) == SourceRoot))
                 throw new InvalidDataException("请选择专用的本地源文件目录。");
-            if (string.IsNullOrWhiteSpace(PlcName)) throw new InvalidDataException("请填写 PLC 软件名称。");
-            if (!Actions.Any(a => a.Field && Modes[a.Key] != Mode.Deny)) return;
+            if (Project.Length > 0 || Plcs.Length > 0) CheckNames(Plcs);
+            var addresses = new HashSet<string>();
+            var macs = new HashSet<string>();
+            bool field = Actions.Any(a => a.Field && Modes[a.Key] != Mode.Deny);
+            foreach (var plc in Plcs)
+            {
+                if (plc.Adapter != "" || plc.Number < 0) ValidateCard(plc.Adapter, plc.Number);
+                if (InvalidField(plc.IP) || InvalidField(plc.Mac) || plc.PasswordBlob == null || plc.PasswordBlob.Any(char.IsControl))
+                    throw new InvalidDataException("PLC 目标配置无效。");
+                if (plc.IP.Length == 0 && plc.Mac.Length == 0 && plc.PasswordBlob.Length == 0) continue;
+                ValidateAddress(plc.IP, plc.Mac);
+                if (plc.PasswordBlob.Length != 0 && !plc.HasTarget)
+                    throw new InvalidDataException("请核对 " + plc.Name + " 的工程 CPU 型号并为其选择 PN/IE 网卡。");
+                if (!addresses.Add(plc.IP) || !macs.Add(NormalizeMac(plc.Mac)))
+                    throw new InvalidDataException("多台 PLC 不能绑定相同的 IP 或 MAC。请核对 " + plc.Name);
+            }
+            if (!field) return;
             if (Project.Length == 0) throw new InvalidDataException("现场操作需要指定工程。");
-            if (string.IsNullOrWhiteSpace(Adapter) || Adapter != Adapter.Trim())
-                throw new InvalidDataException("请到“现场 PLC”刷新并选择 PN/IE 网卡。");
-            // Search can run before a controller has been selected. Every other field grant needs a target.
-            if (!Actions.Any(a => a.Field && a.Key != "search" && Modes[a.Key] != Mode.Deny)) return;
-            if (string.IsNullOrWhiteSpace(CpuType))
-                throw new InvalidDataException("核对设备或下载需要指定 CPU TypeIdentifier。");
-            ValidateAddress(IP, Mac);
+            // Other PLCs may have manually entered addresses and no interface yet.
+            // Only a complete binding can be used for a probe or download.
+            if (!Plcs.Any(plc => plc.HasTarget))
+                throw new InvalidDataException("请先为需要下载的 PLC 绑定 CPU 型号、网卡、IP 和 MAC。");
         }
 
         internal static void ValidateAddress(string ip, string mac)
@@ -114,6 +202,7 @@ namespace OpennessDesk
         }
 
         // No command line policy setter. A changed binary or relocated installation cannot inherit grants.
+        private const string Format = "OpennessDesk/4";
         private static string Settings => Path.Combine(Paths.Home, "permissions.bin");
         private static byte[] Entropy => Encoding.UTF8.GetBytes("OpennessDesk/v1\n" + Paths.Exe + "\n" +
             Paths.Hash(Paths.Exe) + "\n" + File.GetLastWriteTimeUtc(Paths.Exe).Ticks);
@@ -122,24 +211,34 @@ namespace OpennessDesk
         {
             Validate();
             return Encoding.UTF8.GetBytes(string.Join("\n", new[] {
-                Project, SourceRoot, PlcName, CpuType, IP, Mac, Adapter, Number.ToString(CultureInfo.InvariantCulture), Until.ToString(CultureInfo.InvariantCulture)
-            }.Concat(Actions.Select(a => a.Key + "=" + Modes[a.Key])).Concat(new[] { PasswordBlob })));
+                Format, Project, SourceRoot, PlcName, Until.ToString(CultureInfo.InvariantCulture)
+            }.Concat(Actions.Select(a => a.Key + "=" + Modes[a.Key]))
+             .Concat(Plcs.SelectMany(plc => new[] { plc.Name, plc.CpuType, plc.Adapter,
+                 plc.Number.ToString(CultureInfo.InvariantCulture), plc.IP, plc.Mac, plc.PasswordBlob }))));
         }
 
         internal static Policy Decode(byte[] data)
         {
             var lines = Encoding.UTF8.GetString(data).Split('\n');
-            if (lines.Length != 10 + Actions.Length) throw new InvalidDataException("权限文件格式不匹配。");
-            var p = new Policy { Project = lines[0], SourceRoot = lines[1], PlcName = lines[2], CpuType = lines[3],
-                IP = lines[4], Mac = lines[5], Adapter = lines[6],
-                Number = int.Parse(lines[7], CultureInfo.InvariantCulture),
-                Until = long.Parse(lines[8], CultureInfo.InvariantCulture), PasswordBlob = lines[lines.Length - 1] };
+            const int header = 5, perPlc = 7;
+            int offset = header + Actions.Length;
+            if (lines[0] != Format || lines.Length <= offset || (lines.Length - offset) % perPlc != 0)
+                throw new InvalidDataException("权限文件格式不匹配。");
+            var p = new Policy { Project = lines[1], SourceRoot = lines[2],
+                Until = long.Parse(lines[4], CultureInfo.InvariantCulture) };
             for (int i = 0; i < Actions.Length; i++)
             {
-                var entry = lines[i + 9].Split('=');
+                var entry = lines[i + header].Split('=');
                 if (entry.Length != 2 || entry[0] != Actions[i].Key) throw new InvalidDataException("权限项不匹配。");
                 p.Modes[entry[0]] = (Mode)Enum.Parse(typeof(Mode), entry[1]);
             }
+            var plcs = new List<PlcInfo>();
+            for (int i = offset; i < lines.Length; i += perPlc)
+                plcs.Add(new PlcInfo(lines[i], lines[i + 1]) {
+                    Adapter = lines[i + 2], Number = int.Parse(lines[i + 3], CultureInfo.InvariantCulture),
+                    IP = lines[i + 4], Mac = lines[i + 5], PasswordBlob = lines[i + 6]
+                });
+            p.SetPlcs(plcs.ToArray(), lines[3]);
             p.Validate();
             return p;
         }
@@ -169,23 +268,38 @@ namespace OpennessDesk
 
     internal sealed class Request
     {
-        internal readonly string Command;
+        internal readonly string Command, PlcName;
         internal readonly Operation[] Required;
         internal readonly string[] Sources;
         internal readonly bool Field, Download;
+        private readonly NetworkCard selectedCard;
+        internal bool Discovery => Command == "adapters" || Command == "search";
+        internal bool VerifyTarget => Download || Command == "probe";
         internal bool Includes(string name) => Required.Any(op => op.Key == name);
 
-        internal Request(string[] args)
+        internal Request(string[] args, NetworkCard card = null)
         {
             Command = args.FirstOrDefault();
-            string permission = Command == "adapters" ? "status" : Command;
-            var task = Policy.Actions.SingleOrDefault(a => a.Key == permission);
-            if (task == null || Command == "stop" || Command == "start")
+            var task = Policy.Actions.SingleOrDefault(a => a.Key == Command);
+            if ((!Discovery && Command != "probe" && task == null) || Command == "stop" || Command == "start")
                 throw new ArgumentException("无效命令。使用 help 查看支持的命令，启停仅限下载过程。");
-            Field = task.Field;
+            if (card != null && Command != "search") throw new ArgumentException("仅搜索可临时选择网卡。");
+            selectedCard = card;
+            // Network reads still require the open TIA UI session, even without a permission entry.
+            Field = Command == "search" || Command == "probe" || task?.Field == true;
             Download = Command.StartsWith("download-", StringComparison.Ordinal);
-            var keys = new List<string> { permission };
+            var keys = new List<string>();
+            if (task != null) keys.Add(Command);
             var rest = args.Skip(1).ToArray();
+            if (rest.FirstOrDefault() == "--plc")
+            {
+                PlcName = rest.ElementAtOrDefault(1);
+                if (string.IsNullOrWhiteSpace(PlcName) || PlcName.StartsWith("--", StringComparison.Ordinal) ||
+                    PlcName.Any(char.IsControl))
+                    throw new ArgumentException("请在 --plc 后指定一台 PLC 的完整名称。");
+                rest = rest.Skip(2).ToArray();
+            }
+            if (rest.Contains("--plc")) throw new ArgumentException("--plc 只能在命令之后指定一次。");
             Sources = new string[0];
             if (Command == "trial" || Command == "apply")
             {
@@ -200,7 +314,6 @@ namespace OpennessDesk
                         throw new ArgumentException("仅支持可选的 --stop 和 --start，各限一次。");
                     keys.Add(option.Substring(2));
                 }
-                keys.Add("probe");
             }
             else if (rest.Length != 0) throw new ArgumentException("该命令不接受附加参数。");
 
@@ -209,9 +322,28 @@ namespace OpennessDesk
             Required = keys.Select(k => Policy.Actions.Single(a => a.Key == k)).ToArray();
         }
 
+        // A selection made in the panel is scoped to this search. CLI searches use the saved PLC interface.
+        internal NetworkCard SearchCard(Policy policy)
+        {
+            if (Command != "search") throw new InvalidOperationException("当前操作不是搜索。");
+            var card = selectedCard ?? new NetworkCard(policy.Adapter, policy.Number);
+            Policy.ValidateCard(card.Name, card.Number);
+            return card;
+        }
+
         internal bool NeedsConfirmation(Policy policy, long now)
         {
             policy.Validate();
+            if (PlcName != null && PlcName != policy.PlcName)
+                throw new UnauthorizedAccessException("请求与当前 PLC 不匹配。");
+            if (Discovery)
+            {
+                if (policy.Project.Length == 0) throw new InvalidDataException("请在项目设置中选择工程并保存。");
+                if (Command == "search") SearchCard(policy);
+                return false;
+            }
+            if (VerifyTarget && (policy.Project.Length == 0 || !policy.HasTarget))
+                throw new UnauthorizedAccessException("请先为 " + policy.PlcName + " 绑定 CPU 型号、网卡、IP 和 MAC。");
             bool confirm = false;
             foreach (var action in Required)
             {
@@ -228,7 +360,7 @@ namespace OpennessDesk
             Policy active = Policy.Read();
             if (active.Revision != approved.Revision)
                 throw new UnauthorizedAccessException("操作期间权限已变更，已阻止后续步骤。");
-            NeedsConfirmation(active, DateTime.UtcNow.Ticks);
+            NeedsConfirmation(active.ForPlc(approved.PlcName), DateTime.UtcNow.Ticks);
         }
     }
 }

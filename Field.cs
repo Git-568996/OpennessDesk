@@ -88,9 +88,9 @@ namespace OpennessDesk
             return new NetworkResult { Cards = cards, CpuType = cpu.TypeIdentifier };
         }
 
-        internal static NetworkResult Search(DeviceItem cpu, Policy policy, Action check)
+        internal static NetworkResult Search(DeviceItem cpu, NetworkCard card, Action check)
         {
-            var matches = Interfaces(cpu).Where(n => n.Name == policy.Adapter && n.Number == policy.Number).ToArray();
+            var matches = Interfaces(cpu).Where(n => card.Matches(n.Name, n.Number)).ToArray();
             if (matches.Length != 1)
                 throw new InvalidOperationException("选定的网卡不存在或不唯一。请刷新网卡并重新选择。");
             check();
@@ -126,7 +126,7 @@ namespace OpennessDesk
 
         internal static void Run(DeviceItem cpu, Request request, Policy policy, Action check)
         {
-            if (!request.Includes("probe")) throw new UnauthorizedAccessException("缺少核对设备权限。");
+            if (!request.VerifyTarget) throw new UnauthorizedAccessException("仅设备核对和下载命令可访问指定目标。");
             var provider = cpu.GetService<DownloadProvider>() ?? throw new InvalidOperationException("无下载服务。");
             var config = provider.Configuration;
             var mode = config.Modes.Find("PN/IE") ?? throw new InvalidOperationException("缺少 PN/IE。");

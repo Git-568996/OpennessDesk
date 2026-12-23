@@ -14,6 +14,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+using static OpennessDesk.Appearance;
 
 namespace OpennessDesk
 {
@@ -248,11 +249,12 @@ namespace OpennessDesk
 
         internal static void Add(TabControl tabs)
         {
-            var accent = Color.FromArgb(0, 99, 125);
-            var warning = Color.FromArgb(157, 58, 21);
-            var page = new TabPage("版本更新") { BackColor = Color.White, AutoScroll = true, Padding = new Padding(16, 12, 16, 12) };
-            var layout = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1 };
-            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            var accent = Accent;
+            var warning = Warning;
+            var page = new TabPage("版本更新") { BackColor = Canvas, ForeColor = Ink, AutoScroll = true };
+            var layout = Card();
+            layout.Padding = new Padding(22, 20, 22, 20);
+            page.AutoScrollMinSize = new Size(440, 0);
             page.Controls.Add(layout);
             Label Note(string text, Color color)
             {
@@ -260,17 +262,16 @@ namespace OpennessDesk
                 layout.Controls.Add(label);
                 return label;
             }
-            var title = Note("OpennessDesk    ·    当前版本 v" + Current.ToString(3), accent);
-            title.Font = new Font("Microsoft YaHei UI", 12, FontStyle.Bold);
-            Note("手动检查 GitHub 稳定版    ·    " + Repo + "    ·    仅在点击时联网", page.ForeColor);
-            var controls = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Margin = Padding.Empty };
+            var title = Note("OpennessDesk    ·    当前版本 v" + Current.ToString(3), Ink);
+            title.Font = new Font(Body.FontFamily, 12, FontStyle.Bold);
+            Note("手动检查 GitHub 稳定版    ·    " + Repo + "    ·    仅在点击时联网", Muted);
+            var controls = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0, 10, 0, 12) };
             layout.Controls.Add(controls);
             Button AddButton(string caption, bool enabled)
             {
-                var button = new Button {
-                    Text = caption, AutoSize = true, Enabled = enabled, FlatStyle = FlatStyle.Flat, ForeColor = accent,
-                    Margin = new Padding(0, 4, 10, 8), Padding = new Padding(8, 3, 8, 3)
-                };
+                var button = Command(caption, enabled ? accent : (Color?)null);
+                button.Enabled = enabled;
+                button.Margin = new Padding(0, 0, 10, 0);
                 controls.Controls.Add(button);
                 return button;
             }
@@ -281,12 +282,14 @@ namespace OpennessDesk
             var status = Note("尚未检查。工具只接受带有 GitHub SHA-256 摘要的新版发布文件。", accent);
             var info = new TextBox {
                 Dock = DockStyle.Top, Multiline = true, ReadOnly = true, WordWrap = true, Height = 74,
-                BackColor = Color.FromArgb(241, 247, 249), BorderStyle = BorderStyle.FixedSingle, ScrollBars = ScrollBars.Vertical,
+                ForeColor = Ink, ScrollBars = ScrollBars.Vertical,
                 Text = "发布文件    " + Asset + "\r\n安装目录    " + Paths.Home
             };
-            layout.Controls.Add(info);
-            Note("安装后程序将重启。新版需重新核对博图允许列表和应用权限。更新不会自动授予任何权限。", warning);
-            Note("旧程序将备份到安装目录。需要回退时请退出所有实例，将相应版本的 .bak 文件恢复为 OpennessDesk.exe。", page.ForeColor);
+            var infoFrame = Inset(info);
+            infoFrame.Margin = new Padding(0, 8, 0, 14);
+            layout.Controls.Add(infoFrame);
+            layout.Controls.Add(Notice("安装后程序将重启。新版需重新核对博图允许列表和应用权限。更新不会自动授予任何权限。"));
+            Note("旧程序将备份到安装目录。需要回退时请退出所有实例，将相应版本的 .bak 文件恢复为 OpennessDesk.exe。", Muted);
 
             Release offered = null;
             byte[] verified = null;

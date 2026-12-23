@@ -3,6 +3,7 @@ using System.Drawing;
 using System.Linq;
 using System.Text;
 using System.Windows.Forms;
+using static OpennessDesk.Appearance;
 
 namespace OpennessDesk
 {
@@ -24,7 +25,14 @@ namespace OpennessDesk
             try
             {
                 var p = Policy.Read();
-                b.AppendLine(p.Project.Length == 0 ? "尚未绑定工程，先请操作者在面板中选择工程并保存。" : "指定工程  " + p.Project + "  /  " + p.PlcName);
+                if (p.Project.Length == 0)
+                    b.AppendLine("尚未绑定工程，先请操作者在面板中选择工程和默认 PLC 并保存。");
+                else
+                {
+                    b.AppendLine("指定工程  " + p.Project);
+                    b.AppendLine("默认 PLC  " + p.PlcName);
+                    b.AppendLine("共用以下权限的 PLC  " + string.Join("、", p.Plcs.Select(x => x.Name)));
+                }
                 if (p.SourceRoot.Length > 0) b.AppendLine("输入根目录  " + p.SourceRoot);
                 foreach (var mode in new[] { Mode.Allow, Mode.Ask, Mode.Deny })
                 {
@@ -43,14 +51,16 @@ namespace OpennessDesk
             b.AppendLine("遇到 Ask，等待我本人在桌面确认。遇到拒绝、超时或授权过期，停止对应任务并报告原因，不替我点击、不换工具。若需要首次授权，请我打开面板，点击“连接博图并请求授权”。");
             b.AppendLine();
             b.AppendLine("命令说明");
+            b.AppendLine("每条工程命令只选一台 PLC。省略 --plc 时使用默认项。可在命令名后加 --plc <名称> 临时指定已保存的目标，例如 status --plc Sub。名称区分大小写。请按本次任务核对目标，不能因共享权限就操作其他 PLC。");
             b.AppendLine("status 读取工程状态和本机网卡。export 导出块、类型、变量表、I/O 和 UA 接口，按 manifest.tsv 区分成功和缺失。archive 创建新归档。");
-            b.AppendLine("adapters 使用读取工程权限，只列出工程 CPU 型号和博图 PN/IE 网卡。search 是现场搜索，须用户明确交办，使用已保存的指定网卡并要求独立搜索权限。结果可能包括其他设备，不能直接当作下载目标。");
+            b.AppendLine("adapters、search 和 probe 无需 OpennessDesk 授权或逐次确认，仍受 Windows 和博图的访问限制。adapters 只列出工程 CPU 型号和博图 PN/IE 网卡。");
+            b.AppendLine("仅在用户明确交办搜索时运行 search。请保持已保存工程在博图界面中打开且离线。每台 PLC 单独保存网卡名称和序号，search --plc Sub 只搜索 Sub 已保存的网卡。结果可能包括其他设备，不能直接当作下载目标。");
             b.AppendLine("PLC 访问密码只能由操作者在本机面板中设置。不要在对话、命令行或日志中索取、输出或传递密码。");
             b.AppendLine("inspect 检查输入清单，不连接博图。输入用 kind:相对路径[:已有组名]，支持 scl、udt、block、type、tags，UA 接口用 ua:相对路径.xml:接口名。示例仅检查文件。");
             b.AppendLine("& \"" + Paths.Installed + "\" inspect scl:examples/Echo.scl");
             b.AppendLine("trial 可不带输入或带相同格式的清单，只对归档副本导入和复编。compile 编译并保存原工程。apply 必须有清单，会自动先试编副本，再写回原工程。按依赖顺序列出文件，检查名称和哈希。");
-            b.AppendLine("trial、compile 和下载依赖 archive，apply 同时依赖 trial、compile 和 archive。现场任务还需用户打开正确工程并在面板绑定目标。probe 会访问指定网络核对目标。");
-            b.AppendLine("只有我的任务明确涉及现场时才可执行相应动作。download-changes 为软件增量，download-software 为全部软件，download-all 为硬件及软件。下载同时需要 probe 和 archive。");
+            b.AppendLine("trial、compile 和下载依赖 archive，apply 同时依赖 trial、compile 和 archive。现场任务还需用户打开正确工程。probe 会访问现场网络核对目标。单独核对和下载都要求所选 PLC 已绑定 CPU 型号、网卡、IP 和 MAC。");
+            b.AppendLine("只有我的任务明确涉及现场时才可执行相应动作。download-changes 为软件增量，download-software 为全部软件，download-all 为硬件及软件。每次提交下载前都会自动核对现场目标，无需预先运行 search 或 probe。核对失败时不会提交下载。");
             b.AppendLine("--stop 和 --start 仅是下载参数，须在任务范围内分别获准。没有独立启停命令，不使用 Web API。不要自动扩大下载范围，不自动处理清空数据、未知证书等额外要求。");
             b.AppendLine("报告退出码、归档及导出路径、编译错误和警告。下载结果、回调选择和实际 CPU 状态要分开描述。结果不确定时停止，核实现场后再决定是否重试。");
             return b.ToString();
@@ -61,22 +71,23 @@ namespace OpennessDesk
             using (var form = new Form {
                 Text = "OpennessDesk  ·  AI 使用说明", Icon = owner.Icon, Font = owner.Font,
                 StartPosition = FormStartPosition.CenterParent, ClientSize = new Size(800, 605),
-                MinimumSize = new Size(540, 365), BackColor = Color.White, Padding = new Padding(16)
+                MinimumSize = new Size(540, 365), BackColor = Canvas, ForeColor = Ink, Padding = new Padding(22, 18, 22, 16)
             })
             {
                 var box = new TextBox {
                     Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
-                    ForeColor = Color.FromArgb(29, 48, 67), BackColor = Color.FromArgb(245, 249, 250),
-                    Text = Text(), WordWrap = true, BorderStyle = BorderStyle.FixedSingle
+                    ForeColor = Ink, Text = Text(), WordWrap = true
                 };
-                var note = new Label { Text = "可粘贴到 AI 对话。内容包含本机路径和已保存权限，不含设备地址和登录凭据。",
-                    Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, 10) };
+                var title = new Label { Text = "AI 使用说明", Font = Heading, Dock = DockStyle.Top,
+                    AutoSize = true, Padding = new Padding(0, 0, 0, 6) };
+                var note = new Label { Text = "可粘贴到 AI 对话。内容包含本机路径、PLC 名称和已保存权限，不含设备地址和登录凭据。",
+                    ForeColor = Muted, Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, 14) };
                 var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true,
                     FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 10, 0, 0) };
-                var copy = new Button { Text = "复制 AI 引导词", Width = 154, Height = 36, BackColor = Color.FromArgb(0, 99, 125),
-                    ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
-                var close = new Button { Text = "关闭", Width = 92, Height = 36, DialogResult = DialogResult.Cancel };
-                var feedback = new Label { AutoSize = true, Padding = new Padding(0, 9, 12, 0) };
+                var copy = Command("复制 AI 引导词", Accent);
+                var close = Command("关闭");
+                close.DialogResult = DialogResult.Cancel;
+                var feedback = new Label { AutoSize = true, ForeColor = Muted, Padding = new Padding(0, 9, 12, 0) };
                 copy.Click += (s, e) => {
                     try
                     {
@@ -87,7 +98,7 @@ namespace OpennessDesk
                     catch (Exception) { feedback.Text = "剪贴板正忙，请稍后重试"; }
                 };
                 footer.Controls.AddRange(new Control[] { copy, close, feedback });
-                form.Controls.AddRange(new Control[] { box, note, footer });
+                form.Controls.AddRange(new Control[] { Inset(box, true), note, title, footer });
                 form.CancelButton = close;
                 form.Shown += (s, e) => { box.Select(0, 0); copy.Focus(); };
                 form.ShowDialog(owner);

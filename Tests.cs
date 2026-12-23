@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using Siemens.Engineering.Download;
 using Siemens.Engineering;
 using Endpoint = OpennessDesk.Portal.Endpoint;
@@ -30,11 +31,12 @@ namespace OpennessDesk
 
         private static void CheckPasswordBinding(DirectoryInfo directory)
         {
-            var p = new Policy { Project = Path.Combine(directory.FullName, "Example.ap21"), Adapter = "Example",
-                CpuType = "Example CPU", IP = "192.0.2.25", Mac = "02-00-00-00-00-25" };
+            var p = new Policy { Project = Path.Combine(directory.FullName, "Example.ap21") };
+            p.SetPlcs(new[] { new PlcInfo("Main", "Example CPU") {
+                Adapter = "Example", IP = "192.0.2.25", Mac = "02-00-00-00-00-25" } }, "Main");
             string sample = Guid.NewGuid().ToString("N");
             p.PasswordBlob = PlcPassword.Seal(p, sample);
-            Check(!System.Text.Encoding.UTF8.GetString(p.Encode()).Contains(sample), "no clear password");
+            Check(!Encoding.UTF8.GetString(p.Encode()).Contains(sample), "no clear password");
             var submit = typeof(PlcPassword).GetMethod("Submit",
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
                 .MakeGenericMethod(typeof(Tests));
@@ -51,12 +53,8 @@ namespace OpennessDesk
                 Check(!Send(pwd, false) && sent == 0, "insecure channel refused");
                 Check(Send(pwd, true) && !Send(pwd, true) && sent == 1, "one response per challenge");
             }
-            foreach (var change in new Action<Policy>[] { x => x.Project += ".ap21", x => x.PlcName += "2",
-                x => x.CpuType += "2", x => x.IP = "192.0.2.32", x => x.Mac = "02-00-00-00-00-33",
-                x => x.Adapter += "2", x => x.Number++ })
+            void RejectReuse(Policy other)
             {
-                var other = Policy.Decode(p.Encode());
-                change(other);
                 Check(!PlcPassword.SameTarget(p, other), "target change clears password");
                 using (var pwd = new PlcPassword(other, p.PasswordBlob))
                 {
@@ -65,7 +63,32 @@ namespace OpennessDesk
                         (ex.InnerException is System.Security.Cryptography.CryptographicException) { checks++; }
                 }
             }
+            foreach (var change in new Action<Policy>[] { x => x.Project += ".ap21", x => x.Plcs[0].Name += "2",
+                x => x.Plcs[0].CpuType += "2", x => x.IP = "192.0.2.32", x => x.Mac = "02-00-00-00-00-33",
+                x => x.Adapter += "2", x => x.Number++ })
+            {
+                var other = Policy.Decode(p.Encode());
+                change(other);
+                RejectReuse(other);
+            }
+            var pair = new Policy { Project = p.Project };
+            pair.SetPlcs(new[] { p.Plcs.Single().Copy(), new PlcInfo("Sub", p.CpuType) }, p.PlcName);
+            var sub = pair.ForPlc("Sub");
+            sub.Adapter = p.Adapter;
+            sub.Number = 2;
+            sub.IP = "192.0.2.26";
+            sub.Mac = "02-00-00-00-00-26";
+            RejectReuse(sub);
             Check(sent == 1, "no credential reuse across targets");
+            sub.PasswordBlob = PlcPassword.Seal(sub, Guid.NewGuid().ToString("N"));
+            var restored = Policy.Decode(pair.Encode());
+            var second = restored.ForPlc("Sub");
+            Check(restored.PasswordBlob == p.PasswordBlob && second.PasswordBlob == sub.PasswordBlob &&
+                second.PasswordBlob != restored.PasswordBlob, "separate encrypted credentials survive reload");
+            foreach (var target in new[] { restored, second })
+                using (var pwd = new PlcPassword(target, target.PasswordBlob))
+                    Check(Send(pwd, true), "restored credential opens on its own PLC");
+            Check(sent == 3, "one callback for each restored PLC");
         }
 
         private static void CheckPathsAndTrust(DirectoryInfo root)
@@ -111,7 +134,8 @@ namespace OpennessDesk
 
         private static void CheckTargets()
         {
-            var p = new Policy { IP = "192.0.2.42", Mac = "02:00:00:00:00:42" };
+            var p = new Policy();
+            p.SetPlcs(new[] { new PlcInfo("Main", "CPU") { IP = "192.0.2.42", Mac = "02:00:00:00:00:42" } }, "Main");
             var ok = new KeyValuePair<string, string>(p.IP, "02-00-00-00-00-42");
             var wrongIp = new KeyValuePair<string, string>("192.0.2.99", p.Mac);
             var wrongMac = new KeyValuePair<string, string>(p.IP, "02:00:00:00:00:99");
@@ -134,61 +158,167 @@ namespace OpennessDesk
 
         private static void CheckDiscovery(string project)
         {
-            var p = new Policy { Project = project, PlcName = "ExampleController" };
+            var p = new Policy { Project = project };
+            p.SetPlcs(new[] { new PlcInfo("ExampleController", "") }, "ExampleController");
             var adapters = Parse("adapters");
             var search = Parse("search");
-            Check(adapters.Command == "adapters" && !adapters.Field && !adapters.Download &&
-                adapters.Required.Length == 1 && adapters.Includes("status"), "local adapter listing");
-            Check(search.Field && !search.Download && search.Required.Length == 1 &&
-                search.Includes("search"), "standalone search");
-            Check(adapters.NeedsConfirmation(p, 0), "adapter listing asks by default");
-            p.Modes["status"] = Mode.Allow;
-            Check(!adapters.NeedsConfirmation(p, 0), "status allows adapter listing");
-            Reject<UnauthorizedAccessException>(() => search.NeedsConfirmation(p, 0), "status does not grant search");
+            var probe = Parse("probe");
+            Check(!adapters.Field && !adapters.Download && !adapters.VerifyTarget, "local adapter listing");
+            Check(search.Field && !search.Download && !search.VerifyTarget, "search without a bound device");
+            Check(probe.Field && !probe.Download && probe.VerifyTarget, "standalone target verification");
+            foreach (var request in new[] { adapters, search, probe })
+            {
+                Check(request.Required.Length == 0 && !p.Modes.ContainsKey(request.Command) &&
+                    !Policy.Actions.Any(a => a.Key == request.Command), "no discovery permission " + request.Command);
+            }
+            Check(!adapters.NeedsConfirmation(p, 0), "adapter listing independent of status confirmation");
             p.Modes["status"] = Mode.Deny;
-            p.Modes["search"] = Mode.Ask;
-            Reject<InvalidDataException>(p.Validate, "search needs selected adapter");
+            Check(!adapters.NeedsConfirmation(p, 0), "adapter listing independent of status denial");
+            Reject<InvalidDataException>(() => search.NeedsConfirmation(p, 0), "search needs selected adapter");
+            var card = new NetworkCard("Draft", 4);
+            foreach (var command in new[] { "adapters", "status", "probe", "download-changes", "download-software", "download-all" })
+                Reject<ArgumentException>(() => new Request(new[] { command }, card), "no adapter override for " + command);
             p.Adapter = "TEST"; p.Number = -1;
             Reject<InvalidDataException>(p.Validate, "invalid adapter number");
-            p.Number = 2; p.Project = "";
-            Reject<InvalidDataException>(p.Validate, "search needs a project");
-            p.Project = project; p.PlcName = " ";
+            p.Number = 2;
+            foreach (var invalid in new[] { new NetworkCard("", 1), new NetworkCard("Draft", -1) })
+                Reject<InvalidDataException>(() => new Request(new[] { "search" }, invalid).NeedsConfirmation(p, 0),
+                    "invalid temporary card cannot fall back to the saved adapter");
+            p.Plcs[0].Name = " ";
             Reject<InvalidDataException>(p.Validate, "search needs a PLC name");
-            p.PlcName = "ExampleController";
-            Check(search.NeedsConfirmation(p, 0), "ask before choosing a target");
-            p.Modes["search"] = Mode.Allow; p.Until = 100;
+            p.Plcs[0].Name = "ExampleController";
+            p.Until = 100;
             var loaded = Policy.Decode(p.Encode());
-            Check(loaded.Adapter == p.Adapter && loaded.Number == p.Number && !search.NeedsConfirmation(loaded, 99),
+            Check(search.SearchCard(loaded).Matches("TEST", 2) && !search.NeedsConfirmation(loaded, 99),
                 "search by interface without IP, MAC or CPU type");
-            Reject<UnauthorizedAccessException>(() => search.NeedsConfirmation(loaded, 100), "search expired");
-            foreach (var cmd in new[] { "adapters", "probe", "download-changes", "download-software", "download-all" })
-                Reject<UnauthorizedAccessException>(() => Parse(cmd).NeedsConfirmation(loaded, 99), "search does not grant " + cmd);
-            foreach (var op in Policy.Actions.Where(a => a.Field && a.Key != "search"))
+            foreach (var op in Policy.Actions.Where(a => a.Field))
             {
                 loaded.Modes[op.Key] = Mode.Ask;
                 Reject<InvalidDataException>(loaded.Validate, "target required for " + op.Key);
                 loaded.Modes[op.Key] = Mode.Deny;
             }
-            loaded.Modes["probe"] = Mode.Allow;
-            loaded.CpuType = "OrderNumber:EXAMPLE/V1.0";
-            Reject<InvalidDataException>(loaded.Validate, "probe needs an address");
             loaded.IP = "192.0.2.42";
             Reject<InvalidDataException>(loaded.Validate, "probe needs a MAC");
             loaded.Mac = "02:00:00:00:00:42";
-            loaded.Modes["search"] = Mode.Deny;
-            Check(!Parse("probe").NeedsConfirmation(loaded, 99), "target verification independent of search");
-            Reject<UnauthorizedAccessException>(() => search.NeedsConfirmation(loaded, 99), "probe does not grant search");
+            Reject<UnauthorizedAccessException>(() => probe.NeedsConfirmation(loaded, 99), "probe needs a CPU type");
+            loaded.Plcs[0].CpuType = "OrderNumber:EXAMPLE/V1.0";
+            loaded.Adapter = "";
+            Reject<UnauthorizedAccessException>(() => probe.NeedsConfirmation(loaded, 99), "probe needs a saved adapter");
+            loaded.Adapter = "TEST";
+            loaded.Project = "";
+            Reject<UnauthorizedAccessException>(() => probe.NeedsConfirmation(loaded, 99), "probe needs a saved project");
+            foreach (var request in new[] { adapters, search })
+                Reject<InvalidDataException>(() => request.NeedsConfirmation(loaded, 99), "project required for " + request.Command);
+            loaded.Project = project;
+            Check(!probe.NeedsConfirmation(loaded, 99), "bound target can be verified with all field grants denied");
+            foreach (var cmd in new[] { "status", "download-changes", "download-software", "download-all" })
+                Reject<UnauthorizedAccessException>(() => Parse(cmd).NeedsConfirmation(loaded, 99), "discovery does not grant " + cmd);
+            loaded.Modes["download-all"] = Mode.Allow;
+            Check(!search.NeedsConfirmation(loaded, 100) && !adapters.NeedsConfirmation(loaded, 100) &&
+                !probe.NeedsConfirmation(loaded, 100), "discovery and verification unaffected by field expiry");
+        }
+
+        private static void CheckPlcs(string project)
+        {
+            var plcs = new[] { new PlcInfo("Main", "CPU1"), new PlcInfo("Sub", "CPU2") };
+            var initial = new Policy { Project = project };
+            Policy.RequireProjectFile(project);
+            Check(initial.Plcs.Length == 0 && initial.PlcName == "", "no implicit Main PLC before discovery");
+            Reject<InvalidDataException>(initial.Validate, "project path alone is not a binding");
+            Reject<UnauthorizedAccessException>(() => initial.ForPlc("Main"), "no grants before discovery");
+            Reject<InvalidDataException>(() => new Policy().SetPlcs(new PlcInfo[0], "Main"), "empty PLC list");
+            Reject<InvalidDataException>(() => new Policy().SetPlcs(new[] { plcs[0], new PlcInfo("Main", "CPU2") },
+                "Main"), "ambiguous PLC name");
+            Reject<InvalidDataException>(() => new Policy().SetPlcs(plcs, "Other"), "invalid default PLC");
+            var p = new Policy { Project = project, Until = 100 };
+            p.SetPlcs(plcs, "Sub");
+            p.Adapter = "Example";
+            p.Number = 2;
+            Check(Parse("status").PlcName == null && p.PlcName == "Sub" && p.CpuType == "CPU2", "default PLC");
+            var status = Parse("status", "--plc", "Main");
+            var main = p.ForPlc(status.PlcName);
+            Check(main.PlcName == "Main" && main.CpuType == "CPU1" && p.PlcName == "Sub", "request-local selection");
+            Reject<UnauthorizedAccessException>(() => p.ForPlc("main"), "PLC name is case-sensitive");
+            Reject<UnauthorizedAccessException>(() => p.ForPlc("Other"), "unapproved PLC");
+            Reject<UnauthorizedAccessException>(() => status.NeedsConfirmation(p, 0), "explicit selection cannot fall back");
+            var search = Parse("search", "--plc", "Main");
+            Check(!Parse("adapters", "--plc", "Main").NeedsConfirmation(main, 0), "list adapters for a second PLC");
+            Reject<InvalidDataException>(() => search.NeedsConfirmation(main, 0), "cannot borrow default adapter");
+            var preview = new Request(new[] { "search", "--plc", "Main" }, new NetworkCard("Draft", 4));
+            Reject<UnauthorizedAccessException>(() => preview.NeedsConfirmation(p, 0), "draft adapter still requires the selected PLC");
+            Check(!preview.NeedsConfirmation(main, 0) && preview.SearchCard(main).Matches("Draft", 4) &&
+                main.Adapter.Length == 0 && p.Adapter == "Example" && p.Number == 2, "unsaved search without rebinding");
+            var apply = Parse("apply", "--plc", "Main", "scl:examples/Echo.scl");
+            Check(apply.PlcName == "Main" && apply.Sources.Single() == "scl:examples/Echo.scl" &&
+                apply.Includes("trial") && apply.Includes("compile"), "PLC selector is not an import input");
+            foreach (var text in new[] { "status --plc", "status --plc Main --plc Sub", "download-all --plc --stop",
+                "download-all --stop --plc Main", "apply --plc Main", "trial scl:examples/Echo.scl --plc Sub" })
+                Reject<ArgumentException>(() => Parse(text.Split(' ')), text);
+
+            main.Modes["status"] = Mode.Allow;
+            Check(!status.NeedsConfirmation(main, 0) && !Parse("status").NeedsConfirmation(p, 0),
+                "offline permission shared before binding addresses");
+            p.IP = "192.0.2.42";
+            p.Mac = "02:00:00:00:00:42";
+            Check(!Parse("probe").NeedsConfirmation(p, 0), "bound default PLC");
+            Check(!status.NeedsConfirmation(main, 0), "unbound PLC still supports offline work");
+            Reject<UnauthorizedAccessException>(() => Parse("probe", "--plc", "Main").NeedsConfirmation(main, 0),
+                "no implicit use of default target");
+            p.Modes["archive"] = p.Modes["stop"] = Mode.Allow;
+            foreach (var key in new[] { "download-changes", "download-software", "download-all" })
+            {
+                p.Modes[key] = Mode.Allow;
+                var download = Parse(key, "--plc", "Main", "--stop");
+                Check(download.PlcName == "Main" && download.Includes("stop") && download.VerifyTarget &&
+                    download.Includes("archive"), "explicit PLC preserves download dependencies");
+                Reject<UnauthorizedAccessException>(() => download.NeedsConfirmation(main, 0),
+                    "unbound PLC cannot use shared " + key);
+            }
+            main.Adapter = p.Adapter;
+            main.Number = p.Number;
+            main.IP = p.IP;
+            main.Mac = "02:00:00:00:00:41";
+            Reject<InvalidDataException>(p.Validate, "duplicate IP across PLCs");
+            main.IP = "192.0.2.41";
+            main.Mac = "02-00-00-00-00-42";
+            Reject<InvalidDataException>(p.Validate, "duplicate normalized MAC across PLCs");
+            main.Mac = "02:00:00:00:00:41";
+            Check(!search.NeedsConfirmation(main, 0), "two PLCs can share an adapter");
+            main.Adapter = "";
+            var manual = Policy.Decode(p.Encode());
+            Check(manual.ForPlc("Main").IP == main.IP && !manual.ForPlc("Main").HasTarget && manual.HasTarget,
+                "a manual address can be saved independently of the other PLC's adapter and grants");
+            foreach (string command in new[] { "probe", "download-changes", "download-software", "download-all" })
+                Reject<UnauthorizedAccessException>(() => Parse(command, "--plc", "Main").NeedsConfirmation(manual.ForPlc("Main"), 0),
+                    "no fallback to another adapter for " + command);
+            Check(!Parse("download-all").NeedsConfirmation(manual, 0), "ready target still usable");
+            main.Adapter = "Other";
+            main.Number = 3;
+            var restored = Policy.Decode(p.Encode());
+            var selected = restored.ForPlc("Main");
+            Check(restored.Plcs.Length == 2 && restored.PlcName == "Sub" && restored.IP == p.IP &&
+                selected.IP == main.IP && selected.Mac == main.Mac && selected.CpuType == "CPU1",
+                "multiple targets retain default and addresses");
+            Check(preview.SearchCard(selected).Matches("Draft", 4) && search.SearchCard(selected).Matches("Other", 3) &&
+                Parse("search").SearchCard(restored).Matches("Example", 2), "panel search cannot redirect saved requests");
+            var request = Parse("download-all", "--plc", "Main", "--stop");
+            Check(!request.NeedsConfirmation(selected, 99), "shared grants apply to bound second PLC");
+            Reject<UnauthorizedAccessException>(() => request.NeedsConfirmation(selected, 100), "shared expiry");
+            restored.Modes["stop"] = Mode.Deny;
+            Reject<UnauthorizedAccessException>(() => request.NeedsConfirmation(selected, 99), "shared revocation");
         }
 
         private static void CheckPermissions(DirectoryInfo root)
         {
             var p = new Policy {
                 Project = Path.Combine(root.FullName, "Example.ap21"),
-                SourceRoot = root.FullName, PlcName = "ExampleController", CpuType = "OrderNumber:EXAMPLE/V1.0"
+                SourceRoot = root.FullName
             };
+            p.SetPlcs(new[] { new PlcInfo("ExampleController", "OrderNumber:EXAMPLE/V1.0") }, "ExampleController");
             File.WriteAllText(p.Project, "Offline test placeholder");
             p.RequireProject();
             CheckDiscovery(p.Project);
+            CheckPlcs(p.Project);
             Check(p.Sources().FullName == root.FullName, "bound local source");
             Reject<InvalidDataException>(() => new Policy().RequireProject(), "unbound project");
             Reject<InvalidDataException>(() => new Policy { Project = @"..\other.ap21" }.Validate(), "relative project");
@@ -203,14 +333,22 @@ namespace OpennessDesk
             Check(!status.NeedsConfirmation(p, 0), "allow");
             p.Modes["status"] = Mode.Deny;
             Reject<UnauthorizedAccessException>(() => status.NeedsConfirmation(p, 0), "deny");
-            Reject<UnauthorizedAccessException>(() => Parse("probe").NeedsConfirmation(p, 0), "field default");
+            Reject<UnauthorizedAccessException>(() => Parse("probe").NeedsConfirmation(p, 0), "probe requires a bound PLC");
 
             p.IP = "192.0.2.42"; p.Mac = "02:00:00:00:00:42"; p.Adapter = "TEST"; p.Until = 100;
             foreach (var op in Policy.Actions) p.Modes[op.Key] = Mode.Allow;
-            var loaded = Policy.Decode(p.Encode());
-            loaded.CpuType = "";
+            var encoded = p.Encode();
+            var text = Encoding.UTF8.GetString(encoded);
+            Check(text.StartsWith("OpennessDesk/4\n", StringComparison.Ordinal), "per-PLC policy version");
+            Check(!text.Contains("\nsearch=") && !text.Contains("\nadapters=") && !text.Contains("\nprobe="),
+                "no persisted discovery or verification grants");
+            foreach (var prior in new[] { "OpennessDesk/1", "OpennessDesk/2", "OpennessDesk/3" })
+                Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(text.Replace("OpennessDesk/4", prior))),
+                    "reject old authorization format " + prior);
+            var loaded = Policy.Decode(encoded);
+            loaded.Plcs[0].CpuType = "";
             Reject<InvalidDataException>(loaded.Validate, "field requires CPU identity");
-            loaded.CpuType = p.CpuType;
+            loaded.Plcs[0].CpuType = p.CpuType;
             Check(loaded.Target == p.Target && loaded.Until == 100 && loaded.Project == p.Project &&
                 loaded.PlcName == p.PlcName && loaded.CpuType == p.CpuType && loaded.SourceRoot == p.SourceRoot,
                 "in-memory round trip");
@@ -219,13 +357,14 @@ namespace OpennessDesk
             foreach (var key in new[] { "download-changes", "download-software", "download-all" })
             {
                 var req = Parse(key, "--stop", "--start");
-                Check(req.Field && req.Download && req.Required.Length == 5 &&
-                    new[] { key, "probe", "archive", "stop", "start" }.All(req.Includes), key);
+                Check(req.Field && req.Download && req.VerifyTarget && req.Required.Length == 4 &&
+                    new[] { key, "archive", "stop", "start" }.All(req.Includes), key);
                 Check(!req.NeedsConfirmation(loaded, 99), "before expiry");
                 Reject<UnauthorizedAccessException>(() => req.NeedsConfirmation(loaded, 100), "at expiry");
                 Reject<UnauthorizedAccessException>(() => req.NeedsConfirmation(loaded, 101), "after expiry");
                 var plain = Parse(key);
-                Check(!plain.Includes("stop") && !plain.Includes("start"), "no implicit start/stop");
+                Check(plain.VerifyTarget && plain.Required.Length == 2 && plain.Includes(key) &&
+                    plain.Includes("archive"), "plain download verifies target with only download and archive grants");
                 loaded.Modes["start"] = Mode.Ask;
                 Check(req.NeedsConfirmation(loaded, 99), "dependent ask");
                 loaded.Modes["stop"] = Mode.Deny;

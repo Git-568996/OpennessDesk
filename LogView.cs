@@ -6,16 +6,13 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Windows.Forms;
+using static OpennessDesk.Appearance;
 
 namespace OpennessDesk
 {
     internal static class LogView
     {
         private const int Limit = 500;
-        private static readonly Color Ink = Color.FromArgb(29, 48, 67);
-        private static readonly Color Muted = Color.FromArgb(74, 94, 113);
-        private static readonly Color Accent = Color.FromArgb(0, 99, 125);
-        private static readonly Color Warning = Color.FromArgb(157, 58, 21);
 
         internal sealed class Entry
         {
@@ -27,11 +24,13 @@ namespace OpennessDesk
             switch (key)
             {
                 case "settings": return "权限设置";
+                case "plcs": return "读取 PLC 列表";
                 case "connect": return "连接博图";
                 case "detach": return "断开博图";
                 case "saved": return "保存工程";
                 case "adapters": return "读取网卡";
                 case "search": return "搜索 PLC";
+                case "probe": return "核对设备";
                 default: return Policy.Actions.FirstOrDefault(a => a.Key == key)?.Title ?? key;
             }
         }
@@ -116,8 +115,7 @@ namespace OpennessDesk
         internal static void Add(TabControl tabs)
         {
             var page = new TabPage("操作日志") {
-                BackColor = Color.White, ForeColor = Ink, AutoScroll = true,
-                AutoScrollMinSize = new Size(665, 310), Padding = new Padding(10, 8, 10, 8)
+                BackColor = Canvas, ForeColor = Ink, AutoScroll = true, AutoScrollMinSize = new Size(440, 400)
             };
             var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4 };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -126,20 +124,32 @@ namespace OpennessDesk
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 32));
             page.Controls.Add(layout);
-            var controls = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Margin = Padding.Empty };
-            var operation = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 134, AccessibleName = "按操作筛选" };
-            var outcome = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 116, AccessibleName = "按结果筛选" };
-            var search = new TextBox { Width = 185, AccessibleName = "搜索时间、操作或详情" };
+            var controls = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0, 0, 0, 10) };
+            var operation = new Selector { Width = 142, AccessibleName = "按操作筛选" };
+            var outcome = new Selector { Width = 116, AccessibleName = "按结果筛选" };
+            var search = new TextBox { AccessibleName = "搜索时间、操作或详情" };
+            var searchBox = Inset(search);
+            searchBox.Dock = DockStyle.None;
+            searchBox.AutoSize = false;
+            searchBox.Height = 35;
             var clear = Command("清空筛选");
-            var refresh = Command("刷新");
+            var refresh = Command("刷新", Accent);
             controls.Controls.AddRange(new Control[] {
                 operation, outcome, new Label { Text = "搜索", AutoSize = true, Anchor = AnchorStyles.Left },
-                search, clear, refresh
+                searchBox, clear, refresh
             });
+            foreach (Control filter in controls.Controls)
+                filter.Margin = new Padding(0, 2, filter == refresh ? 0 : 9, 2);
+            controls.SizeChanged += (s, e) => {
+                int width = controls.ClientSize.Width - controls.Controls.Cast<Control>().Where(c => c != searchBox)
+                    .Sum(c => c.Width + c.Margin.Horizontal) - searchBox.Margin.Horizontal;
+                if (width < 100) width += clear.Width + refresh.Width + clear.Margin.Horizontal;
+                searchBox.Width = Math.Max(100, width);
+            };
             layout.Controls.Add(controls, 0, 0);
             var list = new ListView {
                 Dock = DockStyle.Fill, View = View.Details, HeaderStyle = ColumnHeaderStyle.Nonclickable,
-                FullRowSelect = true, MultiSelect = false, HideSelection = false, BorderStyle = BorderStyle.FixedSingle,
+                FullRowSelect = true, MultiSelect = false, HideSelection = false,
                 ForeColor = Ink, AccessibleName = "最近操作，最新记录在前"
             };
             foreach (var name in new[] { "本地时间", "操作", "结果", "摘要" }) list.Columns.Add(name);
@@ -154,8 +164,9 @@ namespace OpennessDesk
             }
             list.SizeChanged += (s, e) => ResizeColumns();
             list.FontChanged += (s, e) => ResizeColumns();
-            layout.Controls.Add(list, 0, 1);
-            var footer = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, Margin = Padding.Empty };
+            var empty = StyleList(list, "暂无操作记录");
+            layout.Controls.Add(Inset(list, true), 0, 1);
+            var footer = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, Margin = new Padding(0, 7, 0, 7) };
             footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             var status = new Label { AutoSize = true, ForeColor = Muted, Anchor = AnchorStyles.Left, UseMnemonic = false };
@@ -166,10 +177,11 @@ namespace OpennessDesk
             layout.Controls.Add(footer, 0, 2);
             var details = new TextBox {
                 Dock = DockStyle.Fill, ReadOnly = true, Multiline = true, WordWrap = true,
-                ScrollBars = ScrollBars.Vertical, BackColor = Color.FromArgb(241, 247, 249), ForeColor = Ink,
-                BorderStyle = BorderStyle.FixedSingle, AccessibleName = "完整操作详情"
+                ScrollBars = ScrollBars.Vertical, ForeColor = Ink, AccessibleName = "完整操作详情"
             };
-            layout.Controls.Add(details, 0, 3);
+            var detailFrame = Inset(details, true);
+            detailFrame.Margin = new Padding(0, 0, 0, 14);
+            layout.Controls.Add(detailFrame, 0, 3);
 
             var entries = new Entry[0];
             bool rebuilding = false;
@@ -217,6 +229,8 @@ namespace OpennessDesk
                     selected.EnsureVisible();
                 }
                 ShowDetails();
+                empty.Visible = list.Items.Count == 0;
+                empty.Text = entries.Length == 0 ? "暂无操作记录" : "没有匹配的操作记录";
                 status.ForeColor = Muted;
                 status.Text = entries.Length == 0 ? "暂无完整操作记录" :
                     $"最近 {entries.Length} 条，匹配 {list.Items.Count} 条    ·    自动刷新    ·    详情可能包含本机路径与设备信息";
@@ -303,10 +317,5 @@ namespace OpennessDesk
             page.Disposed += (s, e) => timer.Dispose();
             tabs.TabPages.Add(page);
         }
-
-        private static Button Command(string caption) => new Button {
-            Text = caption, AutoSize = true, FlatStyle = FlatStyle.Flat, ForeColor = Accent,
-            Padding = new Padding(5, 0, 5, 0), FlatAppearance = { BorderColor = Color.FromArgb(186, 205, 214) }
-        };
     }
 }
