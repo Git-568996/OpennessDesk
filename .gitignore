@@ -5,6 +5,7 @@
 *.user
 *.exe
 *.dll
+!/eng/OpennessDesk.Engine.dll
 *.pdb
 *.log
 *.bin

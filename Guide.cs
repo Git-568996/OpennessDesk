@@ -44,6 +44,8 @@ namespace OpennessDesk
             b.AppendLine();
             b.AppendLine("命令说明");
             b.AppendLine("status 读取工程状态和本机网卡。export 导出块、类型、变量表、I/O 和 UA 接口，按 manifest.tsv 区分成功和缺失。archive 创建新归档。");
+            b.AppendLine("adapters 使用读取工程权限，只列出工程 CPU 型号和博图 PN/IE 网卡。search 是现场搜索，须用户明确交办，使用已保存的指定网卡并要求独立搜索权限。结果可能包括其他设备，不能直接当作下载目标。");
+            b.AppendLine("PLC 访问密码只能由操作者在本机面板中设置。不要在对话、命令行或日志中索取、输出或传递密码。");
             b.AppendLine("inspect 检查输入清单，不连接博图。输入用 kind:相对路径[:已有组名]，支持 scl、udt、block、type、tags，UA 接口用 ua:相对路径.xml:接口名。示例仅检查文件。");
             b.AppendLine("& \"" + Paths.Installed + "\" inspect scl:examples/Echo.scl");
             b.AppendLine("trial 可不带输入或带相同格式的清单，只对归档副本导入和复编。compile 编译并保存原工程。apply 必须有清单，会自动先试编副本，再写回原工程。按依赖顺序列出文件，检查名称和哈希。");

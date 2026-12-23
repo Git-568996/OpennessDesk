@@ -1,42 +1,120 @@
-# Run from the repository. Only -Install deploys, and it never replaces a different installed executable.
+# Default: rebuild everything against the installed V21 SDK and run offline tests.
+# -RefreshEngine also publishes the tested engine for -Hosted builds without the SDK.
+# Only -Install deploys. It never replaces a different installed executable.
 [CmdletBinding()]
-param([switch] $Install)
+param([switch] $Install, [switch] $RefreshEngine, [switch] $Hosted)
 $ErrorActionPreference = 'Stop'
+if ($Hosted -and $RefreshEngine) { throw '-Hosted cannot refresh the engine. Use a local V21 build.' }
+
 $build = Join-Path $PSScriptRoot 'build'
-$api = 'C:\Program Files\Siemens\Automation\Portal V21\PublicAPI\V21\net48'
-$csc = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\Roslyn\csc.exe'
+$stage = Join-Path $build 'engine'
+$eng = Join-Path $PSScriptRoot 'eng'
+$dll = 'OpennessDesk.Engine.dll'
+$engine = Join-Path $stage $dll
+$published = Join-Path $eng $dll
+$manifest = Join-Path $eng 'engine.sha256'
+$binary = 'OpennessDesk.exe'
+$exe = Join-Path $build $binary
+$tests = Join-Path $stage 'OfflineTests.exe'
+$engineFiles = 'Paths.cs','Policy.cs','Field.cs','PlcPassword.cs','Portal.cs','Imports.cs','Snapshot.cs','EngineAssembly.cs'
+$engineSources = $engineFiles | ForEach-Object { Join-Path $PSScriptRoot $_ }
+$appSources = 'Bootstrap','Program','Panel','NetworkPanel','LogView','Guide','Updates','Version' |
+    ForEach-Object { Join-Path $PSScriptRoot "$_.cs" }
+$utf8 = [Text.UTF8Encoding]::new($false, $true)
+
+function Get-EngineSourceHashes {
+    # Fixed file list. The manifest cannot choose or omit a source file.
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($path in $engineSources) {
+            $text = $utf8.GetString([IO.File]::ReadAllBytes($path)).Replace("`r`n", "`n")
+            $hash = [BitConverter]::ToString($sha.ComputeHash($utf8.GetBytes($text))).Replace('-', '')
+            "$hash  $([IO.Path]::GetFileName($path))"
+        }
+    } finally { $sha.Dispose() }
+}
+
+function Get-EngineManifest([string] $Path) {
+    $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    return "$sourceHashes`n$hash  eng/$dll`n"
+}
+
+function Assert-EngineManifest([string] $Path) {
+    if (![IO.File]::Exists($manifest) -or ![IO.File]::Exists($Path) -or
+        [IO.File]::ReadAllText($manifest, $utf8).Replace("`r`n", "`n") -cne (Get-EngineManifest $Path)) {
+        throw 'Missing or stale engine. Run .\Build.ps1 -RefreshEngine with the V21 SDK and commit both eng files.'
+    }
+}
+
+$sourceHashes = (Get-EngineSourceHashes) -join "`n"
+if ($Hosted) { Assert-EngineManifest $published }
+if (Test-Path -LiteralPath (Join-Path $build $dll)) {
+    throw "Unexpected $dll beside the standalone executable. Use a clean build directory."
+}
+
+# VS Build Tools and full Visual Studio editions both ship Roslyn.
+$roslyn = 'MSBuild\Current\Bin\Roslyn\csc.exe'
+$csc = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\2022\BuildTools\$roslyn"
 if (!(Test-Path -LiteralPath $csc)) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (!(Test-Path -LiteralPath $vswhere)) { throw 'Install Visual Studio Build Tools with .NET desktop build tools.' }
-    $csc = & $vswhere -latest -products '*' -find 'MSBuild\**\Roslyn\csc.exe' | Select-Object -First 1
+    $csc = & $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -find $roslyn | Select-Object -First 1
     if (!$csc) { throw 'Roslyn C# compiler not found.' }
 }
-if (!(Test-Path -LiteralPath "$api\Siemens.Engineering.Step7.dll")) { throw "Install TIA Portal V21 Openness. SDK missing in $api" }
-$binary = 'OpennessDesk.exe'
-$exe = Join-Path $build $binary
-$tests = Join-Path $build 'OfflineTests.exe'
-$flags = @('/nologo','/langversion:7.3','/warnaserror+','/deterministic+','/target:exe','/platform:x64',
-    '/optimize+','/codepage:65001','/reference:System.Security.dll','/reference:System.Windows.Forms.dll',
-    '/reference:System.Drawing.dll','/reference:System.Xml.Linq.dll',
-    "/reference:$api\Siemens.Engineering.Base.dll","/reference:$api\Siemens.Engineering.Step7.dll")
-$source = 'Program','Panel','Policy','Portal','Snapshot','Imports','Field','Guide' |
-    ForEach-Object { Join-Path $PSScriptRoot "$_.cs" }
-[void][IO.Directory]::CreateDirectory($build)
+[void][IO.Directory]::CreateDirectory($stage)
+$flags = @('/nologo','/langversion:7.3','/warnaserror+','/deterministic+','/platform:x64',
+    '/optimize+','/codepage:65001',"/pathmap:$PSScriptRoot=/_/",
+    '/reference:System.Security.dll','/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll',
+    '/reference:System.Xml.Linq.dll','/reference:System.Web.Extensions.dll','/reference:System.Net.Http.dll')
+
+if ($Hosted) {
+    [IO.File]::Copy($published, $engine, $true)
+    Assert-EngineManifest $engine
+    $testFile = Join-Path $PSScriptRoot 'HostedTests.cs'
+    $testRefs = @()
+} else {
+    $api = 'C:\Program Files\Siemens\Automation\Portal V21\PublicAPI\V21\net48'
+    $testRefs = foreach ($name in 'Base','Step7') {
+        $ref = Join-Path $api "Siemens.Engineering.$name.dll"
+        if (![IO.File]::Exists($ref)) { throw "Install TIA Portal V21 Openness and STEP 7. Missing $ref" }
+        "/reference:$ref"
+    }
+    & $csc @flags /target:library "/out:$engine" @testRefs @engineSources
+    if ($LASTEXITCODE -ne 0) { throw 'Engine build failed' }
+    $testFile = Join-Path $PSScriptRoot 'Tests.cs'
+}
+$testedManifest = Get-EngineManifest $engine
+
 $art = Join-Path $build 'Artwork.exe'
 $icon = Join-Path $build 'Openness.ico'
-& $csc /nologo /warnaserror+ /deterministic+ /platform:x64 /reference:System.Drawing.dll "/out:$art" (Join-Path $PSScriptRoot 'Artwork.cs')
+& $csc @flags /target:exe "/out:$art" (Join-Path $PSScriptRoot 'Artwork.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Icon generator build failed' }
 & $art $icon
 if ($LASTEXITCODE -ne 0) { throw 'Icon generation failed' }
-$flags += "/win32icon:$icon"
-& $csc @flags "/out:$exe" @source
+
+# Only the application embeds the engine. The tests load it in their own directory.
+$flags += @('/target:exe',"/win32icon:$icon","/reference:$engine")
+& $csc @flags /main:OpennessDesk.Bootstrap "/resource:$engine,$dll" "/out:$exe" @appSources
 if ($LASTEXITCODE -ne 0) { throw 'Application build failed' }
-& $csc @flags "/out:$tests" /main:OpennessDesk.Tests @source (Join-Path $PSScriptRoot 'Tests.cs')
+& $csc @flags /main:OpennessDesk.Tests "/out:$tests" @testRefs @appSources $testFile
 if ($LASTEXITCODE -ne 0) { throw 'Test build failed' }
 $fixtures = Join-Path $build ('tests-' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($fixtures)
 & $tests $fixtures
 if ($LASTEXITCODE -ne 0) { throw 'Offline tests failed' }
+
+if (((Get-EngineSourceHashes) -join "`n") -cne $sourceHashes -or (Get-EngineManifest $engine) -cne $testedManifest) {
+    throw 'Engine or sources changed during the build. Rebuild before publishing.'
+}
+if ($Hosted) { Assert-EngineManifest $engine }
+if ($RefreshEngine) {
+    [void][IO.Directory]::CreateDirectory($eng)
+    [IO.File]::Copy($engine, $published, $true)
+    [IO.File]::WriteAllText($manifest, $testedManifest, $utf8)
+    Assert-EngineManifest $published
+    Write-Output "Refreshed $published and $manifest"
+}
+
 $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
 Write-Output "SHA256 $hash"
 if ($Install) {

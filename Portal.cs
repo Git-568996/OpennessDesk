@@ -243,59 +243,119 @@ namespace OpennessDesk
             Console.WriteLine("Original saved, final archive: " + final.FullName);
         }
 
-        // Only a manual button can request this consent. Do not open a project or retain a session.
+        // A TiaPortalProcess is a diagnostic snapshot. Its Dispose closes the whole TIA
+        // instance, even when we did not start or attach to it. Never take ownership of it.
+        internal sealed class Endpoint
+        {
+            internal readonly int Pid;
+            internal readonly TiaPortalMode Mode;
+            internal readonly string Path;
+            internal readonly Func<TiaPortal> Attach;
+
+            internal Endpoint(int pid, TiaPortalMode mode, string path, Func<TiaPortal> attach)
+            {
+                Pid = pid;
+                Mode = mode;
+                Path = path;
+                Attach = attach;
+            }
+
+            internal static Endpoint[] List() => TiaPortal.GetProcesses()
+                .Select(s => new Endpoint(s.Id, s.Mode, s.ProjectPath?.FullName, s.Attach)).ToArray();
+
+            internal static Endpoint Select(IEnumerable<Endpoint> endpoints, string path, bool requireUi)
+            {
+                var matches = endpoints.Where(s => s.Path != null && Paths.Same(s.Path, path)).ToArray();
+                if (matches.Length > 1) throw new InvalidOperationException("同一工程存在多个会话，已取消。");
+                var match = matches.SingleOrDefault();
+                if (requireUi && (match == null || match.Mode != TiaPortalMode.WithUserInterface))
+                    throw new InvalidOperationException("请先在博图 V21 界面中打开目标工程。\r\n" + path);
+                return match;
+            }
+
+            internal bool RemainsOpen(IEnumerable<Endpoint> current) =>
+                current.Any(s => s.Pid == Pid && s.Mode == Mode && s.Path != null && Paths.Same(s.Path, Path));
+
+            private void VerifyDetached()
+            {
+                if (!RemainsOpen(List()))
+                    throw new InvalidOperationException("断开后未找到原博图实例及工程。请核实状态，不要自动重试。");
+                Paths.Log("detach", "verified original TIA PID=" + Pid + " mode=" + Mode);
+            }
+
+            internal void WithAttached(Action<TiaPortal, Project> work)
+            {
+                // Only release the TiaPortal client returned by Attach. The project belongs to the user.
+                var client = Attach();
+                try
+                {
+                    using (var tia = client)
+                    {
+                        var current = tia.GetCurrentProcess();
+                        if (current.Id != Pid || current.Mode != Mode)
+                            throw new InvalidOperationException("博图实例已变化，请核对目标。");
+                        var project = tia.Projects.Single(p => Paths.Same(p.Path.FullName, Path));
+                        work(tia, project);
+                    }
+                }
+                catch
+                {
+                    // Preserve the operation error even if the portal is no longer reachable.
+                    try { VerifyDetached(); }
+                    catch (Exception ex) { Console.Error.WriteLine("无法核实原博图窗口，请勿自动重试。" + ex.Message); }
+                    throw;
+                }
+                VerifyDetached();
+            }
+        }
+
         internal static int AttachOnly(string path)
         {
             Paths.RejectLink(path);
-            var sessions = TiaPortal.GetProcesses();
-            try
-            {
-                var matches = sessions.Where(s => s.Mode == TiaPortalMode.WithUserInterface &&
-                    s.ProjectPath != null && Paths.Same(s.ProjectPath.FullName, path)).ToArray();
-                if (matches.Length != 1)
-                    throw new InvalidOperationException("请在博图 V21 中只打开一份目标工程，再重试。\r\n" + path);
-                using (var tia = matches[0].Attach())
-                {
-                    if (tia.Projects.Count(p => Paths.Same(p.Path.FullName, path)) != 1)
-                        throw new IOException("打开的工程已变化，请核对后重试。");
-                    return matches[0].Id;
-                }
-            }
-            finally { foreach (var session in sessions) session.Dispose(); }
+            var endpoint = Endpoint.Select(Endpoint.List(), path, true);
+            endpoint.WithAttached((tia, project) => { });
+            return endpoint.Pid;
         }
 
-        internal static void Execute(Request request, Policy p, Imports inputs, Action check, Action<string> authorize)
+        internal static NetworkResult Execute(Request request, Policy p, Imports inputs, Action check, Action<string> authorize)
         {
-            var project = new FileInfo(p.Project);
-            Paths.RejectLink(project.Directory.FullName);
-            Paths.RejectLink(project.FullName);
-            var sessions = TiaPortal.GetProcesses();
-            try
+            p.RequireProject();
+            NetworkResult result = null;
+            var endpoint = Endpoint.Select(Endpoint.List(), p.Project, request.Field);
+            void Work(TiaPortal tia, Project original)
             {
-                var matches = sessions.Where(s => s.ProjectPath != null && Paths.Same(s.ProjectPath.FullName, p.Project)).ToArray();
-                if (matches.Length > 1) throw new InvalidOperationException("同一工程存在多个会话，已取消。");
-                bool attach = matches.Length == 1;
-                if (request.Field && (!attach || matches[0].Mode != TiaPortalMode.WithUserInterface))
-                    throw new InvalidOperationException("现场操作要求目标原工程已在博图界面中打开。");
-                Console.WriteLine(attach ? "Attach PID " + matches[0].Id : "Open offline in private TIA");
-                check();
-                using (var tia = attach ? matches[0].Attach() : new TiaPortal(TiaPortalMode.WithoutUserInterface))
+                using (var access = tia.ExclusiveAccess("OpennessDesk " + request.Command))
                 {
-                    var original = attach ? tia.Projects.Single(x => Paths.Same(x.Path.FullName, p.Project))
-                        : tia.Projects.Open(project);
-                    try
+                    if (!Paths.Same(original.Path.FullName, p.Project)) throw new IOException("工程路径变化。");
+                    Console.WriteLine(original.Path.FullName);
+                    var portal = new Portal(original, p);
+                    check();
+                    if (request.Command == "adapters") result = Field.Adapters(portal.cpu);
+                    else if (request.Command == "search")
                     {
-                        using (var access = tia.ExclusiveAccess("OpennessDesk " + request.Command))
-                        {
-                            if (!Paths.Same(original.Path.FullName, p.Project)) throw new IOException("工程路径变化。");
-                            Console.WriteLine(original.Path.FullName);
-                            new Portal(original, p).Run(request, p, inputs, access, check, authorize);
-                        }
+                        portal.Offline(true);
+                        result = Field.Search(portal.cpu, p, check);
                     }
-                    finally { if (!attach) original.Close(); }
+                    else portal.Run(request, p, inputs, access, check, authorize);
                 }
             }
-            finally { foreach (var session in sessions) session.Dispose(); }
+
+            check();
+            if (endpoint != null)
+            {
+                Console.WriteLine("Attach PID " + endpoint.Pid);
+                endpoint.WithAttached(Work);
+                Console.WriteLine("Detached. Original TIA verified PID=" + endpoint.Pid);
+                return result;
+            }
+            Console.WriteLine("Open offline in private TIA");
+            using (var owned = new TiaPortal(TiaPortalMode.WithoutUserInterface))
+            {
+                var original = owned.Projects.Open(new FileInfo(p.Project));
+                try { Work(owned, original); }
+                finally { original.Close(); }
+            }
+            return result;
         }
     }
 }

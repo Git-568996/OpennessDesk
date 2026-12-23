@@ -6,7 +6,13 @@ OpennessDesk 把常用工程操作集中到一个固定的 EXE。你可以在中
 
 > **现场功能尚未在真实设备上验证。** 初次使用建议保留现场权限的默认禁用状态，在离线测试工程上完成检查。下载可能改变控制逻辑、数据和设备输出。请先阅读 [安全与授权说明](SECURITY.md)。
 
-![首次启动的项目设置面板](docs/project.png)
+![项目设置面板，使用示例工程](docs/project.png)
+
+## 下载与更新
+
+从 [GitHub Releases](https://github.com/Git-568996/OpennessDesk/releases/latest) 下载 `OpennessDesk.exe`、`LICENSE` 和 `SHA256SUMS`，使用 `Get-FileHash .\OpennessDesk.exe -Algorithm SHA256` 核对摘要。首次安装将 EXE 放在 `%LOCALAPPDATA%\OpennessDesk\OpennessDesk.exe`。工程功能需要本机的 TIA Portal V21、STEP 7 和 Openness。运行发布版不需要 Visual Studio。
+
+在“版本更新”页手动检查稳定版，点击“下载并校验”，再确认“安装并重启”。程序检查固定仓库、资产名、版本、文件大小和 GitHub 提供的 SHA-256，只安装更高版本。旧版会备份在安装目录。更新后需重新确认博图授权和工具权限，如需密码也须重新输入。旧的开发版没有更新入口，请先退出托盘再备份并替换 EXE。
 
 ## 构建与安装
 
@@ -23,10 +29,16 @@ $desk = Join-Path $env:LOCALAPPDATA 'OpennessDesk\OpennessDesk.exe'
 
 仓库不分发 Siemens SDK、运行库或授权。请使用本机已安装的 Siemens 组件。V21 的程序集和允许列表与早期版本有差异，详见 [Siemens V21 迁移说明](https://docs.tia.siemens.cloud/r/en-us/v21/readme-tia-portal-openness/major-changes-for-long-term-stability-in-tia-portal-openness-v21)。
 
+### GitHub Actions
+
+本地默认构建从源码编译全部内容。维护者变更工程组件时，请在有 V21 SDK 的 Windows x64 电脑执行 `.\Build.ps1 -RefreshEngine`，通过离线检查后，将组件源码、`eng/OpennessDesk.Engine.dll` 和 `eng/engine.sha256` 一同提交。DLL 仅含本项目的代码。清单可检测源码与缓存版本的意外不一致，不能代替对提交的审查。可在本机运行 `.\Build.ps1 -Hosted` 复现托管机流程。
+
+[构建工作流](.github/workflows/build.yml) 在 Windows 上核对工程组件与源码摘要，编译桌面程序和 CLI，将工程组件嵌入 EXE，运行不依赖博图的测试及独立启动检查。发布时更新 `Version.cs`，待主分支检查通过后，在同一提交推送匹配的轻量标签（如 `v1.0.0`）。发布任务只上传核验过的 EXE、校验清单和许可文件。
+
 ## 第一次使用
 
 1. 打开托盘面板，选择本地 `.ap21` 工程，填写 PLC 软件名称。需要导入文件时，再选择源文件根目录。点击“保存设置”并核对绑定目标。
-2. 在博途中打开所选工程并保持离线。点击“连接博图并请求授权”。按钮只附加到打开的目标工程，核实后释放连接，不访问现场网络。
+2. 在博途中打开所选工程并保持离线。在“状态”页点击“连接博图并请求授权”。按钮只附加到打开的目标工程，释放连接后复核原进程和工程，不访问现场网络。
 3. 核对博图弹窗中的程序路径。选择“是”只允许本次连接。希望复用此程序时，由管理员选择“全部选是”并完成 Windows 确认。后续继续使用同一安装文件，避免移动、覆盖或重复生成。
 4. 运行下列命令查看状态、有效权限和供 AI 助手使用的引导词。`guide` 只提供说明，不授予权限。
 
@@ -52,6 +64,8 @@ $desk = Join-Path $env:LOCALAPPDATA 'OpennessDesk\OpennessDesk.exe'
 | 命令 | 用途 | 额外需要的权限 |
 | --- | --- | --- |
 | `status` | 查看工程、PLC 类型、块统计和本机 PN/IE 网卡 | 无 |
+| `adapters` | 读取工程 CPU 型号和博图列出的 PN/IE 网卡，不搜索设备 | 读取工程 |
+| `search` | 在已保存的网卡上搜索可访问设备 | 独立搜索权限 |
 | `export` | 导出工程快照 | 无 |
 | `archive` | 新建工程归档 | 无 |
 | `trial` | 还原归档，在副本中按需导入、编译并重开检查 | 归档 |
@@ -77,6 +91,22 @@ $inputs = @('udt:Types/Example.udt', 'scl:Blocks/Example.scl')
 ```
 
 示例文件名需换成自己的文件。先检查 `inspect` 列出的对象和摘要，再检查 `trial` 的编译结果。确认要修改原工程后，才使用 `apply` 和同一组输入。副本试编不能证明现场行为安全。
+
+## 查找设备和配置目标
+
+1. 在“项目设置”保存工程和 PLC 软件名，再在“现场 PLC”点击“刷新网卡”。该步骤使用读取工程权限。按博图中的名称和序号选择 PN/IE 网卡。
+2. 搜索权限默认禁止。确认可以访问该网络后，选择“每次确认”或“直接授权”并保存。直接授权期限在“现场权限”页设置。只启用搜索时，无需提前填写 CPU 型号、IP 或 MAC。
+3. 保持已保存的工程在博图中打开且离线。点击“搜索 PLC”才会向该网络发送发现请求。列表显示采集时的设备名称、系列、地址与 MAC，也可能含有其他站点。选择并核对后点击“填入所选地址”。地址缺失、无效或重复时不能回填。更换网卡会清空搜索结果。
+4. “填入工程型号”使用离线工程 CPU 标识。保存前请独立核对目标。搜索和回填不会授予下载权限。
+5. 如需使用 PLC 访问密码，在“现场 PLC”页本机输入后保存。相同目标留空保持原值，点“清除密码”后保存可删除。切换绑定目标时会清除旧密码。请勿把密码传到命令行、工单或 AI 对话。
+
+![模拟设备列表，仅作界面示意](docs/field.png)
+
+如需仿真，可先建立受支持的 [S7-PLCSIM Advanced](https://sieportal.siemens.com/en-us/products-services/10317038) 实例，使用隔离的 TCP/IP 网络并选择 Siemens PLCSIM Virtual Ethernet Adapter。工具只使用博图提供的 PN/IE 接口，不创建仿真实例。未找到目标时请检查仿真、通信模式和地址，禁止自动切换到物理网卡。
+
+## 操作日志
+
+从面板或托盘右键打开“操作日志”，可按操作、执行结果和关键字查看本机最近 500 条记录（最多读取末尾 4 MiB）。该页可手动刷新或复制选中详情，打开时自动检查新记录。日志保存在本地，可能包含工程路径、网络标识和操作目标，对外分享前请脱敏。
 
 ## 现场边界
 

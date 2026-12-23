@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using Siemens.Engineering;
 using Siemens.Engineering.Connection;
@@ -11,25 +12,94 @@ using Siemens.Engineering.Online.Configurations;
 
 namespace OpennessDesk
 {
+    // Materialize values while attached. No Siemens objects cross the UI thread boundary.
+    internal sealed class NetworkCard
+    {
+        internal readonly string Name;
+        internal readonly int Number;
+        internal NetworkCard(string name, int number) { Name = name; Number = number; }
+        internal bool Matches(string name, int number) => Name == name && Number == number;
+        public override string ToString() => $"{Name}    #{Number}";
+    }
+
+    internal sealed class Station
+    {
+        internal readonly string Name, Series, Address, Mac;
+        private static string Clean(string s) => new string((s ?? "").Where(c => !char.IsControl(c)).ToArray()).Trim();
+        internal Station(string name, string series, string ip, string mac)
+        {
+            Name = Clean(name);
+            Series = Clean(series);
+            Address = ip ?? "";
+            Mac = mac ?? "";
+        }
+        internal string BlockReason(IEnumerable<Station> devices)
+        {
+            try { Policy.ValidateAddress(Address, Mac); }
+            catch (InvalidDataException) { return "设备没有有效的单播 IPv4 和 MAC 地址，无法填入。"; }
+            if (devices.Count(d => d.Address == Address || Policy.NormalizeMac(d.Mac) == Policy.NormalizeMac(Mac)) != 1)
+                return "搜索结果中 IP 或 MAC 重复，请先核实设备。";
+            return "";
+        }
+        public override string ToString() => $"{Name}\t{Series}\t{Clean(Address)}\t{Clean(Mac)}";
+    }
+
+    internal sealed class NetworkResult
+    {
+        internal NetworkCard[] Cards = new NetworkCard[0];
+        internal Station[] Stations = new Station[0];
+        internal string CpuType = "";
+    }
+
     // No persistent online session. The two CPU selections exist only within an authorized download.
     internal sealed class Field
     {
         private readonly Request request;
         private readonly Action check;
+        private readonly PlcPassword password;
         private bool selectedStop, selectedStart, rejected;
 
-        private Field(Request request, Action check)
+        private Field(Request request, Action check, PlcPassword password)
         {
             this.request = request;
             this.check = check;
+            this.password = password;
         }
 
         internal static void ListInterfaces(DeviceItem cpu)
         {
+            var cards = Interfaces(cpu).ToArray();
+            if (cards.Length == 0) Console.WriteLine("PN/IE unavailable");
+            foreach (var nic in cards) Console.WriteLine($"PN/IE   {nic.Name}   #{nic.Number}");
+        }
+
+        private static IEnumerable<ConfigurationPcInterface> Interfaces(DeviceItem cpu)
+        {
             var mode = cpu.GetService<DownloadProvider>()?.Configuration.Modes.Find("PN/IE");
-            if (mode == null) { Console.WriteLine("PN/IE unavailable"); return; }
-            foreach (var nic in mode.PcInterfaces)
-                Console.WriteLine($"PN/IE   {nic.Name}   #{nic.Number}");
+            if (mode != null)
+                foreach (var nic in mode.PcInterfaces) yield return nic;
+        }
+
+        internal static NetworkResult Adapters(DeviceItem cpu)
+        {
+            var cards = Interfaces(cpu).Select(n => new NetworkCard(n.Name, n.Number)).ToArray();
+            Console.WriteLine("CPU " + cpu.TypeIdentifier);
+            foreach (var card in cards) Console.WriteLine("PN/IE   " + card);
+            return new NetworkResult { Cards = cards, CpuType = cpu.TypeIdentifier };
+        }
+
+        internal static NetworkResult Search(DeviceItem cpu, Policy policy, Action check)
+        {
+            var matches = Interfaces(cpu).Where(n => n.Name == policy.Adapter && n.Number == policy.Number).ToArray();
+            if (matches.Length != 1)
+                throw new InvalidOperationException("选定的网卡不存在或不唯一。请刷新网卡并重新选择。");
+            check();
+            var devices = matches[0].GetAccessibleDevices()
+                .Select(d => new Station(d.Name, d.DeviceSeries, d.Address, d.MACAddress)).ToArray();
+            check();
+            Console.WriteLine("Name\tSeries\tAddress\tMAC");
+            foreach (var device in devices) Console.WriteLine(device);
+            return new NetworkResult { Stations = devices };
         }
 
         internal static void VerifyIdentity(Policy p, IEnumerable<KeyValuePair<string, string>> results)
@@ -77,29 +147,32 @@ namespace OpennessDesk
             var address = target.Addresses.SingleOrDefault(a => a.Address == policy.IP)
                 ?? target.Addresses.Create(policy.IP);
             if (address.Address != policy.IP) throw new InvalidOperationException("未能固定下载地址。");
-            var callbacks = new Field(request, check);
-            var options = Options(request);
-            config.OnlineLegitimation += callbacks.RejectChallenge;
-            try
+            using (var password = new PlcPassword(policy, policy.PasswordBlob))
             {
-                check();
-                Paths.Log(request.Command, "submitting " + policy.Target);
-                var result = provider.Download(target, address, callbacks.Prepare, callbacks.Finish, options);
-                string outcome = $"TIA={result.State} errors={result.ErrorCount} warnings={result.WarningCount}" +
-                    $" StopSelected={callbacks.selectedStop} StartSelected={callbacks.selectedStart}";
-                Paths.Log(request.Command, outcome);
-                Console.WriteLine(outcome);
-                Report(result.Messages);
-                if (callbacks.rejected || result.State == DownloadResultState.Error || result.ErrorCount > 0)
-                    throw new InvalidOperationException("下载未成功或有被拒绝的回调。");
-                Console.WriteLine("仅记录 TIA 下载结果及回调选择，CPU 实际运行状态未核实。");
+                var callbacks = new Field(request, check, password);
+                var options = Options(request);
+                config.OnlineLegitimation += callbacks.Authenticate;
+                try
+                {
+                    check();
+                    Paths.Log(request.Command, "submitting " + policy.Target);
+                    var result = provider.Download(target, address, callbacks.Prepare, callbacks.Finish, options);
+                    string outcome = $"TIA={result.State} errors={result.ErrorCount} warnings={result.WarningCount}" +
+                        $" StopSelected={callbacks.selectedStop} StartSelected={callbacks.selectedStart}";
+                    Paths.Log(request.Command, outcome);
+                    Console.WriteLine(outcome);
+                    Report(result.Messages);
+                    if (callbacks.rejected || result.State == DownloadResultState.Error || result.ErrorCount > 0)
+                        throw new InvalidOperationException("下载未成功或有被拒绝的回调。");
+                    Console.WriteLine("仅记录 TIA 下载结果及回调选择，CPU 实际运行状态未核实。");
+                }
+                catch
+                {
+                    Console.Error.WriteLine("下载有可能已经部分执行。请核实模块和 CPU 状态，禁止盲目重试。");
+                    throw;
+                }
+                finally { config.OnlineLegitimation -= callbacks.Authenticate; }
             }
-            catch
-            {
-                Console.Error.WriteLine("下载有可能已经部分执行。请核实模块和 CPU 状态，禁止盲目重试。");
-                throw;
-            }
-            finally { config.OnlineLegitimation -= callbacks.RejectChallenge; }
         }
 
         private static void Report(IEnumerable<DownloadResultMessage> messages)
@@ -119,8 +192,11 @@ namespace OpennessDesk
             throw new UnauthorizedAccessException("此下载要求额外处理，未自动接受。" + type);
         }
 
-        private void RejectChallenge(OnlineConfiguration challenge)
+        private void Authenticate(OnlineConfiguration challenge)
         {
+            check();
+            if (rejected) throw new UnauthorizedAccessException();
+            if (password.TryOnline(challenge)) return;
             if (challenge is TlsVerificationConfiguration cert)
                 cert.CurrentSelection = TlsVerificationConfigurationSelection.NonTrusted;
             Reject(challenge);
@@ -130,6 +206,7 @@ namespace OpennessDesk
         {
             check();
             if (rejected) throw new UnauthorizedAccessException();
+            if (password.TryPrepare(item)) return;
             if (item is StopModules stop)
             {
                 if (!request.Includes("stop")) { stop.CurrentSelection = StopModulesSelections.NoAction; Reject(item); }

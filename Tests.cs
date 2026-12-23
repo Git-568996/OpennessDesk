@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using Siemens.Engineering.Download;
+using Siemens.Engineering;
+using Endpoint = OpennessDesk.Portal.Endpoint;
 
 namespace OpennessDesk
 {
@@ -26,6 +28,87 @@ namespace OpennessDesk
 
         private static Request Parse(params string[] args) => new Request(args);
 
+        private static void CheckPasswordBinding(DirectoryInfo directory)
+        {
+            var p = new Policy { Project = Path.Combine(directory.FullName, "Example.ap21"), Adapter = "Example",
+                CpuType = "Example CPU", IP = "192.0.2.25", Mac = "02-00-00-00-00-25" };
+            string sample = Guid.NewGuid().ToString("N");
+            p.PasswordBlob = PlcPassword.Seal(p, sample);
+            Check(!System.Text.Encoding.UTF8.GetString(p.Encode()).Contains(sample), "no clear password");
+            var submit = typeof(PlcPassword).GetMethod("Submit",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                .MakeGenericMethod(typeof(Tests));
+            int sent = 0;
+            Action<System.Security.SecureString> receive = value => {
+                Check(value.IsReadOnly() && value.Length == sample.Length, "protected password callback");
+                sent++;
+            };
+            bool Send(PlcPassword credential, bool secure) =>
+                (bool)submit.Invoke(credential, new object[] { secure, receive });
+            using (var pwd = new PlcPassword(p, p.PasswordBlob))
+            {
+                Check(!pwd.TryOnline(null) && !pwd.TryPrepare(null), "unknown challenges rejected");
+                Check(!Send(pwd, false) && sent == 0, "insecure channel refused");
+                Check(Send(pwd, true) && !Send(pwd, true) && sent == 1, "one response per challenge");
+            }
+            foreach (var change in new Action<Policy>[] { x => x.Project += ".ap21", x => x.PlcName += "2",
+                x => x.CpuType += "2", x => x.IP = "192.0.2.32", x => x.Mac = "02-00-00-00-00-33",
+                x => x.Adapter += "2", x => x.Number++ })
+            {
+                var other = Policy.Decode(p.Encode());
+                change(other);
+                Check(!PlcPassword.SameTarget(p, other), "target change clears password");
+                using (var pwd = new PlcPassword(other, p.PasswordBlob))
+                {
+                    try { Send(pwd, true); throw new Exception("Rejected credential was accepted"); }
+                    catch (System.Reflection.TargetInvocationException ex) when
+                        (ex.InnerException is System.Security.Cryptography.CryptographicException) { checks++; }
+                }
+            }
+            Check(sent == 1, "no credential reuse across targets");
+        }
+
+        private static void CheckPathsAndTrust(DirectoryInfo root)
+        {
+            var folder = Paths.NewFolder(root.FullName, "Archive");
+            var trial = Paths.NewFolder(folder.FullName, "trial");
+            var copy = Paths.NewFolder(trial.FullName, "copy");
+            foreach (var target in new[] { folder, copy })
+                Check(target.Exists && target.ToString() == target.FullName &&
+                    Path.IsPathRooted(target.ToString()), "Openness requires absolute serialized directory");
+            Reject<IOException>(() => Paths.NewFolder(trial.FullName, "copy"), "do not overwrite");
+            var keys = new[] { "Entry", "Entry (1)", "Entry (12)" };
+            foreach (string key in keys)
+                Check(Program.AllowListStatus(keys, n => n == key) == "MATCH", "match " + key);
+            Check(Program.AllowListStatus(keys, n => false) == "CHECK_ENTRY", "stale entries");
+            Check(Program.AllowListStatus(new[] { "Entry.old", "Entry (x)", "Other" }, n => true)
+                == "NOT_FOUND", "ignore unrelated keys");
+            Check(Program.AllowListStatus(new[] { "Entry (2)" }, n => true) == "MATCH", "no unnumbered entry");
+        }
+
+        private static void CheckSessionSelection(DirectoryInfo root)
+        {
+            string path = Path.Combine(root.FullName, "Station.ap21");
+            const TiaPortalMode ui = TiaPortalMode.WithUserInterface;
+            const TiaPortalMode hidden = TiaPortalMode.WithoutUserInterface;
+            Endpoint Fake(int pid, TiaPortalMode mode, string file) =>
+                new Endpoint(pid, mode, file, () => { throw new Exception("Unexpected attach"); });
+            var original = Fake(12, ui, path);
+            var other = Fake(18, ui, path + ".other");
+            var blank = Fake(20, ui, null);
+            var privateTia = Fake(22, hidden, path);
+            Check(!typeof(IDisposable).IsAssignableFrom(typeof(Endpoint)), "snapshots are not owned handles");
+            Check(Endpoint.Select(new[] { blank, other, original }, path, true) == original, "exact UI project");
+            Check(Endpoint.Select(new[] { other }, path, false) == null, "no unrelated attachment");
+            Reject<InvalidOperationException>(() => Endpoint.Select(new[] { other }, path, true), "no unrelated UI");
+            Reject<InvalidOperationException>(() => Endpoint.Select(new[] { original, privateTia }, path, false), "ambiguous");
+            Reject<InvalidOperationException>(() => Endpoint.Select(new[] { privateTia }, path, true), "must be UI");
+            Check(original.RemainsOpen(new[] { other, Fake(12, ui, path.ToUpperInvariant()) }), "same UI after detach");
+            Check(!original.RemainsOpen(new[] { other, Fake(14, ui, path) }), "do not accept a restarted TIA");
+            Check(!original.RemainsOpen(new[] { Fake(12, hidden, path) }), "same PID but different mode");
+            Check(!original.RemainsOpen(new[] { Fake(12, ui, null) }), "project no longer open");
+        }
+
         private static void CheckTargets()
         {
             var p = new Policy { IP = "192.0.2.42", Mac = "02:00:00:00:00:42" };
@@ -42,6 +125,59 @@ namespace OpennessDesk
             Check(Field.Options(Parse("download-software")) == DownloadOptions.Software, "software");
             Check(Field.Options(Parse("download-all")) == (DownloadOptions.Hardware | DownloadOptions.Software), "full");
             Reject<InvalidOperationException>(() => Field.Options(Parse("probe")), "probe cannot download");
+            Reject<InvalidOperationException>(() => Field.Options(Parse("search")), "search cannot download");
+            Reject<InvalidOperationException>(() => Field.Options(Parse("adapters")), "adapter listing cannot download");
+            Policy.ValidateAddress(p.IP, ok.Value);
+            Reject<InvalidDataException>(() => Policy.ValidateAddress("127.0.0.1", p.Mac), "loopback target");
+            Reject<InvalidDataException>(() => Policy.ValidateAddress(p.IP, null), "missing target MAC");
+        }
+
+        private static void CheckDiscovery(string project)
+        {
+            var p = new Policy { Project = project, PlcName = "ExampleController" };
+            var adapters = Parse("adapters");
+            var search = Parse("search");
+            Check(adapters.Command == "adapters" && !adapters.Field && !adapters.Download &&
+                adapters.Required.Length == 1 && adapters.Includes("status"), "local adapter listing");
+            Check(search.Field && !search.Download && search.Required.Length == 1 &&
+                search.Includes("search"), "standalone search");
+            Check(adapters.NeedsConfirmation(p, 0), "adapter listing asks by default");
+            p.Modes["status"] = Mode.Allow;
+            Check(!adapters.NeedsConfirmation(p, 0), "status allows adapter listing");
+            Reject<UnauthorizedAccessException>(() => search.NeedsConfirmation(p, 0), "status does not grant search");
+            p.Modes["status"] = Mode.Deny;
+            p.Modes["search"] = Mode.Ask;
+            Reject<InvalidDataException>(p.Validate, "search needs selected adapter");
+            p.Adapter = "TEST"; p.Number = -1;
+            Reject<InvalidDataException>(p.Validate, "invalid adapter number");
+            p.Number = 2; p.Project = "";
+            Reject<InvalidDataException>(p.Validate, "search needs a project");
+            p.Project = project; p.PlcName = " ";
+            Reject<InvalidDataException>(p.Validate, "search needs a PLC name");
+            p.PlcName = "ExampleController";
+            Check(search.NeedsConfirmation(p, 0), "ask before choosing a target");
+            p.Modes["search"] = Mode.Allow; p.Until = 100;
+            var loaded = Policy.Decode(p.Encode());
+            Check(loaded.Adapter == p.Adapter && loaded.Number == p.Number && !search.NeedsConfirmation(loaded, 99),
+                "search by interface without IP, MAC or CPU type");
+            Reject<UnauthorizedAccessException>(() => search.NeedsConfirmation(loaded, 100), "search expired");
+            foreach (var cmd in new[] { "adapters", "probe", "download-changes", "download-software", "download-all" })
+                Reject<UnauthorizedAccessException>(() => Parse(cmd).NeedsConfirmation(loaded, 99), "search does not grant " + cmd);
+            foreach (var op in Policy.Actions.Where(a => a.Field && a.Key != "search"))
+            {
+                loaded.Modes[op.Key] = Mode.Ask;
+                Reject<InvalidDataException>(loaded.Validate, "target required for " + op.Key);
+                loaded.Modes[op.Key] = Mode.Deny;
+            }
+            loaded.Modes["probe"] = Mode.Allow;
+            loaded.CpuType = "OrderNumber:EXAMPLE/V1.0";
+            Reject<InvalidDataException>(loaded.Validate, "probe needs an address");
+            loaded.IP = "192.0.2.42";
+            Reject<InvalidDataException>(loaded.Validate, "probe needs a MAC");
+            loaded.Mac = "02:00:00:00:00:42";
+            loaded.Modes["search"] = Mode.Deny;
+            Check(!Parse("probe").NeedsConfirmation(loaded, 99), "target verification independent of search");
+            Reject<UnauthorizedAccessException>(() => search.NeedsConfirmation(loaded, 99), "probe does not grant search");
         }
 
         private static void CheckPermissions(DirectoryInfo root)
@@ -52,6 +188,7 @@ namespace OpennessDesk
             };
             File.WriteAllText(p.Project, "Offline test placeholder");
             p.RequireProject();
+            CheckDiscovery(p.Project);
             Check(p.Sources().FullName == root.FullName, "bound local source");
             Reject<InvalidDataException>(() => new Policy().RequireProject(), "unbound project");
             Reject<InvalidDataException>(() => new Policy { Project = @"..\other.ap21" }.Validate(), "relative project");
@@ -159,9 +296,13 @@ namespace OpennessDesk
             if (!root.Exists || (root.Attributes & FileAttributes.ReparsePoint) != 0 ||
                 root.EnumerateFileSystemInfos().Any()) throw new ArgumentException("Expected a new empty test directory");
             AppDomain.CurrentDomain.AssemblyResolve += Program.Resolve;
+            CheckPathsAndTrust(root);
+            CheckPasswordBinding(root);
+            CheckSessionSelection(root);
             CheckTargets();
             CheckPermissions(root);
             foreach (var cmd in new[] { "start", "stop", "unknown", "apply", "compile --force",
+                "adapters --yes", "adapters TEST", "search --stop", "search TEST",
                 "probe --start", "status --yes", "download-software --yes", "download-all --stop --stop" })
                 Reject<ArgumentException>(() => Parse(cmd.Split(' ')), cmd);
             CheckImports(root);

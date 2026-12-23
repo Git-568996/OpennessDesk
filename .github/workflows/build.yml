@@ -1,0 +1,134 @@
+name: Build and release OpennessDesk
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      sums: ${{ steps.package.outputs.sums }}
+      commit: ${{ steps.package.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build and run offline tests
+        run: ./Build.ps1 -Hosted
+
+      - name: Check standalone CLI and prepare checksums
+        id: package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $commit = git rev-parse --verify HEAD
+          if ($LASTEXITCODE -ne 0 -or $commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid checkout' }
+          $bundle = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'opennessdesk-package')
+          Copy-Item -LiteralPath ./build/OpennessDesk.exe -Destination $bundle.FullName
+          Set-Location -LiteralPath $bundle.FullName
+          $helpText = & ./OpennessDesk.exe help
+          if ($LASTEXITCODE -ne 0 -or ($helpText -join ' ') -cnotmatch 'OpennessDesk') { throw 'CLI help failed' }
+          $line = & ./OpennessDesk.exe --version
+          if ($LASTEXITCODE -ne 0 -or @($line).Count -ne 1) { throw 'CLI version failed' }
+          if ($line -cnotmatch '\AOpennessDesk (?<version>(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2})\z') {
+            throw 'Expected a three-part release version'
+          }
+          $version = $Matches.version
+          if ($env:GITHUB_REF_TYPE -ceq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw 'Tag must match the executable version exactly'
+          }
+          if (@(Get-ChildItem -Force).Count -ne 1) { throw 'Unexpected files in standalone CLI directory' }
+          Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'LICENSE') -Destination .
+          $lines = foreach ($file in 'OpennessDesk.exe', 'LICENSE') {
+            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $file"
+          }
+          [IO.File]::WriteAllText((Join-Path $bundle.FullName 'SHA256SUMS'), ($lines -join "`n") + "`n", [Text.Encoding]::ASCII)
+          $sums = (Get-FileHash -LiteralPath ./SHA256SUMS -Algorithm SHA256).Hash
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "sums=$sums" >> $env:GITHUB_OUTPUT
+          "commit=$commit" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: OpennessDesk-windows-x64
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/opennessdesk-package/OpennessDesk.exe
+            ${{ runner.temp }}/opennessdesk-package/LICENSE
+            ${{ runner.temp }}/opennessdesk-package/SHA256SUMS
+
+  release:
+    needs: build
+    if: >-
+      github.event_name == 'push' && !github.event.deleted &&
+      github.repository == 'Git-568996/OpennessDesk' && github.ref_type == 'tag' &&
+      github.ref_name == format('v{0}', needs.build.outputs.version)
+    runs-on: windows-2022
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: OpennessDesk-windows-x64
+          path: package
+
+      # Never execute the downloaded binary in the write-enabled job.
+      - name: Verify release version and all artifact files
+        working-directory: package
+        env:
+          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
+          EXPECTED_SUMS: ${{ needs.build.outputs.sums }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF_NAME -cnotmatch '\Av(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}\z' -or
+              $env:GITHUB_REF_NAME -cne "v$env:EXPECTED_VERSION") { throw 'Invalid release tag' }
+          if (@(Get-ChildItem -Force).Count -ne 3) { throw 'Unexpected artifact contents' }
+          if ((Get-FileHash -LiteralPath ./SHA256SUMS -Algorithm SHA256).Hash -cne $env:EXPECTED_SUMS) {
+            throw 'Checksum manifest mismatch'
+          }
+          $lines = foreach ($file in 'OpennessDesk.exe', 'LICENSE') {
+            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $file"
+          }
+          if ((Get-Content -Raw -LiteralPath ./SHA256SUMS) -cne (($lines -join "`n") + "`n")) {
+            throw 'Artifact checksum mismatch'
+          }
+          $info = (Get-Item -LiteralPath ./OpennessDesk.exe).VersionInfo
+          if ($info.ProductVersion -cne $env:EXPECTED_VERSION -or $info.FileVersion -cne "$env:EXPECTED_VERSION.0") {
+            throw 'Executable product version mismatch'
+          }
+
+      - name: Publish verified release
+        working-directory: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $revision = gh api "repos/Git-568996/OpennessDesk/git/ref/tags/$tag" --jq .object.sha
+          if ($LASTEXITCODE -ne 0 -or $revision -cne $env:EXPECTED_COMMIT) { throw 'Tag no longer matches build' }
+          $notes = @'
+          Windows x64 单文件版，核心 DLL 已嵌入 OpennessDesk.exe。使用工程功能前，请在本机安装 TIA Portal V21、STEP 7 和对应的 Openness V21 SDK。
+
+          可用 SHA256SUMS 核对下载文件。更新 EXE 后需重新授权并重新保存配置，请核对工程、目标设备和各项权限。
+
+          OpennessDesk 使用 MIT 许可证，详见 LICENSE。Siemens 组件遵循其各自许可。
+          '@
+          gh release create $tag ./OpennessDesk.exe ./SHA256SUMS ./LICENSE --repo Git-568996/OpennessDesk --verify-tag --title "OpennessDesk $tag" --notes $notes
+          if ($LASTEXITCODE -ne 0) { throw 'Release creation failed' }
