@@ -1,0 +1,250 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Xml;
+using System.Xml.Linq;
+using Siemens.Engineering;
+using Siemens.Engineering.SW;
+using Siemens.Engineering.SW.Blocks;
+using Siemens.Engineering.SW.ExternalSources;
+using Siemens.Engineering.SW.OpcUa;
+using Siemens.Engineering.SW.Tags;
+using Siemens.Engineering.SW.Types;
+
+namespace OpennessDesk
+{
+    // Capture the approved inputs once. A later edit cannot change the batch used for writeback.
+    internal sealed class Imports
+    {
+        private sealed class Item
+        {
+            internal string Kind, Group, Name, Description;
+            internal byte[] Content;
+            internal string Extension => Kind == "scl" || Kind == "udt" ? "." + Kind : ".xml";
+            internal string Category => Kind == "scl" ? "block" : Kind == "udt" ? "type" : Kind;
+        }
+
+        private readonly List<Item> items = new List<Item>();
+        private Imports() { }
+        internal string Summary => string.Join(Environment.NewLine, items.Select(i => i.Description));
+
+        internal static Imports Load(string[] specs, DirectoryInfo sourceRoot)
+        {
+            var batch = new Imports();
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var spec in specs)
+            {
+                var fields = spec.Split(':');
+                if (fields.Length < 2 || fields.Length > 3 ||
+                    !new[] { "scl", "udt", "block", "type", "tags", "ua" }.Contains(fields[0]))
+                    throw new ArgumentException("需要 类型:相对路径[:组名]，仅支持 scl、udt、block、type、tags、ua。");
+                var item = new Item { Kind = fields[0] };
+                if (item.Kind == "ua")
+                {
+                    if (fields.Length != 3 || Parts(fields[2]).Length != 1)
+                        throw new ArgumentException("请按 ua:相对路径.xml:接口名 指定一个现有 OPC UA 服务器接口。");
+                    item.Name = fields[2];
+                }
+                else if (fields.Length == 3) item.Group = string.Join("/", Parts(fields[2]));
+                string path = sourceRoot.FullName;
+                RejectLink(path);
+                foreach (string part in Parts(fields[1]))
+                {
+                    path = Path.Combine(path, part);
+                    RejectLink(path);
+                }
+                if (!string.Equals(Path.GetExtension(path), item.Extension, StringComparison.OrdinalIgnoreCase))
+                    throw new ArgumentException("文件类型不符，预期 " + item.Extension);
+                var raw = File.ReadAllBytes(path);
+                item.Content = raw;
+                item.Name = item.Extension == ".xml" ? XmlTarget(item) : SourceTarget(item);
+                if (string.IsNullOrWhiteSpace(item.Name) || item.Name.Any(UnsafeChar) ||
+                    !names.Add(item.Category + ":" + item.Name))
+                    throw new InvalidDataException("对象名缺失、无效或重复 " + fields[1]);
+                string target = item.Kind == "ua" ? "OPC UA" : item.Group ?? "保留原组，新增放根组";
+                using (var sha = SHA256.Create())
+                    item.Description = $"{item.Kind} {fields[1]} → {item.Name}（{target}）\r\n" +
+                        "SHA-256 " + BitConverter.ToString(sha.ComputeHash(raw)).Replace("-", "");
+                batch.items.Add(item);
+            }
+            return batch;
+        }
+
+        private static bool UnsafeChar(char c) => char.IsControl(c) ||
+            char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format;
+
+        private static string[] Parts(string path)
+        {
+            var parts = path.Split('/', '\\');
+            if (parts.Any(s => string.IsNullOrWhiteSpace(s) || s.EndsWith(".") || s != s.Trim() ||
+                s.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || s.Any(UnsafeChar)))
+                throw new ArgumentException("请使用目录内的相对路径或有效的组名。");
+            return parts;
+        }
+
+        private static void RejectLink(string path)
+        {
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("输入路径包含链接或重解析点。");
+        }
+
+        private static string SourceTarget(Item item)
+        {
+            var utf8 = new UTF8Encoding(true, true);
+            var source = utf8.GetString(item.Content).TrimStart('\uFEFF');
+            var declarations = Regex.Matches(source,
+                @"(?im)^[ \t]*(TYPE|FUNCTION_BLOCK|FUNCTION|DATA_BLOCK|ORGANIZATION_BLOCK)\b[ \t]*""([^""\r\n]+)""",
+                RegexOptions.CultureInvariant);
+            if (declarations.Count != 1 ||
+                (item.Kind == "udt") != declarations[0].Groups[1].Value.Equals("TYPE", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("每份 UTF-8 源文件应声明一个带双引号名称的对应对象。");
+            // STEP 7 uses the BOM to detect UTF-8 in external sources.
+            item.Content = utf8.GetPreamble().Concat(utf8.GetBytes(source)).ToArray();
+            return declarations[0].Groups[2].Value;
+        }
+
+        private static string XmlTarget(Item item)
+        {
+            XElement root;
+            var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null };
+            using (var stream = new MemoryStream(item.Content))
+            using (var reader = XmlReader.Create(stream, settings))
+                root = XDocument.Load(reader).Root;
+            XNamespace ua = "http://opcfoundation.org/UA/2011/03/UANodeSet.xsd";
+            if (item.Kind == "ua")
+            {
+                // Validate the envelope here. The STEP 7 importer validates the complete model on the trial copy.
+                var namespaces = root.Elements(ua + "NamespaceUris").ToArray();
+                var kinds = new[] { "UAObject", "UAObjectType", "UAVariable", "UAVariableType", "UAMethod",
+                    "UAReferenceType", "UADataType", "UAView" };
+                var nodes = root.Elements().Where(n => n.Name.Namespace == ua &&
+                    n.Name.LocalName.StartsWith("UA", StringComparison.Ordinal)).ToArray();
+                if (root.Name != ua + "UANodeSet" || namespaces.Length != 1 ||
+                    !namespaces[0].Elements(ua + "Uri").Any() ||
+                    namespaces[0].Elements().Any(e => e.Name != ua + "Uri" ||
+                        !Uri.TryCreate(e.Value, UriKind.Absolute, out _)) ||
+                    nodes.Length == 0 || nodes.Select(n => (string)n.Attribute("NodeId")).Distinct().Count() != nodes.Length ||
+                    nodes.Any(n => !kinds.Contains(n.Name.LocalName) || string.IsNullOrWhiteSpace((string)n.Attribute("NodeId")) ||
+                        string.IsNullOrWhiteSpace((string)n.Attribute("BrowseName"))))
+                    throw new InvalidDataException("OPC UA NodeSet 缺少有效的命名空间、节点标识或浏览名称。");
+                return item.Name;
+            }
+            if (root.Name == "Document")
+            {
+                var element = root.Elements().Single(e => e.Name != "Engineering" && e.Name != "DocumentInfo");
+                string name = element.Name.ToString();
+                if ((item.Kind == "block" && name.StartsWith("SW.Blocks.", StringComparison.Ordinal)) ||
+                    (item.Kind == "type" && name == "SW.Types.PlcStruct") ||
+                    (item.Kind == "tags" && name == "SW.Tags.PlcTagTable"))
+                    return (string)element.Element("AttributeList")?.Element("Name");
+            }
+            throw new InvalidDataException("XML 对象与指定类型不符。");
+        }
+
+        internal void Apply(PlcSoftware sw, DirectoryInfo staging)
+        {
+            RejectLink(staging.FullName);
+            var before = BlockIdentities(sw.BlockGroup);
+            int index = 0;
+            foreach (var item in items)
+            {
+                var file = new FileInfo(Path.Combine(staging.FullName, (++index).ToString("D3") + item.Extension));
+                using (var output = file.Open(FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    output.Write(item.Content, 0, item.Content.Length);
+                // Keep a read lease through TIA's import. A write handle would block its read-only open.
+                RejectLink(file.FullName);
+                using (file.OpenRead())
+                {
+                    if (!File.ReadAllBytes(file.FullName).SequenceEqual(item.Content))
+                        throw new IOException("暂存输入发生变化 " + item.Name);
+                    Console.WriteLine("IMPORT " + item.Kind + " " + item.Name);
+                    if (Import(sw, item, file) != item.Name)
+                        throw new InvalidOperationException("导入对象名不符 " + item.Name);
+                }
+            }
+            // Openness proxies reflect live changes. Compare captured values, including blocks
+            // not listed in the request, so a colliding XML number cannot displace another block.
+            var after = BlockIdentities(sw.BlockGroup);
+            foreach (var original in before)
+                if (!after.TryGetValue(original.Key, out var identity) || identity != original.Value)
+                    throw new InvalidOperationException(
+                        $"已有块被移除、改名、改类型或改号，取消导入 {original.Key} ({original.Value})");
+        }
+
+        private static Dictionary<string, string> BlockIdentities(PlcBlockGroup root)
+        {
+            IEnumerable<PlcBlock> Walk(PlcBlockGroup group) =>
+                group.Blocks.Concat(group.Groups.SelectMany(Walk));
+            return Walk(root).ToDictionary(b => b.Name, b => b.GetType().Name + "#" + b.Number,
+                StringComparer.Ordinal);
+        }
+
+        private static T Group<T>(T root, Item item, Func<T, IEnumerable<T>> children,
+            Func<T, string> name, Func<T, bool> contains) where T : class
+        {
+            IEnumerable<T> Walk(T group)
+            {
+                yield return group;
+                foreach (var child in children(group).SelectMany(Walk)) yield return child;
+            }
+            var current = Walk(root).SingleOrDefault(contains);
+            if (item.Group == null) return current ?? root;
+            var target = root;
+            foreach (var part in item.Group.Split('/'))
+                target = children(target).SingleOrDefault(g => name(g) == part)
+                    ?? throw new InvalidOperationException("找不到目标组 " + item.Group);
+            if (current != null && !contains(target))
+                throw new InvalidOperationException("导入不移动已有对象，原组与指定组不同 " + item.Name);
+            return target;
+        }
+
+        private static string Import(PlcSoftware sw, Item item, FileInfo file)
+        {
+            if (item.Kind == "ua")
+            {
+                var api = sw.GetService<OpcUaProvider>().CommunicationGroup.ServerInterfaceGroup
+                    .ServerInterfaces.Single(i => i.Name == item.Name);
+                bool enabled = api.Enabled;
+                api.Import(file);
+                if (api.Enabled != enabled) throw new InvalidOperationException("接口启用状态改变 " + item.Name);
+                return api.Name;
+            }
+            if (item.Kind == "tags")
+            {
+                var group = Group<PlcTagTableGroup>(sw.TagTableGroup, item, g => g.Groups,
+                    g => g.Name, g => g.TagTables.Find(item.Name) != null);
+                return group.TagTables.Import(file, ImportOptions.Override).Single().Name;
+            }
+            object destination;
+            if (item.Category == "type")
+            {
+                var group = Group<PlcTypeGroup>(sw.TypeGroup, item, g => g.Groups,
+                    g => g.Name, g => g.Types.Find(item.Name) != null);
+                if (item.Kind == "type") return group.Types.Import(file, ImportOptions.Override).Single().Name;
+                destination = group;
+            }
+            else
+            {
+                var group = Group<PlcBlockGroup>(sw.BlockGroup, item, g => g.Groups,
+                    g => g.Name, g => g.Blocks.Find(item.Name) != null);
+                if (item.Kind == "block") return group.Blocks.Import(file, ImportOptions.Override).Single().Name;
+                destination = group;
+            }
+            var src = sw.ExternalSourceGroup.ExternalSources.CreateFromFile(
+                "Import_" + Guid.NewGuid().ToString("N") + file.Extension, file.FullName);
+            try
+            {
+                var result = destination is PlcBlockUserGroup bg ? src.GenerateBlocksFromSource(bg, GenerateBlockOption.None)
+                    : destination is PlcTypeUserGroup tg ? src.GenerateBlocksFromSource(tg, GenerateBlockOption.None)
+                    : src.GenerateBlocksFromSource(GenerateBlockOption.None);
+                var generated = result.Single();
+                return item.Kind == "udt" ? ((PlcType)generated).Name : ((PlcBlock)generated).Name;
+            }
+            finally { src.Delete(); }
+        }
+    }
+}

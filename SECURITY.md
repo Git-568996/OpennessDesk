@@ -1,0 +1,28 @@
+# 安全与授权
+
+OpennessDesk 使用当前 Windows 账户的权限访问博图。现场下载和启停回调尚未在真实设备上验证。请在受控的工程站和隔离测试环境中评估适用性。
+
+## 三层授权
+
+- **Windows** 控制账户能否使用 Openness。请由管理员按需管理本机 `Siemens TIA Openness` 组。
+- **博图** 控制哪个应用可以附加。管理员选择“全部选是”后，授权适用于本机所有博图实例。V21 起允许列表跨版本共享。EXE 路径、修改时间或文件内容变化会触发重新确认。详见 [Siemens Openness V21 防火墙说明](https://docs.tia.siemens.cloud/r/es-es/v21/tia-portal-openness-api-para-la-automatizacion-de-flujos-de-trabajo-de-ingenieria/tia-portal-openness-api/funciones-generales/firewall-de-tia-portal-openness?contentId=w4xSJpb0Irub0DAMfJKD_g)。
+- **工具面板** 限制工程、PLC、现场目标和操作。直接授权后，同一 Windows 账户下的程序也可以调用。面板无法隔离同账户下的恶意进程。脚本、AI 助手及其宿主仍受各自的执行权限控制。
+
+仅信任已检查来源和路径的专用 EXE。不要给通用脚本宿主授予长期访问权限。建议日常只直接授权确有需要的离线操作，写回原工程保留逐次确认，现场权限平时保持禁用。
+
+## 现场使用前
+
+1. 独立核对现场设备、工程版本、PLC 软件名称和 CPU 类型。核对 IP、MAC 与本机网卡。网络发现结果仅代表采集当时的状态，不能替代对实物和证书的核验。
+2. 确认人员和设备处于可安全下载的状态，落实现场联锁、停机和恢复措施。软件增量下载也可能立即改变输出。离线工程归档无法恢复 PLC 的全部运行时数据。
+3. 分别评估下载范围、是否允许停机及是否允许下载后启动。可选的启停参数只允许博图在相应回调中作出选择，不能保证回调发生或 CPU 已达到预期状态。详见 [Siemens V21 下载过程中的 CPU 启停](https://docs.tia.siemens.cloud/r/en-us/v21/tia-portal-openness-api-for-automation-of-engineering-workflows/tia-portal-openness-api/functions-for-accessing-the-data-of-a-plc-device/functions-for-downloading-data-to-plc-device/running-and-stopping-plc)。
+4. 下载结束后独立确认 CPU 运行状态、诊断信息和现场输出。若出现超时、异常或回调被拒，先按可能已部分执行处理，查明实际状态后再决定是否继续。
+
+## 撤销权限
+
+在面板中将对应操作改为“禁止”并保存。关闭全部现场访问可使用“全部禁止现场操作”后保存。通过 `permissions` 核对生效结果。修改权限或等待授权到期无法撤回已经提交的下载，也不能代替紧急停止。
+
+如需撤销博图对 EXE 的长期信任，先结束相关操作并退出工具。由管理员核对 `HKEY_LOCAL_MACHINE\SOFTWARE\Siemens\Automation\Openness\AllowList` 中匹配此 EXE 路径的条目，仅移除对应授权。保留其他程序的条目。重新附加时应再次出现博图确认提示。详见 [V21 允许列表变更](https://docs.tia.siemens.cloud/r/en-us/v21/readme-tia-portal-openness/major-changes-for-long-term-stability-in-tia-portal-openness-v21)。
+
+## 报告安全问题
+
+请优先使用仓库提供的私密安全报告渠道。若未启用，可先公开请求维护者提供私密联系方式。请勿在公开问题中上传工程文件、设备标识、网络配置、归档、权限文件或含有敏感信息的日志。建议使用虚构工程和脱敏步骤描述问题。
