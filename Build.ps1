@@ -16,7 +16,7 @@ $manifest = Join-Path $eng 'engine.sha256'
 $binary = 'OpennessDesk.exe'
 $exe = Join-Path $build $binary
 $tests = Join-Path $stage 'OfflineTests.exe'
-$engineFiles = 'Paths.cs','Policy.cs','Field.cs','PlcPassword.cs','Portal.cs','Imports.cs','Snapshot.cs','EngineAssembly.cs'
+$engineFiles = 'Paths.cs','Policy.cs','Field.cs','Softbus.cs','PlcPassword.cs','Portal.cs','Imports.cs','Snapshot.cs','EngineAssembly.cs'
 $engineSources = $engineFiles | ForEach-Object { Join-Path $PSScriptRoot $_ }
 $appSources = 'Bootstrap','Program','Panel','Appearance','ProjectPanel','NetworkPanel','LogView','Guide','Updates','Version' |
     ForEach-Object { Join-Path $PSScriptRoot "$_.cs" }
@@ -79,7 +79,9 @@ if ($Hosted) {
         if (![IO.File]::Exists($ref)) { throw "Install TIA Portal V21 Openness and STEP 7. Missing $ref" }
         "/reference:$ref"
     }
-    & $csc @flags /target:library "/out:$engine" @testRefs @engineSources
+    $sim = Join-Path ([Environment]::GetFolderPath('CommonProgramFilesX86')) 'Siemens\PLCSIMADV\API\8.0\Siemens.Simatic.Simulation.Runtime.Api.x64.dll'
+    if (![IO.File]::Exists($sim)) { throw 'Install the S7-PLCSIM Advanced V8.0 x64 API or use -Hosted for a cached engine.' }
+    & $csc @flags /target:library "/out:$engine" @testRefs "/reference:$sim" @engineSources
     if ($LASTEXITCODE -ne 0) { throw 'Engine build failed' }
     $testFile = Join-Path $PSScriptRoot 'Tests.cs'
 }
@@ -96,7 +98,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Icon generation failed' }
 $flags += @('/target:exe',"/win32icon:$icon","/reference:$engine")
 & $csc @flags /main:OpennessDesk.Bootstrap "/resource:$engine,$dll" "/out:$exe" @appSources
 if ($LASTEXITCODE -ne 0) { throw 'Application build failed' }
-& $csc @flags /main:OpennessDesk.Tests "/out:$tests" @testRefs @appSources $testFile
+& $csc @flags /main:OpennessDesk.Tests "/out:$tests" @testRefs @appSources $testFile (Join-Path $PSScriptRoot 'BindingTests.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Test build failed' }
 $fixtures = Join-Path $build ('tests-' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($fixtures)

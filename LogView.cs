@@ -29,6 +29,7 @@ namespace OpennessDesk
                 case "detach": return "断开博图";
                 case "saved": return "保存工程";
                 case "adapters": return "读取网卡";
+                case "instances": return "读取仿真实例";
                 case "search": return "搜索 PLC";
                 case "probe": return "核对设备";
                 default: return Policy.Actions.FirstOrDefault(a => a.Key == key)?.Title ?? key;

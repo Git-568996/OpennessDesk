@@ -16,7 +16,9 @@ OpennessDesk 把常用工程操作集中到一个固定的 EXE。你可以在中
 
 ## 构建与安装
 
-需要 Windows x64、已安装的 TIA Portal V21 和 STEP 7、原生 Openness、.NET Framework 4.8 以及带 C# 编译器的 Visual Studio 2022 Build Tools。使用 Openness 的 Windows 账户须属于本机 `Siemens TIA Openness` 组。
+构建需要 Windows x64、.NET Framework 4.8 以及带 C# 编译器的 Visual Studio 2022 Build Tools。默认构建和 `-RefreshEngine` 还需要本机 TIA Portal V21、STEP 7、原生 Openness 及 S7-PLCSIM Advanced V8.0 x64 API。使用 `-Hosted` 可从仓库中已校验的工程组件构建，无需安装 Siemens SDK。
+
+运行时仅 Softbus 实例功能需要上述仿真 API。真实 PLC 和 TCP/IP 仿真 PLC 通过博图的 PN/IE 接口访问。使用 Openness 的 Windows 账户须属于本机 `Siemens TIA Openness` 组。
 
 在仓库根目录打开 PowerShell。仅构建时运行 `.\Build.ps1`，产物为 `build\OpennessDesk.exe`。日常使用请安装到固定位置。
 
@@ -31,7 +33,7 @@ $desk = Join-Path $env:LOCALAPPDATA 'OpennessDesk\OpennessDesk.exe'
 
 ### GitHub Actions
 
-本地默认构建从源码编译全部内容。维护者变更工程组件时，请在有 V21 SDK 的 Windows x64 电脑执行 `.\Build.ps1 -RefreshEngine`，通过离线检查后，将组件源码、`eng/OpennessDesk.Engine.dll` 和 `eng/engine.sha256` 一同提交。DLL 仅含本项目的代码。清单可检测源码与缓存版本的意外不一致，不能代替对提交的审查。可在本机运行 `.\Build.ps1 -Hosted` 复现托管机流程。
+本地默认构建从源码编译全部内容。维护者变更工程组件时，请在已安装 V21 SDK 和 PLCSIM Advanced V8.0 x64 API 的电脑执行 `.\Build.ps1 -RefreshEngine`，通过离线检查后，将组件源码、`eng/OpennessDesk.Engine.dll` 和 `eng/engine.sha256` 一同提交。DLL 仅含本项目的代码。清单可检测源码与缓存版本的意外不一致，不能代替对提交的审查。可在本机运行 `.\Build.ps1 -Hosted` 复现托管机流程。
 
 [构建工作流](.github/workflows/build.yml) 在 Windows 上核对工程组件与源码摘要，编译桌面程序和 CLI，将工程组件嵌入 EXE，运行不依赖博图的测试及独立启动检查。发布时更新 `Version.cs`，待主分支检查通过后，在同一提交推送匹配的轻量标签（如 `v1.0.0`）。发布任务只上传核验过的 EXE、校验清单和许可文件。
 
@@ -58,9 +60,9 @@ $desk = Join-Path $env:LOCALAPPDATA 'OpennessDesk\OpennessDesk.exe'
 
 ## 命令与权限
 
-**同一工程中已保存的所有 PLC 共用一套权限、现场直接授权期限和源文件根目录。** 每台 PLC 分别保存 PN/IE 网卡名称及序号、IP、MAC 和访问密码。修改权限会同时影响列表中的所有 PLC。
+**同一工程中已保存的所有 PLC 共用一套权限、现场直接授权期限和源文件根目录。** 每台 PLC 分别保存绑定方式、目标和访问密码。给仿真 PLC 开通下载权限时，同一列表中绑定的真实 PLC 也会获得该权限。
 
-切换到其他工程时，面板将新工程的现场权限重置为禁止。保存后再配置网卡、目标地址和现场权限。保存前可点击“撤销修改”恢复原工程及其设置。
+切换到其他工程时，面板将新工程的现场权限重置为禁止。保存后再配置绑定目标和现场权限。保存前可点击“撤销修改”恢复原工程及其设置。
 
 用 `permissions` 查看已保存的 PLC 列表和默认项。每条工程命令只选择一台 PLC。可在命令名后加 `--plc <名称>` 临时指定目标，不改变已保存的默认项。名称区分大小写，必须唯一匹配。假设默认 PLC 为 `Main`，另有一台 `Sub`，可分别读取状态。
 
@@ -69,16 +71,17 @@ $desk = Join-Path $env:LOCALAPPDATA 'OpennessDesk\OpennessDesk.exe'
 & $desk status --plc Sub
 ```
 
-刷新网卡、搜索 PLC 和单独核对设备无需 OpennessDesk 授权或逐次确认，仍需满足 Windows 和博图的访问要求。其余权限项可选“禁止”“每次确认”或“直接授权”。组合操作检查所有依赖项，任一项被禁止或已过期都会阻止执行。直接授权适用于同一 Windows 账户下所有能调用此工具的程序。
+列出实例、刷新网卡、搜索 PLC 和单独核对设备无需 OpennessDesk 授权或逐次确认，仍受 Windows 和所用 Siemens 组件的访问限制。其余权限项可选“禁止”“每次确认”或“直接授权”。组合操作检查所有依赖项，任一项被禁止或已过期都会阻止执行。直接授权适用于同一 Windows 账户下所有能调用此工具的程序。
 
 在[现场权限页](docs/permissions.png)可以为下载和启停设置直接授权期限，可选 30 分钟、2 小时、8 小时或长期。到期后相关操作被禁止。授权保存在当前用户的 `%LOCALAPPDATA%\OpennessDesk\permissions.bin`，使用 Windows DPAPI 保护。操作记录 `history.tsv` 位于同一目录，含本机路径及操作目标，不要公开。
 
 | 命令 | 用途 | 所需权限 |
 | --- | --- | --- |
 | `status` | 查看工程、PLC 类型、块统计和本机 PN/IE 网卡 | 读取工程 |
+| `instances` | 列出本机已上电的 Softbus 实例及接口，无需保存工程，不接受 `--plc` | 无需工具授权 |
 | `adapters` | 读取所选 PLC 的工程 CPU 型号和博图列出的 PN/IE 网卡，不搜索设备 | 无需工具授权 |
-| `search` | 仅在所选 PLC 已保存的网卡上搜索可访问设备 | 无需工具授权 |
-| `probe` | 单独核对已绑定 PLC 的 IP 和 MAC | 无需工具授权 |
+| `search` | 在所选 PLC 已保存的网卡上搜索设备，仅适用于真实 PLC 和 TCP/IP 仿真 PLC | 无需工具授权 |
+| `probe` | 单独核对已绑定的网络设备或本机 Softbus 实例 | 无需工具授权 |
 | `export` | 导出工程快照 | 导出快照 |
 | `archive` | 新建工程归档 | 工程归档 |
 | `trial` | 还原归档，在副本中按需导入、编译并重开检查 | 副本试编、工程归档 |
@@ -88,7 +91,7 @@ $desk = Join-Path $env:LOCALAPPDATA 'OpennessDesk\OpennessDesk.exe'
 | `download-software` | 完整软件下载 | 完整软件下载、工程归档 |
 | `download-all` | 硬件和软件下载 | 硬件和软件下载、工程归档 |
 
-执行 `probe` 或下载前，须为所选 PLC 绑定 CPU 型号、网卡、IP 和 MAC。**三种下载都会在提交前自动核对目标**，无需预先执行 `search` 或 `probe`。即使刚刚核对成功，下载时也会重新核对。核对失败时不会提交下载。
+执行 `probe` 或下载前，须完整绑定所选 PLC，并在博图界面中打开已保存的工程，保持离线且没有未保存的修改。**三种下载都会在提交前自动核对目标**，无需预先执行 `search` 或 `probe`。核对失败时不会提交下载，也不会切换绑定方式或网卡。
 
 工程归档和快照分别保存在当前用户的 `Documents\OpennessDesk\Archives` 和 `Documents\OpennessDesk\Exports`。原工程写入前先自行保存手头的修改。写入失败时应检查博图是否还有未保存的改动。
 
@@ -108,26 +111,43 @@ $inputs = @('udt:Types/Example.udt', 'scl:Blocks/Example.scl')
 
 ## 查找设备和配置目标
 
-保存工程和 PLC 列表后，打开“现场 PLC”页。列表每行显示一台 PLC 的名称、IP 和 MAC。点击该行末尾的“指定地址”打开对话框，编辑这台 PLC 的配置。“项目设置”中的默认 PLC 保持不变。
+在“项目设置”中读取工程 PLC，打开“现场 PLC”页，点击对应行的“指定地址”，选择绑定方式。这里的操作不会更改默认 PLC。
 
-![现场 PLC 地址列表，使用模拟数据](docs/field.png)
+![现场 PLC 列表示例，使用模拟数据](docs/field.png)
 
-在对话框中点击“刷新网卡”，按名称和序号选择 PN/IE 网卡。
+### Softbus 仿真 PLC
+
+1. 在本机 S7-PLCSIM Advanced 中将 Online Access 设为 `PLCSIM`（Softbus），启动与工程 CPU 对应的实例。已上电且处于 STOP 的实例也可选择。
+2. 在“指定地址”中选择“Softbus 仿真 PLC”。窗口自动列出本机已上电的实例，每个接口一行。实例有变化时点击“刷新实例”。
+3. 选中目标实例及接口，如 `X1`。核对 CPU 订货号、状态和 IP，确认 IP 与工程中该接口一致。**无需选择网卡或填写 MAC**。点击“确定”，再点击“保存设置”。
+
+![选择 Softbus 实例，使用模拟数据](docs/softbus.png)
+
+也可通过安装版运行 `& $desk instances` 独立列出本机实例，无需打开博图或保存工程。若找不到可用实例，请先检查 `& $desk doctor` 中的仿真 API 安装状态、实例供电及通信模式。实例 IP 缺失、重复或订货号不匹配时，请核实仿真组态后再刷新。绑定操作不会创建、上电、关闭实例或自动修改 IP。
+
+### 真实 PLC 和 TCP/IP 仿真 PLC
+
+保存工程和 PLC 列表后，在“指定地址”中选择对应模式，点击“刷新网卡”。
+
+- **真实 PLC** 选择连接目标设备的 PN/IE 网卡，核对名称和序号。
+- **TCP/IP 仿真 PLC** 先在 PLCSIM Advanced 中选择 `TCP/IP Single Adapter`，本机隔离仿真时将 TCP/IP communication 设为 `<Local>`，并避免其他物理网卡与仿真实例同网段。启动实例后，在工具中选择 `Siemens PLCSIM Virtual Ethernet Adapter`。请使用虚拟 CPU 接口的 MAC，勿填电脑虚拟网卡的 MAC。参见 [西门子本机通信说明](https://docs.tia.siemens.cloud/r/simatic_s7_1500_et_200mp_manual_collection_enus_21/comprehensive-information/cpu-function-manuals/s7-plcsim-advanced/communication-paths/local-communication)和[控制面板设置](https://support.industry.siemens.com/cs/attachments/109997788/s7-plcsim_advanced_function_manual_en-US_en-US.pdf#page=56)。
+
+两种模式均可按以下方式指定 IP 和 MAC。
 
 - 已知目标地址时，可直接**手动填写 IP 和 MAC**，无需搜索。可以先保存地址，等选择网卡并保存后再核对或下载。
-- 如需**从搜索结果填入**，请在博图界面中打开已保存的工程，保持离线且没有未保存的修改。点击“搜索 PLC”通过所选网卡发送发现请求，无需先保存网卡或修改权限。结果可能包含其他站点。核对设备铭牌、IP 和 MAC 后选择设备，点击“填入所选地址”。地址缺失、无效或重复时不能回填。
+- 如需**从搜索结果填入**，请在博图界面中打开已保存的工程，保持离线且没有未保存的修改。点击“搜索 PLC”通过所选网卡发送发现请求，无需先保存网卡或修改权限。结果可能包含其他站点。核对设备或仿真实例、IP 和 MAC 后选择目标，点击“填入所选地址”。地址缺失、无效或重复时不能回填。
 
 同一工程中，多台 PLC 选用同一网卡时可复用最近一次完成的搜索结果。每次打开对话框都需重新选择设备。“已分配给”显示已使用该地址的 PLC 名称，包括列表中尚未保存的修改。在窗口内更换网卡会清空刚从搜索结果填入的地址。搜索不会自动绑定目标、启动监控或下载。
 
-![指定地址对话框，使用模拟搜索结果](docs/address.png)
+![网卡绑定示例，使用模拟搜索结果](docs/address.png)
+
+### 保存与核对
 
 如需使用访问密码，可在对话框中为本台 PLC 输入密码或点击“清除密码”。相同目标留空保持原值，密码不能跨目标使用。请勿把密码传到命令行、工单或 AI 对话。
 
-点击“确定”返回列表，只更新当前行的草稿。点击“取消”会保留原行内容。逐台核对后，点击**“保存设置”**一次保存所有行的修改。未绑定现场地址的 PLC 不能执行 `probe` 或下载。
+点击“确定”返回列表，只更新当前行的草稿。点击“取消”会保留原行内容。逐台核对后，点击**“保存设置”**一次保存所有行的修改。更换绑定方式或目标后，原密码将被清除。
 
-命令行可用 `adapters --plc Sub` 列出接口。需要搜索时，`search --plc Sub` 只使用为 `Sub` 保存的网卡。未选网卡时请先在面板中配置并保存。
-
-如需仿真，可先建立受支持的 [S7-PLCSIM Advanced](https://sieportal.siemens.com/en-us/products-services/10317038) 实例，使用隔离的 TCP/IP 网络并选择 Siemens PLCSIM Virtual Ethernet Adapter。工具只使用博图提供的 PN/IE 接口，不创建仿真实例。未找到目标时请检查仿真、通信模式和地址，禁止自动切换到物理网卡。
+运行 `& $desk permissions` 检查已保存的目标，再用 `& $desk probe --plc Sub` 单独核对。将 `Sub` 换成工程 PLC 软件名称，Softbus 模式下仍使用该名称。网卡模式另可用 `adapters --plc Sub` 列出接口，`search --plc Sub` 只在已保存的网卡上搜索。
 
 ## 操作日志
 
@@ -135,7 +155,9 @@ $inputs = @('udt:Types/Example.udt', 'scl:Blocks/Example.scl')
 
 ## 现场边界
 
-现场操作还要求指定工程已在博图界面中打开。请独立核对所选 PLC 的工程 CPU 类型标识、现场 IP、MAC、PN/IE 网卡名称及序号。`search`、`probe` 和下载前的自动核对都会访问现场网络。当前下载流程要求所选网卡下存在唯一目标接口。无法自动处理的证书、身份验证、数据重置或特殊模块回调将中断操作。
+网卡模式的 `search`、`probe` 和下载前核对会访问所选网络。Softbus 通过本机 `PN/IE → PLCSIM` 查找目标接口，不发起网卡搜索。所有模式都要求唯一匹配目标。未知证书、主密钥、数据重置或其他不支持的回调会中断操作。
+
+仿真下载前，请在博图中确认已启用“编译块时支持仿真”（Support simulation during block compilation）。工具不会自动修改此设置。详见[西门子仿真下载要求](https://docs.tia.siemens.cloud/r/simatic_s7_1500_et_200mp_manual_collection_enus_21/comprehensive-information/cpu-function-manuals/s7-plcsim-advanced/simulating/simulating-a-cpu/downloading-a-step-7-project)。
 
 下载可分别申请 `--stop` 和 `--start` 权限，仅在博图请求对应下载回调时生效。工具不提供独立 CPU 启停命令。具体限制与复核要求见 [SECURITY.md](SECURITY.md)。
 

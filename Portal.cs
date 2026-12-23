@@ -208,6 +208,9 @@ namespace OpennessDesk
             bool askArchive = policy.Modes["archive"] == Mode.Ask;
             if (req.Download)
             {
+                if (policy.Kind != BindingKind.Physical &&
+                    project.GetService<PlcSimulationSettingsProvider>()?.IsSimulationDuringBlockCompilationEnabled != true)
+                    throw new InvalidOperationException("仿真下载要求工程启用“编译块时支持仿真”，请在博图中核对并重新编译。");
                 Consistent();
                 if (askArchive) authorize(note + "\r\n将先生成工程归档，再核对设备并下载。");
             }

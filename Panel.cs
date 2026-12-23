@@ -15,7 +15,7 @@ namespace OpennessDesk
     {
         internal static bool Edit(Policy policy, Func<string> authorize, Func<string> trustStatus, Action<Policy> savePolicy,
             string suggestedProject = "", string suggestedRoot = "", Func<Request, string, NetworkResult> query = null,
-            Func<string, PlcInfo[]> listPlcs = null)
+            Func<string, PlcInfo[]> listPlcs = null, Func<SimEndpoint[]> listInstances = null)
         {
             using (var form = Window("OpennessDesk  " + Program.Version + "  ·  访问权限", 1060, 800))
             {
@@ -44,7 +44,7 @@ namespace OpennessDesk
                 Row(sourceGroup, Note(root.AccessibleName, Ink, true));
                 Row(sourceGroup, Inset(root), pickRoot);
                 Row(sourceGroup, Note("仅在导入源文件时需要。请选择专用目录，避免授权读取无关文件。", Muted));
-                const string scope = "列表中所有 PLC 共用权限和有效期。网卡、IP、MAC 和密码按 PLC 分别设置。";
+                const string scope = "列表中所有 PLC 共用权限和有效期。每台 PLC 单独指定真实设备或仿真实例及访问密码。";
                 var scopeNotice = Notice(scope);
                 Row(settings, scopeNotice);
                 pickRoot.Click += (s, e) => {
@@ -52,7 +52,7 @@ namespace OpennessDesk
                         if (dialog.ShowDialog(form) == DialogResult.OK) root.Text = dialog.SelectedPath;
                 };
                 bool dirty = false;
-                var picker = new DevicePicker(form, devices, policy, project, query);
+                var picker = new DevicePicker(form, devices, policy, project, query, listInstances);
                 var expiry = Options(0, "保留原值（" + Deadline(policy.Until) + "）", "30 分钟", "2 小时", "8 小时", "长期有效");
                 expiry.Width = expiry.DropDownWidth = 320;
                 var allowReads = Button("直接授权读取、导出、归档和副本试编");
@@ -64,7 +64,7 @@ namespace OpennessDesk
                 Rule(limits);
                 Row(limits, Note("现场直接授权期限", Ink, true), expiry);
                 limits.SizeChanged += (s, e) => expiry.Width = Math.Min(expiry.DropDownWidth, limits.Width / 2);
-                Row(limits, Note("下载需工程归档权限。下载前自动核对 IP 和 MAC，核对失败即中止。启停仅限下载流程。", Warning));
+                Row(limits, Note("下载需工程归档权限。下载前自动核对网络设备或 Softbus 实例，核对失败即中止。启停仅限下载流程。", Warning));
                 Row(limits, Note("直接授权到期后，对应操作将被禁止。刷新网卡、搜索和核对设备不受影响。", Muted));
 
                 var offlineActions = Group(offline);
@@ -173,7 +173,7 @@ namespace OpennessDesk
                         bool other = !string.Equals(project.Project, policy.Project, StringComparison.OrdinalIgnoreCase);
                         if (other) DenyField();
                         scopeNotice.Text = other && policy.Project.Length > 0 ? scope +
-                            "\r\n切换工程后现场权限已重置为禁止。保存后可重新配置网卡和现场权限。" : scope;
+                            "\r\n切换工程后现场权限已重置为禁止。保存后可重新配置目标和现场权限。" : scope;
                     }
                     currentPath = project.Project;
                     Changed(s, e);
@@ -207,7 +207,7 @@ namespace OpennessDesk
                             var allowed = Policy.Actions.Where(op => draft.Modes[op.Key] == Mode.Allow).Select(op => op.Title).ToArray();
                             var before = string.IsNullOrWhiteSpace(policy.Project) ? "" : "\r\n\r\n原设置\r\n" + Binding(policy);
                             var details = "保存后，以下所有 PLC 共用一套权限和有效期。\r\n" + Binding(draft) +
-                                "\r\n目标或网卡改变时将清除对应的旧密码。\r\n\r\n直接授权的操作    " +
+                                "\r\n绑定方式或目标改变时将清除对应的旧密码。\r\n\r\n直接授权的操作    " +
                                 (allowed.Length == 0 ? "无" : string.Join("、", allowed)) +
                                 "\r\n\r\n如需调整授权，请取消并检查离线或现场权限。" + before;
                             if (!Confirm("确认项目与权限范围", details, false, form)) return;
@@ -217,10 +217,10 @@ namespace OpennessDesk
                             var details = "在授权有效期内，所有列出的 PLC 共用以下直接授权。\r\n" +
                                 "此 Windows 用户下的其他程序也能通过该工具调用这些操作。\r\n\r\n" +
                                 Binding(draft) + "\r\n" +
-                                "只有已绑定网卡、IP 和 MAC 的 PLC 才能核对或下载。\r\n" +
+                                "只有完整绑定网络目标或 Softbus 实例的 PLC 才能核对或下载。\r\n" +
                                 $"有效期    {Deadline(draft.Until)}\r\n\r\n" +
                                 string.Join("\r\n", direct.Select(op => "• " + op.Title + "    " + op.Detail)) +
-                                "\r\n\r\n我已知悉这些操作会影响真实设备，并已核实目标、设备状态和现场安全条件。";
+                                "\r\n\r\n我已核实绑定方式和目标。授权也适用于列表中的真实设备，已确认设备状态和现场安全条件。";
                             if (!Confirm("确认现场直接授权", details, true, form)) return;
                         }
                         savePolicy(draft);
@@ -243,8 +243,9 @@ namespace OpennessDesk
             }
         }
 
-        private static bool SamePlcs(PlcInfo[] a, PlcInfo[] b) =>
+        internal static bool SamePlcs(PlcInfo[] a, PlcInfo[] b) =>
             a.Length == b.Length && a.Zip(b, (x, y) => x.Name == y.Name && x.CpuType == y.CpuType &&
+                x.Kind == y.Kind && x.InstanceName == y.InstanceName && x.SimInterface == y.SimInterface &&
                 x.Adapter == y.Adapter && x.Number == y.Number &&
                 x.IP == y.IP && x.Mac == y.Mac && x.PasswordBlob == y.PasswordBlob).All(equal => equal);
 
@@ -252,8 +253,7 @@ namespace OpennessDesk
             $"工程    {p.Project}\r\n默认 PLC    {p.PlcName}\r\n" +
             "源目录    " + (string.IsNullOrEmpty(p.SourceRoot) ? "未设置" : p.SourceRoot) + "\r\n" +
             $"共享权限的 PLC（{p.Plcs.Length} 台）\r\n" +
-            string.Join("\r\n", p.Plcs.Select(plc => $"{plc.Name}    {plc.CpuType}    {plc.InterfaceText}    " +
-                (plc.IP.Length == 0 ? "未绑定现场地址" : plc.IP + "    " + plc.Mac) +
+            string.Join("\r\n", p.Plcs.Select(plc => $"{plc.Name}    {plc.CpuType}    {plc.Target}" +
                 (plc.PasswordBlob.Length > 0 ? "    已设密码" : "")));
 
         private static TableLayoutPanel Strip()
@@ -324,7 +324,8 @@ namespace OpennessDesk
             var allPlcs = Entry("共享权限的 PLC");
             var root = Entry("源文件根目录");
             var cpu = Entry("默认 PLC 型号");
-            var adapter = Entry("默认 PLC 网卡");
+            var kind = Entry("默认 PLC 绑定方式");
+            var adapter = Entry("网卡或仿真实例");
             var ip = Entry("默认 PLC IP");
             var mac = Entry("默认 PLC MAC");
             Add("离线权限", offline);
@@ -345,9 +346,11 @@ namespace OpennessDesk
                 Set(allPlcs, policy.Project.Length == 0 ? "" : string.Join("、", policy.Plcs.Select(x => x.Name)));
                 Set(root, policy.SourceRoot);
                 Set(cpu, policy.CpuType);
-                Set(adapter, string.IsNullOrEmpty(policy.Adapter) ? "" : $"{policy.Adapter}（序号 {policy.Number}）");
+                var selected = policy.Plcs.FirstOrDefault(x => x.Name == policy.PlcName);
+                Set(kind, selected?.KindText);
+                Set(adapter, selected?.InterfaceText);
                 Set(ip, policy.IP);
-                Set(mac, policy.Mac);
+                Set(mac, policy.Kind == BindingKind.Softbus ? "Softbus 无需 MAC" : policy.Mac);
                 table.ResumeLayout();
             };
         }

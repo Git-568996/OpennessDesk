@@ -7,7 +7,7 @@ using System.Text;
 namespace OpennessDesk
 {
     // Runs without Siemens, a TIA project, network access, or installed permissions.
-    internal static class Tests
+    internal static partial class Tests
     {
         private static int count;
         private static void Check(bool result, string name)
@@ -46,6 +46,7 @@ namespace OpennessDesk
             Check(LogView.Parse(time + "plcs\tcompleted").Action == "读取 PLC 列表", "project discovery event");
             Check(LogView.Parse(time + "probe\tcompleted").Action == "核对设备", "probe event");
             Check(LogView.Parse(time + "adapters\tcompleted").Action == "读取网卡", "adapters event");
+            Check(LogView.Parse(time + "instances\tcompleted").Action == "读取仿真实例", "instances event");
             var lines = string.Concat(Enumerable.Range(0, 510).Select(i => time + "search\tcompleted " + i + "\n"));
             using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(lines + "partial")))
             {
@@ -159,6 +160,7 @@ namespace OpennessDesk
             UpdatesAndLogs();
             Devices(args.Single());
             MultiplePlcs(args.Single());
+            CheckBindings(args.Single());
             Console.WriteLine("PASS " + count + " hosted checks");
             return 0;
         }

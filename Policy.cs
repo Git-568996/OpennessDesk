@@ -11,6 +11,7 @@ using System.Text.RegularExpressions;
 namespace OpennessDesk
 {
     internal enum Mode { Deny, Ask, Allow }
+    internal enum BindingKind { Physical, TcpIp, Softbus }
 
     internal sealed class Operation
     {
@@ -25,11 +26,20 @@ namespace OpennessDesk
     internal sealed class PlcInfo
     {
         internal string Name, CpuType;
+        internal BindingKind Kind;
         internal string Adapter = "", IP = "", Mac = "", PasswordBlob = "";
+        internal string InstanceName = "", SimInterface = "";
         internal int Number = 1;
-        internal string InterfaceText => Adapter.Length == 0 ? "未选网卡" : $"{Adapter}    #{Number}";
-        internal bool HasTarget => Adapter.Length > 0 && IP.Length > 0 && Mac.Length > 0 &&
-            !string.IsNullOrWhiteSpace(CpuType);
+        internal string KindText => Kind == BindingKind.Softbus ? "Softbus 仿真 PLC" :
+            Kind == BindingKind.TcpIp ? "TCP/IP 仿真 PLC" : "真实 PLC";
+        internal string InterfaceText => Kind == BindingKind.Softbus ?
+            (InstanceName.Length == 0 ? "未选实例" : $"{InstanceName}    {SimInterface}") :
+            (Adapter.Length == 0 ? "未选网卡" : $"{Adapter}    #{Number}");
+        internal string Target => KindText + "    " + InterfaceText +
+            (IP.Length == 0 ? "    未绑定" : "    " + IP + (Mac.Length == 0 ? "" : "    " + Mac));
+        internal bool HasTarget => !string.IsNullOrWhiteSpace(CpuType) && IP.Length > 0 &&
+            (Kind == BindingKind.Softbus ? InstanceName.Length > 0 && SimInterface.Length > 0 :
+                Adapter.Length > 0 && Mac.Length > 0);
 
         internal PlcInfo(string name, string cpuType)
         {
@@ -63,6 +73,9 @@ namespace OpennessDesk
         private PlcInfo selected;
         internal string PlcName => selected?.Name ?? "";
         internal string CpuType => selected?.CpuType ?? "";
+        internal BindingKind Kind => selected?.Kind ?? BindingKind.Physical;
+        internal string InstanceName => selected?.InstanceName ?? "";
+        internal string SimInterface => selected?.SimInterface ?? "";
         internal string IP { get => selected?.IP ?? ""; set => selected.IP = value; }
         internal string Mac { get => selected?.Mac ?? ""; set => selected.Mac = value; }
         internal string PasswordBlob { get => selected?.PasswordBlob ?? ""; set => selected.PasswordBlob = value; }
@@ -70,7 +83,7 @@ namespace OpennessDesk
         internal int Number { get => selected?.Number ?? 1; set => selected.Number = value; }
         internal long Until;
         internal string Revision = "default";
-        internal string Target => $"{IP}   {Mac}   PN/IE  {Adapter}  #{Number}";
+        internal string Target => selected?.Target ?? "未绑定";
         internal bool HasTarget => selected?.HasTarget == true;
 
         private static bool InvalidField(string value) =>
@@ -162,12 +175,37 @@ namespace OpennessDesk
             if (Project.Length > 0 || Plcs.Length > 0) CheckNames(Plcs);
             var addresses = new HashSet<string>();
             var macs = new HashSet<string>();
+            var instances = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var softbusAddresses = new HashSet<string>();
             bool field = Actions.Any(a => a.Field && Modes[a.Key] != Mode.Deny);
             foreach (var plc in Plcs)
             {
-                if (plc.Adapter != "" || plc.Number < 0) ValidateCard(plc.Adapter, plc.Number);
-                if (InvalidField(plc.IP) || InvalidField(plc.Mac) || plc.PasswordBlob == null || plc.PasswordBlob.Any(char.IsControl))
+                if (!Enum.IsDefined(typeof(BindingKind), plc.Kind) || InvalidField(plc.IP) || InvalidField(plc.Mac) ||
+                    InvalidField(plc.InstanceName) || InvalidField(plc.SimInterface) ||
+                    plc.PasswordBlob == null || plc.PasswordBlob.Any(char.IsControl))
                     throw new InvalidDataException("PLC 目标配置无效。");
+                if (plc.Kind == BindingKind.Softbus)
+                {
+                    if (plc.Adapter != "" || plc.Number != 1 || plc.Mac.Length > 0)
+                        throw new InvalidDataException("Softbus 绑定不能包含网卡或 MAC。");
+                    if (plc.InstanceName.Length == 0 && plc.SimInterface.Length == 0 && plc.IP.Length == 0 &&
+                        plc.PasswordBlob.Length == 0) continue;
+                    if (!plc.HasTarget || plc.InstanceName != plc.InstanceName.Trim() ||
+                        !Regex.IsMatch(plc.SimInterface, @"^X[1-9][0-9]*\z"))
+                        throw new InvalidDataException("请核对 " + plc.Name + " 的工程 CPU 型号并选择有效的 Softbus 实例和接口。");
+                    ValidateIp(plc.IP);
+                    if (!instances.Add(plc.InstanceName) || !softbusAddresses.Add(plc.IP))
+                        throw new InvalidDataException("多台 PLC 不能绑定同一个 Softbus 实例或重复的仿真 IP。请核对 " + plc.Name);
+                    continue;
+                }
+                if (plc.InstanceName.Length > 0 || plc.SimInterface.Length > 0)
+                    throw new InvalidDataException("网卡绑定不能包含 Softbus 实例或接口。");
+                if (plc.Adapter != "" || plc.Number < 0)
+                {
+                    ValidateCard(plc.Adapter, plc.Number);
+                    if (!new NetworkCard(plc.Adapter, plc.Number).Supports(plc.Kind))
+                        throw new InvalidDataException(plc.Name + " 的网卡与绑定方式不匹配，请重新选择。");
+                }
                 if (plc.IP.Length == 0 && plc.Mac.Length == 0 && plc.PasswordBlob.Length == 0) continue;
                 ValidateAddress(plc.IP, plc.Mac);
                 if (plc.PasswordBlob.Length != 0 && !plc.HasTarget)
@@ -177,18 +215,22 @@ namespace OpennessDesk
             }
             if (!field) return;
             if (Project.Length == 0) throw new InvalidDataException("现场操作需要指定工程。");
-            // Other PLCs may have manually entered addresses and no interface yet.
             // Only a complete binding can be used for a probe or download.
             if (!Plcs.Any(plc => plc.HasTarget))
-                throw new InvalidDataException("请先为需要下载的 PLC 绑定 CPU 型号、网卡、IP 和 MAC。");
+                throw new InvalidDataException("请先为需要下载的 PLC 绑定网络目标或 Softbus 实例。");
         }
 
-        internal static void ValidateAddress(string ip, string mac)
+        internal static void ValidateIp(string ip)
         {
             if (!IPAddress.TryParse(ip, out var address) || address.ToString() != ip ||
                 address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork ||
                 IPAddress.IsLoopback(address) || address.GetAddressBytes()[0] == 0 || address.GetAddressBytes()[0] >= 224)
                 throw new InvalidDataException("请核实并填写 PLC 的单播 IPv4 地址。");
+        }
+
+        internal static void ValidateAddress(string ip, string mac)
+        {
+            ValidateIp(ip);
             mac = NormalizeMac(mac);
             if (!Regex.IsMatch(mac, @"^[A-F0-9]{12}\z") || mac == "000000000000" ||
                 (Convert.ToByte(mac.Substring(0, 2), 16) & 1) != 0)
@@ -202,7 +244,7 @@ namespace OpennessDesk
         }
 
         // No command line policy setter. A changed binary or relocated installation cannot inherit grants.
-        private const string Format = "OpennessDesk/4";
+        private const string Format = "OpennessDesk/5";
         private static string Settings => Path.Combine(Paths.Home, "permissions.bin");
         private static byte[] Entropy => Encoding.UTF8.GetBytes("OpennessDesk/v1\n" + Paths.Exe + "\n" +
             Paths.Hash(Paths.Exe) + "\n" + File.GetLastWriteTimeUtc(Paths.Exe).Ticks);
@@ -214,15 +256,18 @@ namespace OpennessDesk
                 Format, Project, SourceRoot, PlcName, Until.ToString(CultureInfo.InvariantCulture)
             }.Concat(Actions.Select(a => a.Key + "=" + Modes[a.Key]))
              .Concat(Plcs.SelectMany(plc => new[] { plc.Name, plc.CpuType, plc.Adapter,
-                 plc.Number.ToString(CultureInfo.InvariantCulture), plc.IP, plc.Mac, plc.PasswordBlob }))));
+                 plc.Number.ToString(CultureInfo.InvariantCulture), plc.IP, plc.Mac, plc.PasswordBlob,
+                 plc.Kind.ToString(), plc.InstanceName, plc.SimInterface }))));
         }
 
         internal static Policy Decode(byte[] data)
         {
             var lines = Encoding.UTF8.GetString(data).Split('\n');
-            const int header = 5, perPlc = 7;
+            const int header = 5;
+            bool legacy = lines[0] == "OpennessDesk/4";
+            int perPlc = legacy ? 7 : 10;
             int offset = header + Actions.Length;
-            if (lines[0] != Format || lines.Length <= offset || (lines.Length - offset) % perPlc != 0)
+            if ((!legacy && lines[0] != Format) || lines.Length <= offset || (lines.Length - offset) % perPlc != 0)
                 throw new InvalidDataException("权限文件格式不匹配。");
             var p = new Policy { Project = lines[1], SourceRoot = lines[2],
                 Until = long.Parse(lines[4], CultureInfo.InvariantCulture) };
@@ -232,12 +277,34 @@ namespace OpennessDesk
                 if (entry.Length != 2 || entry[0] != Actions[i].Key) throw new InvalidDataException("权限项不匹配。");
                 p.Modes[entry[0]] = (Mode)Enum.Parse(typeof(Mode), entry[1]);
             }
+            // v4 had neither a binding kind nor a credential scoped to that kind.
+            if (legacy)
+            {
+                foreach (var action in Actions.Where(a => a.Field)) p.Modes[action.Key] = Mode.Deny;
+                p.Until = 0;
+            }
             var plcs = new List<PlcInfo>();
             for (int i = offset; i < lines.Length; i += perPlc)
-                plcs.Add(new PlcInfo(lines[i], lines[i + 1]) {
+            {
+                var plc = new PlcInfo(lines[i], lines[i + 1]) {
                     Adapter = lines[i + 2], Number = int.Parse(lines[i + 3], CultureInfo.InvariantCulture),
-                    IP = lines[i + 4], Mac = lines[i + 5], PasswordBlob = lines[i + 6]
-                });
+                    IP = lines[i + 4], Mac = lines[i + 5]
+                };
+                if (legacy)
+                {
+                    if (new NetworkCard(plc.Adapter, plc.Number).Supports(BindingKind.TcpIp))
+                        plc.Kind = BindingKind.TcpIp;
+                }
+                else
+                {
+                    if (!Enum.TryParse(lines[i + 7], out plc.Kind) || plc.Kind.ToString() != lines[i + 7])
+                        throw new InvalidDataException("PLC 绑定方式无效。");
+                    plc.PasswordBlob = lines[i + 6];
+                    plc.InstanceName = lines[i + 8];
+                    plc.SimInterface = lines[i + 9];
+                }
+                plcs.Add(plc);
+            }
             p.SetPlcs(plcs.ToArray(), lines[3]);
             p.Validate();
             return p;
@@ -326,8 +393,12 @@ namespace OpennessDesk
         internal NetworkCard SearchCard(Policy policy)
         {
             if (Command != "search") throw new InvalidOperationException("当前操作不是搜索。");
+            if (selectedCard == null && policy.Kind == BindingKind.Softbus)
+                throw new InvalidDataException("Softbus 目标不使用网卡搜索，请在“指定地址”中刷新仿真实例。");
             var card = selectedCard ?? new NetworkCard(policy.Adapter, policy.Number);
             Policy.ValidateCard(card.Name, card.Number);
+            if (!card.Supports(BindingKind.Physical) && !card.Supports(BindingKind.TcpIp))
+                throw new InvalidDataException("请选择真实 PLC 网卡或 PLCSIM 虚拟以太网卡进行搜索。");
             return card;
         }
 
@@ -343,7 +414,7 @@ namespace OpennessDesk
                 return false;
             }
             if (VerifyTarget && (policy.Project.Length == 0 || !policy.HasTarget))
-                throw new UnauthorizedAccessException("请先为 " + policy.PlcName + " 绑定 CPU 型号、网卡、IP 和 MAC。");
+                throw new UnauthorizedAccessException("请先为 " + policy.PlcName + " 绑定网络目标或 Softbus 实例。");
             bool confirm = false;
             foreach (var action in Required)
             {

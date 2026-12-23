@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using Siemens.Engineering;
 using Siemens.Engineering.Connection;
 using Siemens.Engineering.Download;
@@ -15,10 +16,18 @@ namespace OpennessDesk
     // Materialize values while attached. No Siemens objects cross the UI thread boundary.
     internal sealed class NetworkCard
     {
+        internal const string VirtualEthernet = "Siemens PLCSIM Virtual Ethernet Adapter";
+        internal const string LocalSimulator = "PLCSIM";
         internal readonly string Name;
         internal readonly int Number;
         internal NetworkCard(string name, int number) { Name = name; Number = number; }
         internal bool Matches(string name, int number) => Name == name && Number == number;
+        internal bool Supports(BindingKind kind)
+        {
+            if (string.IsNullOrWhiteSpace(Name)) return false;
+            if (kind == BindingKind.TcpIp) return Name.Equals(VirtualEthernet, StringComparison.OrdinalIgnoreCase);
+            return kind == BindingKind.Physical && Name.IndexOf("PLCSIM", StringComparison.OrdinalIgnoreCase) < 0;
+        }
         public override string ToString() => $"{Name}    #{Number}";
     }
 
@@ -57,13 +66,15 @@ namespace OpennessDesk
         private readonly Request request;
         private readonly Action check;
         private readonly PlcPassword password;
+        private readonly BindingKind kind;
         private bool selectedStop, selectedStart, rejected;
 
-        private Field(Request request, Action check, PlcPassword password)
+        private Field(Request request, Action check, PlcPassword password, BindingKind kind)
         {
             this.request = request;
             this.check = check;
             this.password = password;
+            this.kind = kind;
         }
 
         internal static void ListInterfaces(DeviceItem cpu)
@@ -124,39 +135,95 @@ namespace OpennessDesk
         private static IEnumerable<DeviceItem> Walk(DeviceItem item) =>
             new[] { item }.Concat(item.DeviceItems.SelectMany(Walk));
 
+        internal static TargetForSoftwareSelections SoftwareTarget(BindingKind kind)
+        {
+            switch (kind)
+            {
+                case BindingKind.Physical: return TargetForSoftwareSelections.CPU;
+                case BindingKind.TcpIp:
+                case BindingKind.Softbus: return TargetForSoftwareSelections.PlcSimulationAdvanced;
+                default: throw new InvalidOperationException("未知的 PLC 绑定方式。");
+            }
+        }
+
+        // A V21 node may be "X1 : PN(LAN)" while its download path is "1 X1".
+        internal static bool MatchesInterface(string node, string target, string expected)
+        {
+            var label = Regex.Match(node ?? "", @"^(X[1-9][0-9]*)(?=\s|:|$)").Value;
+            return label.Length > 0 && (expected.Length == 0 || label == expected) &&
+                Regex.IsMatch(target ?? "", @"^(?:[0-9]+\s+)?" + label + @"\z");
+        }
+
         internal static void Run(DeviceItem cpu, Request request, Policy policy, Action check)
         {
             if (!request.VerifyTarget) throw new UnauthorizedAccessException("仅设备核对和下载命令可访问指定目标。");
             var provider = cpu.GetService<DownloadProvider>() ?? throw new InvalidOperationException("无下载服务。");
             var config = provider.Configuration;
             var mode = config.Modes.Find("PN/IE") ?? throw new InvalidOperationException("缺少 PN/IE。");
-            var nic = mode.PcInterfaces.SingleOrDefault(n => n.Name == policy.Adapter && n.Number == policy.Number)
-                ?? throw new InvalidOperationException("指定的 PN/IE 网卡和序号不匹配。");
             var nodes = Walk(cpu).Select(i => i.GetService<NetworkInterface>()).Where(n => n != null)
                 .SelectMany(n => n.Nodes).Where(n => n.GetAttribute("Address") as string == policy.IP).ToArray();
             if (nodes.Length != 1) throw new InvalidOperationException("工程中的 CPU 接口地址必须与授权 IP 唯一匹配。");
             if (config.EnableLegacyCommunication) throw new InvalidOperationException("不允许关闭 TLS。");
             check();
-            VerifyIdentity(policy, nic.GetAccessibleDevices().Select(d =>
-                new KeyValuePair<string, string>(d.Address, d.MACAddress)));
-            Console.WriteLine("PN/IE match " + policy.Target);
-            if (!request.Download) return;
+            bool local = policy.Kind == BindingKind.Softbus;
+            ConfigurationPcInterface nic;
+            Action guard = check;
+            if (local)
+            {
+                var endpoint = Softbus.Verify(policy, Softbus.List());
+                var interfaces = mode.PcInterfaces.Where(n => n.Name == NetworkCard.LocalSimulator).ToArray();
+                if (interfaces.Length != 1)
+                    throw new InvalidOperationException("博图未提供唯一的 PN/IE → PLCSIM 接口，请确认已启动 Softbus 实例。");
+                nic = interfaces[0];
+                guard = () => {
+                    check();
+                    Softbus.Verify(policy, Softbus.List(), endpoint.Id);
+                };
+            }
+            else
+            {
+                var card = new NetworkCard(policy.Adapter, policy.Number);
+                if (!card.Supports(policy.Kind)) throw new InvalidOperationException("绑定方式与网卡不匹配。");
+                nic = mode.PcInterfaces.SingleOrDefault(n => card.Matches(n.Name, n.Number))
+                    ?? throw new InvalidOperationException("指定的 PN/IE 网卡和序号不匹配。");
+                VerifyIdentity(policy, nic.GetAccessibleDevices().Select(d =>
+                    new KeyValuePair<string, string>(d.Address, d.MACAddress)));
+            }
 
-            // Use the configured single PN interface and the explicit, already verified address.
-            var target = nic.TargetInterfaces.Single();
-            var address = target.Addresses.SingleOrDefault(a => a.Address == policy.IP)
-                ?? target.Addresses.Create(policy.IP);
-            if (address.Address != policy.IP) throw new InvalidOperationException("未能固定下载地址。");
+            var targets = nic.TargetInterfaces.ToArray();
+            if (local || targets.Length != 1)
+                targets = targets.Where(t => MatchesInterface(nodes[0].Name, t.Name, policy.SimInterface)).ToArray();
+            if (targets.Length != 1)
+                throw new InvalidOperationException("无法唯一匹配工程 IP 对应的 CPU 接口，请核对 X 接口和目标。");
+            var target = targets[0];
+            Console.WriteLine("PN/IE match " + policy.Target + "    " + target.Name);
+            if (!request.Download) { guard(); return; }
+
+            ConfigurationAddress address = null;
+            if (local)
+            {
+                // PLCSIM resolves the configured project interface on the local Softbus.
+                if (!config.ApplyConfiguration(target) || !config.IsConfigured)
+                    throw new InvalidOperationException("未能固定 PLCSIM 的目标接口。");
+            }
+            else
+            {
+                address = target.Addresses.SingleOrDefault(a => a.Address == policy.IP)
+                    ?? target.Addresses.Create(policy.IP);
+                if (address.Address != policy.IP) throw new InvalidOperationException("未能固定下载地址。");
+            }
             using (var password = new PlcPassword(policy, policy.PasswordBlob))
             {
-                var callbacks = new Field(request, check, password);
+                var callbacks = new Field(request, guard, password, policy.Kind);
                 var options = Options(request);
                 config.OnlineLegitimation += callbacks.Authenticate;
                 try
                 {
-                    check();
+                    guard();
                     Paths.Log(request.Command, "submitting " + policy.Target);
-                    var result = provider.Download(target, address, callbacks.Prepare, callbacks.Finish, options);
+                    var result = local
+                        ? provider.Download(target, callbacks.Prepare, callbacks.Finish, options)
+                        : provider.Download(target, address, callbacks.Prepare, callbacks.Finish, options);
                     string outcome = $"TIA={result.State} errors={result.ErrorCount} warnings={result.WarningCount}" +
                         $" StopSelected={callbacks.selectedStop} StartSelected={callbacks.selectedStart}";
                     Paths.Log(request.Command, outcome);
@@ -214,7 +281,7 @@ namespace OpennessDesk
                 stop.CurrentSelection = StopModulesSelections.StopAll;
                 selectedStop = true;
             }
-            else if (item is TargetForSoftware target) target.CurrentSelection = TargetForSoftwareSelections.CPU;
+            else if (item is TargetForSoftware target) target.CurrentSelection = SoftwareTarget(kind);
             else if (item is CheckBeforeDownload test) test.Checked = true;
             else if (item is DataBlockReinitializationOrKeepActualValues db)
                 db.CurrentSelection = DataBlockReinitializationOrKeepActualValuesSelections.KeepActualValues;
@@ -222,6 +289,9 @@ namespace OpennessDesk
                 all.CurrentSelection = AllBlocksDownloadSelections.DownloadAllBlocks;
             else if (item is ConsistentBlocksDownload blocks)
                 blocks.CurrentSelection = ConsistentBlocksDownloadSelections.ConsistentDownload;
+            else if (kind != BindingKind.Physical && request.Command != "download-changes" &&
+                item is AlarmTextLibrariesDownload alarms)
+                alarms.CurrentSelection = AlarmTextLibrariesDownloadSelections.ConsistentDownload;
             else if (item is LoadIdentificationData identification)
                 identification.CurrentSelection = LoadIdentificationDataSelections.LoadNothing;
             else if (item is UserManagementDownload users)

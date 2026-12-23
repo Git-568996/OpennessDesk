@@ -22,15 +22,16 @@ namespace OpennessDesk
             internal event EventHandler Changed;
 
             internal DevicePicker(Form parent, TableLayoutPanel page, Policy policy, ProjectPicker project,
-                Func<Request, string, NetworkResult> query)
+                Func<Request, string, NetworkResult> query, Func<SimEndpoint[]> listInstances)
             {
                 var group = Group(page);
                 var table = new TableLayoutPanel {
-                    Dock = DockStyle.Top, AutoSize = true, ColumnCount = 4,
+                    Dock = DockStyle.Top, AutoSize = true, ColumnCount = 5,
                     AccessibleRole = AccessibleRole.Table, AccessibleName = "现场 PLC 地址"
                 };
-                table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 36));
-                table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 29));
+                table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
+                table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 21));
+                table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 24));
                 table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 35));
                 table.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
                 table.CellPaint += (s, e) => {
@@ -62,35 +63,41 @@ namespace OpennessDesk
                     table.RowStyles.Clear();
                     table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
                     Cell("PLC", 0, 0);
-                    Cell("IP", 1, 0);
-                    Cell("MAC", 2, 0);
-                    Cell("操作", 3, 0);
+                    Cell("绑定方式", 1, 0);
+                    Cell("IP", 2, 0);
+                    Cell("MAC / 实例接口", 3, 0);
+                    Cell("操作", 4, 0);
                     foreach (var plc in project.Items)
                     {
                         int row = table.RowCount++;
                         table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
                         var name = Cell(plc.Name, 0, row);
-                        var ip = Cell("", 1, row);
-                        var mac = Cell("", 2, row);
+                        var kind = Cell("", 1, row);
+                        var ip = Cell("", 2, row);
+                        var endpoint = Cell("", 3, row);
+                        kind.AccessibleName = plc.Name + " 绑定方式";
                         ip.AccessibleName = plc.Name + " IP";
-                        mac.AccessibleName = plc.Name + " MAC";
                         var edit = Button("指定地址");
                         edit.AccessibleName = "指定地址 " + plc.Name;
                         edit.Anchor = AnchorStyles.Right;
                         edit.Margin = new Padding(10, 9, 10, 9);
-                        table.Controls.Add(edit, 3, row);
+                        table.Controls.Add(edit, 4, row);
                         void Display()
                         {
-                            name.AccessibleDescription = plc.CpuType + "    " + plc.InterfaceText;
+                            bool sim = plc.Kind == BindingKind.Softbus;
+                            name.AccessibleDescription = plc.CpuType + "    " + plc.Target;
+                            kind.Text = plc.KindText;
+                            endpoint.AccessibleName = plc.Name + (sim ? " 实例接口" : " MAC");
                             ip.Text = plc.IP.Length == 0 ? "未指定" : plc.IP;
-                            mac.Text = plc.Mac.Length == 0 ? "未指定" : plc.Mac;
-                            ip.ForeColor = mac.ForeColor = plc.IP.Length == 0 ? Muted : Ink;
+                            endpoint.Text = plc.IP.Length == 0 ? "未指定" :
+                                sim ? plc.InstanceName + "  ·  " + plc.SimInterface : plc.Mac;
+                            ip.ForeColor = endpoint.ForeColor = plc.IP.Length == 0 ? Muted : Ink;
                         }
                         Display();
                         edit.Click += (sender, args) => {
                             using (var dialog = Window("指定地址  ·  " + plc.Name, 836, 708))
                             {
-                                new AddressEditor(dialog, policy, project, plc, cache, query);
+                                new AddressEditor(dialog, policy, project, plc, cache, query, listInstances);
                                 if (dialog.ShowDialog(parent) != DialogResult.OK) return;
                             }
                             Display();
@@ -98,7 +105,7 @@ namespace OpennessDesk
                         };
                     }
                     hint.Text = project.Items.Length == 0 ? "请先在“项目设置”中读取工程 PLC。" :
-                        "点击“指定地址”可从搜索结果选择设备或手动填写。逐台核对后，点击“保存设置”。";
+                        "点击“指定地址”选择绑定方式和目标。逐台核对后，点击“保存设置”。";
                     table.ResumeLayout();
                 };
             }
@@ -106,6 +113,22 @@ namespace OpennessDesk
 
         private sealed class AddressEditor
         {
+            private readonly ComboBox kinds;
+            private BindingKind Kind => (BindingKind)kinds.SelectedIndex;
+            private bool IsSoftbus => Kind == BindingKind.Softbus;
+            private readonly Func<SimEndpoint[]> listInstances;
+            private readonly ListView instances = new ListView {
+                View = View.Details, FullRowSelect = true, MultiSelect = false, HideSelection = false,
+                Dock = DockStyle.Top, Height = 185, AccessibleName = "本机 Softbus 实例", ShowItemToolTips = true
+            };
+            private readonly Button refreshInstances = Button("刷新实例", Accent);
+            private readonly Button clearInstance = Button("清空绑定");
+            private readonly Label noInstances;
+            private readonly Label instanceInfo = Note("", Muted);
+            private SimEndpoint[] endpoints = Array.Empty<SimEndpoint>();
+            private SimEndpoint SelectedInstance => instances.SelectedItems.Count == 1 ?
+                (SimEndpoint)instances.SelectedItems[0].Tag : null;
+            private bool cleared;
             private readonly ComboBox cards = new Selector {
                 Dock = DockStyle.Top,
                 AccessibleName = "PN/IE 网卡", DropDownWidth = 600
@@ -134,7 +157,7 @@ namespace OpennessDesk
             private NetworkCard Card => cards.SelectedItem as NetworkCard;
 
             internal AddressEditor(Form parent, Policy policy, ProjectPicker project, PlcInfo plc, Discovery cache,
-                Func<Request, string, NetworkResult> query)
+                Func<Request, string, NetworkResult> query, Func<SimEndpoint[]> listInstances)
             {
                 this.parent = parent;
                 this.policy = policy;
@@ -142,14 +165,21 @@ namespace OpennessDesk
                 this.plc = plc;
                 this.cache = cache;
                 this.query = query;
+                this.listInstances = listInstances ?? Softbus.List;
                 parent.ShowInTaskbar = false;
                 var scroll = new System.Windows.Forms.Panel { Dock = DockStyle.Fill, AutoScroll = true };
                 var page = PageGrid();
                 scroll.Controls.Add(page);
                 parent.Controls.Add(scroll);
                 AddFrame(parent, plc.Name + "    ·    " + plc.CpuType, accept, false);
-                var network = Group(page);
-                Row(network, Note("PN/IE 网卡", Ink, true));
+                var target = Group(page);
+                kinds = Options((int)plc.Kind, "真实 PLC", "TCP/IP 仿真 PLC", "Softbus 仿真 PLC");
+                kinds.AccessibleName = "绑定方式";
+                kinds.Width = kinds.DropDownWidth = 218;
+                var caption = Note("", Ink, true);
+                Row(target, caption, kinds);
+                var network = PageGrid();
+                Row(target, network);
                 var tools = Strip();
                 tools.Controls.Add(cards);
                 tools.Controls.Add(refresh);
@@ -166,7 +196,24 @@ namespace OpennessDesk
                     devices.Columns.Cast<ColumnHeader>().Skip(1).Sum(c => c.Width) - 20);
                 empty = StyleList(devices, "暂无搜索结果");
                 Row(network, devices);
-                var manual = Group(page);
+                var simulation = PageGrid();
+                Row(target, simulation);
+                Row(simulation, Note("请选择已上电的仿真实例及接口。", Muted), refreshInstances);
+                instances.Columns.Add("实例名称", 160);
+                instances.Columns.Add("CPU 型号", 170);
+                instances.Columns.Add("状态", 78);
+                instances.Columns.Add("接口", 58);
+                instances.Columns.Add("IP 地址", 140);
+                instances.Columns.Add("已分配给", 100);
+                instances.Resize += (s, e) => instances.Columns[0].Width = Math.Max(130, instances.ClientSize.Width -
+                    instances.Columns.Cast<ColumnHeader>().Skip(1).Sum(c => c.Width) - 20);
+                noInstances = StyleList(instances, "暂无可用实例");
+                Row(simulation, instances);
+                instanceInfo.MaximumSize = new Size(565, 0);
+                Row(simulation, instanceInfo, clearInstance);
+                var credentials = Group(page);
+                var manual = PageGrid();
+                Row(credentials, manual);
                 var clear = Button("清空地址");
                 Row(manual, Note("手动填写或修改地址", Ink, true), clear);
                 var address = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 4 };
@@ -181,32 +228,33 @@ namespace OpennessDesk
                 address.Controls.Add(macLabel);
                 address.Controls.Add(Inset(mac));
                 Row(manual, address);
-                ip.Text = plc.IP;
-                mac.Text = plc.Mac;
+                if (!IsSoftbus) { ip.Text = plc.IP; mac.Text = plc.Mac; }
                 clear.Click += (s, e) => { ip.Clear(); mac.Clear(); ip.Focus(); };
                 Rule(manual);
                 var passwordNote = Note("", Ink, true);
                 var forget = Button("清除密码");
-                Row(manual, passwordNote);
-                Row(manual, Inset(password), forget);
-                Row(manual, Note("仅限授权下载使用。更换网卡或地址后，原密码将被清除。", Muted));
+                Row(credentials, passwordNote);
+                Row(credentials, Inset(password), forget);
+                Row(credentials, Note("仅限授权下载使用。更换绑定方式或目标后，原密码将被清除。", Muted));
                 void PasswordState()
                 {
                     passwordNote.Text = "PLC 访问密码（可选）    " + (password.TextLength > 0 ? "待保存新密码" :
                         removing ? "保存后清除" : plc.PasswordBlob.Length > 0 ? "已加密，目标不变时留空保留" : "未设置");
                     forget.Enabled = password.TextLength > 0 || (plc.PasswordBlob.Length > 0 && !removing);
                 }
-                password.TextChanged += (s, e) => { if (password.TextLength > 0) removing = false; PasswordState(); };
-                forget.Click += (s, e) => {
+                password.TextChanged += (s, e) => PasswordState();
+                void ForgetPassword()
+                {
                     removing = plc.PasswordBlob.Length > 0;
                     password.Clear();
                     password.ClearUndo();
                     PasswordState();
-                };
+                }
+                forget.Click += (s, e) => ForgetPassword();
                 PasswordState();
                 var error = Note("", Warning);
                 error.MaximumSize = new Size(650, 0);
-                Row(manual, error);
+                Row(credentials, error);
                 accept.Click += (s, e) => {
                     try
                     {
@@ -215,8 +263,6 @@ namespace OpennessDesk
                     }
                     catch (Exception ex) { error.Text = ex.Message; scroll.ScrollControlIntoView(error); }
                 };
-                LoadCards(plc.Adapter, plc.Number);
-                Clear(true);
                 Station filled = null;
                 ip.TextChanged += (s, e) => { filled = null; error.Text = ""; };
                 mac.TextChanged += (s, e) => { filled = null; error.Text = ""; };
@@ -244,21 +290,71 @@ namespace OpennessDesk
                     filled = device;
                     Say($"已填入 {plc.Name} 的 IP 和 MAC，请核对后确定。");
                 };
+                instances.SelectedIndexChanged += (s, e) => {
+                    if (busy || !IsSoftbus) return;
+                    cleared = false;
+                    password.Clear();
+                    password.ClearUndo();
+                    error.Text = "";
+                    DescribeInstance();
+                };
+                refreshInstances.Click += (s, e) => RefreshInstances();
+                clearInstance.Click += (s, e) => {
+                    instances.SelectedItems.Clear();
+                    cleared = true;
+                    ForgetPassword();
+                    error.Text = "";
+                    DescribeInstance();
+                };
+                void ShowKind(bool initial)
+                {
+                    if (!initial)
+                    {
+                        ForgetPassword();
+                        ip.Clear();
+                        mac.Clear();
+                        error.Text = "";
+                    }
+                    caption.Text = IsSoftbus ? "绑定方式    ·    本机 PLCSIM Advanced" : "绑定方式    ·    PN/IE 网卡";
+                    network.Visible = manual.Visible = !IsSoftbus;
+                    simulation.Visible = IsSoftbus;
+                    cleared = false;
+                    LoadCards(initial ? plc.Adapter : "", plc.Number);
+                    Clear(initial && !IsSoftbus);
+                    if (IsSoftbus && !initial) RefreshInstances();
+                }
+                kinds.SelectedIndexChanged += (s, e) => ShowKind(false);
+                ShowKind(true);
+                // A worker needs a live window handle before it can post its result.
+                parent.Shown += (s, e) => { if (IsSoftbus) RefreshInstances(true); };
             }
 
             // Work on a copy so validation failures and cancellation leave the row untouched.
             private void Apply()
             {
-                var next = plc.Copy();
-                next.IP = ip.Text.Trim();
-                next.Mac = mac.Text.Trim();
-                next.Adapter = Card?.Name ?? "";
-                next.Number = Card?.Number ?? 1;
-                if (next.IP.Length > 0 || next.Mac.Length > 0)
+                var next = new PlcInfo(plc.Name, plc.CpuType) { Kind = Kind };
+                if (IsSoftbus)
                 {
-                    Policy.ValidateAddress(next.IP, next.Mac);
-                    string conflict = Conflict(next.IP, next.Mac);
-                    if (conflict.Length > 0) throw new InvalidOperationException(conflict);
+                    if (!cleared)
+                    {
+                        var endpoint = SelectedInstance;
+                        string problem = InstanceProblem(endpoint);
+                        if (problem.Length != 0) throw new InvalidOperationException(problem);
+                        endpoint.Assign(next);
+                    }
+                }
+                else
+                {
+                    next.IP = ip.Text.Trim();
+                    next.Mac = mac.Text.Trim();
+                    next.Adapter = Card?.Name ?? "";
+                    next.Number = Card?.Number ?? 1;
+                    if (next.IP.Length > 0 || next.Mac.Length > 0)
+                    {
+                        Policy.ValidateAddress(next.IP, next.Mac);
+                        string conflict = Conflict(next.IP, next.Mac);
+                        if (conflict.Length > 0) throw new InvalidOperationException(conflict);
+                    }
                 }
                 Policy Target(PlcInfo row)
                 {
@@ -267,9 +363,12 @@ namespace OpennessDesk
                     return target;
                 }
                 var draft = Target(next);
-                if (removing || !PlcPassword.SameTarget(Target(plc), draft)) next.PasswordBlob = "";
+                if (!removing && PlcPassword.SameTarget(Target(plc), draft)) next.PasswordBlob = plc.PasswordBlob;
                 draft.Validate();
                 if (password.TextLength > 0) next.PasswordBlob = PlcPassword.Seal(draft, password.Text);
+                plc.Kind = next.Kind;
+                plc.InstanceName = next.InstanceName;
+                plc.SimInterface = next.SimInterface;
                 plc.Adapter = next.Adapter;
                 plc.Number = next.Number;
                 plc.IP = next.IP;
@@ -279,7 +378,7 @@ namespace OpennessDesk
 
             private string Conflict(string address, string hardware)
             {
-                var other = project.Items.FirstOrDefault(p => p != plc && p.IP.Length > 0 &&
+                var other = project.Items.FirstOrDefault(p => p != plc && p.Kind != BindingKind.Softbus && p.IP.Length > 0 &&
                     (p.IP == address || Policy.NormalizeMac(p.Mac) == Policy.NormalizeMac(hardware)));
                 return other == null ? "" : "IP 或 MAC 已分配给 " + other.Name + "，请核对。";
             }
@@ -303,6 +402,86 @@ namespace OpennessDesk
                 return select.Enabled;
             }
 
+            private PlcInfo AssignedInstance(SimEndpoint endpoint) =>
+                project.Items.FirstOrDefault(p => p.Kind == BindingKind.Softbus && p.InstanceName.Length > 0 &&
+                    string.Equals(p.InstanceName, endpoint.Name, StringComparison.OrdinalIgnoreCase));
+
+            private string InstanceProblem(SimEndpoint endpoint)
+            {
+                if (endpoint == null) return "请选择要绑定的实例接口。";
+                string problem = endpoint.BlockReason(plc, endpoints);
+                if (problem.Length > 0) return problem;
+                var owner = AssignedInstance(endpoint);
+                if (owner != null && owner != plc) return "此实例已分配给 " + owner.Name + "。";
+                var conflict = project.Items.FirstOrDefault(p => p != plc && p.Kind == BindingKind.Softbus &&
+                    p.IP == endpoint.IP);
+                return conflict == null ? "" : "此 Softbus 地址已分配给 " + conflict.Name + "。";
+            }
+
+            private void DescribeInstance()
+            {
+                var endpoint = SelectedInstance;
+                string problem = cleared ? "" : InstanceProblem(endpoint);
+                instanceInfo.ForeColor = endpoint != null && problem.Length > 0 ? Warning : Muted;
+                instanceInfo.Text = cleared ? "确定后将清空此 PLC 的绑定和密码。" :
+                    endpoint == null && plc.InstanceName.Length > 0 ? "原绑定为 " + plc.InstanceName +
+                        "  ·  " + plc.SimInterface + "  ·  " + plc.IP + "。未选中实例，原设置保持不变。" :
+                    problem.Length > 0 ? problem :
+                    $"已选择 {endpoint.Name}  ·  {endpoint.Interface}  ·  {endpoint.IP}  ·  {endpoint.Article}";
+                UpdateButtons();
+            }
+
+            private void RefreshInstances(bool restore = false)
+            {
+                if (busy || !IsSoftbus) return;
+                busy = true;
+                cleared = false;
+                endpoints = Array.Empty<SimEndpoint>();
+                instances.Items.Clear();
+                password.Clear();
+                password.ClearUndo();
+                noInstances.Visible = true;
+                noInstances.Text = "正在读取本机 Softbus 实例…";
+                instanceInfo.Text = "";
+                UpdateButtons();
+                StartWorker(listInstances, (result, error) => {
+                    if (parent.IsDisposed || !parent.Visible) return;
+                    busy = false;
+                    if (error != null)
+                    {
+                        noInstances.Text = "实例读取失败";
+                        instanceInfo.Text = error;
+                        instanceInfo.ForeColor = Warning;
+                        UpdateButtons();
+                        return;
+                    }
+                    endpoints = result;
+                    noInstances.Visible = endpoints.Length == 0;
+                    noInstances.Text = "未发现已上电的 Softbus 实例，请在 PLCSIM Advanced 中启动后刷新。";
+                    instances.BeginUpdate();
+                    try
+                    {
+                        foreach (var endpoint in endpoints)
+                        {
+                            string problem = InstanceProblem(endpoint);
+                            var item = new ListViewItem(new[] { endpoint.Name, endpoint.Cpu, endpoint.State,
+                                endpoint.Interface, endpoint.IP, AssignedInstance(endpoint)?.Name ?? "" }) {
+                                Tag = endpoint, ForeColor = problem.Length == 0 ? Ink : Muted,
+                                ToolTipText = $"{endpoint.Name}    {endpoint.Article}    {problem}"
+                            };
+                            instances.Items.Add(item);
+                            // Only a previously bound, still matching interface can be preselected.
+                            if (restore && problem.Length == 0 && plc.InstanceName == endpoint.Name &&
+                                plc.SimInterface == endpoint.Interface && plc.IP == endpoint.IP)
+                                item.Selected = true;
+                        }
+                    }
+                    finally { instances.EndUpdate(); }
+                    if (instances.SelectedItems.Count == 1) instances.SelectedItems[0].EnsureVisible();
+                    DescribeInstance();
+                });
+            }
+
             // Only a completed snapshot of this exact interface may be reused. Never carry over a selection.
             private void Clear(bool reuse = false)
             {
@@ -310,7 +489,7 @@ namespace OpennessDesk
                 empty.Visible = true;
                 select.Enabled = false;
                 UpdateButtons();
-                if (reuse && SavedPlc() && cache.Source != null)
+                if (reuse && SavedPlc() && cache.Source != null && cache.Source.Supports(Kind))
                 {
                     if (Card == null)
                     {
@@ -335,19 +514,22 @@ namespace OpennessDesk
 
             private void UpdateButtons()
             {
-                accept.Enabled = cards.Enabled = !busy;
+                kinds.Enabled = cards.Enabled = refreshInstances.Enabled = clearInstance.Enabled = !busy;
+                password.Enabled = !IsSoftbus || (!busy && !cleared && InstanceProblem(SelectedInstance).Length == 0);
+                accept.Enabled = !busy && (password.Enabled || cleared);
                 refresh.Enabled = !busy && SavedPlc();
-                search.Enabled = refresh.Enabled && Card != null;
+                search.Enabled = refresh.Enabled && Card?.Supports(Kind) == true;
             }
 
             private void LoadCards(string name, int number)
             {
                 updating = true;
                 cards.Items.Clear();
-                cards.Items.AddRange(cache.Cards);
-                if (name.Length > 0)
+                var available = cache.Cards.Where(n => n.Supports(Kind)).ToArray();
+                cards.Items.AddRange(available);
+                if (name.Length > 0 && new NetworkCard(name, number).Supports(Kind))
                 {
-                    var saved = cache.Cards.FirstOrDefault(n => n.Matches(name, number));
+                    var saved = available.FirstOrDefault(n => n.Matches(name, number));
                     if (saved == null)
                     {
                         saved = new NetworkCard(name, number);
@@ -381,7 +563,7 @@ namespace OpennessDesk
 
             private void Start(bool scan)
             {
-                if (busy || !SavedPlc() || (scan && Card == null)) return;
+                if (busy || IsSoftbus || !SavedPlc() || (scan && Card?.Supports(Kind) != true)) return;
                 string plcName = plc.Name;
                 var card = Card;
                 busy = true;
@@ -401,8 +583,9 @@ namespace OpennessDesk
                         UpdateButtons();
                         if (card != null && data.Cards.Count(n => n.Matches(card.Name, card.Number)) != 1)
                             Say("当前网卡未找到或不唯一，原设置已保留。请核对后重新选择。", true);
-                        else Say(data.Cards.Length == 0 ? "博图未返回可用 PN/IE 网卡。" :
-                            $"已读取 {data.Cards.Length} 个接口。选好网卡即可搜索。");
+                        else Say(cards.Items.Count > 0 ? $"已读取 {cards.Items.Count} 个接口。选好网卡即可搜索。" :
+                            Kind == BindingKind.TcpIp ? "未找到 PLCSIM 虚拟网卡，请检查 PLCSIM Advanced 的 TCP/IP 模式。" :
+                            "博图未返回可用的真实 PLC 网卡。");
                         return;
                     }
                     cache.Stations = data.Stations;
@@ -412,24 +595,26 @@ namespace OpennessDesk
                     cache.Time = DateTime.Now.ToString("HH:mm:ss");
                     ShowStations();
                 }
+                var args = new[] { scan ? "search" : "adapters", "--plc", plcName };
+                StartWorker(() => query(new Request(args, scan ? card : null), revision), Complete);
+            }
+
+            private void StartWorker<T>(Func<T> read, Action<T, string> complete) where T : class
+            {
                 try
                 {
                     var worker = new Thread(() => {
-                        NetworkResult data = null;
+                        T data = null;
                         string error = null;
-                        try
-                        {
-                            var args = new[] { scan ? "search" : "adapters", "--plc", plcName };
-                            data = query(new Request(args, scan ? card : null), revision);
-                        }
+                        try { data = read(); }
                         catch (Exception ex) { error = ex.Message; }
-                        try { parent.BeginInvoke((Action)(() => Complete(data, error))); }
+                        try { parent.BeginInvoke((Action)(() => complete(data, error))); }
                         catch (InvalidOperationException) { /* The panel has closed. */ }
                     }) { IsBackground = true };
                     worker.SetApartmentState(ApartmentState.STA);
                     worker.Start();
                 }
-                catch (Exception ex) { Complete(null, ex.Message); }
+                catch (Exception ex) { complete(null, ex.Message); }
             }
         }
     }

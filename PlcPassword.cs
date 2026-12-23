@@ -22,8 +22,9 @@ namespace OpennessDesk
         private bool disposed;
 
         private static string Target(Policy p) => string.Join("\n",
-            "OpennessDesk/PLC-access/v1", p.Project?.ToUpperInvariant(), p.PlcName, p.CpuType,
-            p.IP, Policy.NormalizeMac(p.Mac), p.Adapter, p.Number.ToString(CultureInfo.InvariantCulture));
+            "OpennessDesk/PLC-access/v2", p.Project?.ToUpperInvariant(), p.PlcName, p.CpuType, p.Kind.ToString(),
+            p.IP, Policy.NormalizeMac(p.Mac), p.Adapter, p.Number.ToString(CultureInfo.InvariantCulture),
+            p.InstanceName, p.SimInterface);
 
         internal static bool SameTarget(Policy a, Policy b) =>
             a != null && b != null && Target(a) == Target(b);
@@ -32,10 +33,8 @@ namespace OpennessDesk
         {
             // Policy validation excludes control characters in every field of the binding.
             p.Validate();
-            if (string.IsNullOrWhiteSpace(p.Project) || string.IsNullOrWhiteSpace(p.CpuType) ||
-                string.IsNullOrWhiteSpace(p.Adapter) || p.Adapter != p.Adapter.Trim())
-                throw new InvalidDataException("请先指定工程、PLC、CPU 类型和网卡，再保存访问密码。");
-            Policy.ValidateAddress(p.IP, p.Mac);
+            if (string.IsNullOrWhiteSpace(p.Project) || !p.HasTarget)
+                throw new InvalidDataException("请先选择工程和 PLC，完整绑定网络目标或 Softbus 实例后再保存访问密码。");
             return new UTF8Encoding(false, true).GetBytes(Target(p));
         }
 

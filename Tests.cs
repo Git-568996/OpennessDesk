@@ -4,13 +4,14 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using Siemens.Engineering.Download;
+using Siemens.Engineering.Download.Configurations;
 using Siemens.Engineering;
 using Endpoint = OpennessDesk.Portal.Endpoint;
 
 namespace OpennessDesk
 {
     // Offline test entry point. Never call Policy.Read/Save, Request.Recheck or Imports.Apply here.
-    internal static class Tests
+    internal static partial class Tests
     {
         private static int checks;
 
@@ -20,11 +21,11 @@ namespace OpennessDesk
             checks++;
         }
 
-        private static void Reject<T>(Action action, string label) where T : Exception
+        private static void Reject<T>(Action action, string label = null) where T : Exception
         {
             try { action(); }
             catch (T) { checks++; return; }
-            throw new Exception("Unexpected acceptance: " + label);
+            throw new Exception("Unexpected acceptance: " + (label ?? action.Method.Name));
         }
 
         private static Request Parse(params string[] args) => new Request(args);
@@ -154,6 +155,16 @@ namespace OpennessDesk
             Policy.ValidateAddress(p.IP, ok.Value);
             Reject<InvalidDataException>(() => Policy.ValidateAddress("127.0.0.1", p.Mac), "loopback target");
             Reject<InvalidDataException>(() => Policy.ValidateAddress(p.IP, null), "missing target MAC");
+            Check(Field.MatchesInterface("X1 : PN(LAN)", "1 X1", "X1"), "decorated S7-1200 node");
+            Check(Field.MatchesInterface("X2", "1 X2", "X2"), "second S7-1500 interface");
+            Check(!Field.MatchesInterface("X2", "1 X1", "X1") &&
+                !Field.MatchesInterface("X1", "1 X10", "X1") &&
+                !Field.MatchesInterface("X1", "1 X1", "X2"), "no partial or mismatched X labels");
+            Check(Field.SoftwareTarget(BindingKind.Physical) == TargetForSoftwareSelections.CPU &&
+                Field.SoftwareTarget(BindingKind.TcpIp) == TargetForSoftwareSelections.PlcSimulationAdvanced &&
+                Field.SoftwareTarget(BindingKind.Softbus) == TargetForSoftwareSelections.PlcSimulationAdvanced,
+                "simulation download never selects physical CPU");
+            Reject<InvalidOperationException>(() => Field.SoftwareTarget((BindingKind)100), "unknown software target");
         }
 
         private static void CheckDiscovery(string project)
@@ -339,11 +350,11 @@ namespace OpennessDesk
             foreach (var op in Policy.Actions) p.Modes[op.Key] = Mode.Allow;
             var encoded = p.Encode();
             var text = Encoding.UTF8.GetString(encoded);
-            Check(text.StartsWith("OpennessDesk/4\n", StringComparison.Ordinal), "per-PLC policy version");
+            Check(text.StartsWith("OpennessDesk/5\n", StringComparison.Ordinal), "per-PLC binding version");
             Check(!text.Contains("\nsearch=") && !text.Contains("\nadapters=") && !text.Contains("\nprobe="),
                 "no persisted discovery or verification grants");
             foreach (var prior in new[] { "OpennessDesk/1", "OpennessDesk/2", "OpennessDesk/3" })
-                Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(text.Replace("OpennessDesk/4", prior))),
+                Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(text.Replace("OpennessDesk/5", prior))),
                     "reject old authorization format " + prior);
             var loaded = Policy.Decode(encoded);
             loaded.Plcs[0].CpuType = "";
@@ -439,6 +450,7 @@ namespace OpennessDesk
             CheckPasswordBinding(root);
             CheckSessionSelection(root);
             CheckTargets();
+            CheckBindings(root.FullName);
             CheckPermissions(root);
             foreach (var cmd in new[] { "start", "stop", "unknown", "apply", "compile --force",
                 "adapters --yes", "adapters TEST", "search --stop", "search TEST",

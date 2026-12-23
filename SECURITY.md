@@ -14,17 +14,23 @@ OpennessDesk 使用当前 Windows 账户的权限访问博图。现场下载和�
 
 选择工程或点击“刷新 PLC”时，面板只读取工程内的 PLC 名称和 CPU 型号，不搜索现场网络。保存前请核对完整列表。**已保存列表中的所有 PLC 共用权限、有效期和源文件根目录。** 工程新增 PLC 或更改名称、CPU 型号后，请刷新列表并重新确认授权范围。
 
-每条工程命令只选择一台 PLC，省略 `--plc` 时使用默认项。工程归档仍包含整个工程。同一账户下的程序可指定列表内的其他 PLC。请用 `permissions` 检查默认项和完整列表。PN/IE 网卡名称及序号、现场 IP、MAC 和密码按 PLC 分别绑定。未绑定现场地址的 PLC 无法执行 `probe` 或下载。
+每条工程命令只选择一台 PLC，省略 `--plc` 时使用默认项。工程归档仍包含整个工程。同一账户下的程序可指定列表内的其他 PLC。请用 `permissions` 检查默认项和完整列表。绑定方式、目标和密码按 PLC 分别保存。**仿真和真实目标共用下载及启停权限**，为仿真开启直接授权前，请核实列表中是否还绑定了真实设备。
 
-刷新网卡（`adapters`）、搜索 PLC（`search`）和单独核对设备（`probe`）无需 OpennessDesk 授权或逐次确认，同一账户下的程序也可调用，仍受 Windows 和博图的访问限制。刷新网卡不会发送发现请求。主动搜索时，面板只使用当前选中的网卡，命令行只使用目标 PLC 已保存的网卡。搜索结果不会自动绑定设备或授予下载权限。
+列出实例（`instances`）、刷新网卡（`adapters`）、搜索 PLC（`search`）和单独核对目标（`probe`）无需 OpennessDesk 授权或逐次确认，同一账户下的程序也可调用，仍受 Windows 和所用 Siemens 组件的访问限制。安装版的 `instances` 可在没有保存工程时读取本机已上电的 Softbus 实例名、型号、状态、接口和 IP。列出实例和刷新网卡不会发送网络发现请求。搜索时，面板只使用当前选中的网卡，命令行只使用目标 PLC 已保存的网卡。发现结果不会自动绑定目标或授予下载权限。
 
-三种下载均需相应的下载权限和工程归档权限。每次提交下载前，工具都会通过指定的 PN/IE 网卡访问现场网络并强制核对目标。
+## 三种绑定方式的核对范围
 
-单独核对和下载前核对都要求已绑定 CPU 型号、网卡、IP 和 MAC，且工程 CPU 的接口地址与绑定 IP 唯一匹配。现场发现结果中，必须只有一台设备同时匹配绑定的 IP 和 MAC，且其他设备不能占用其中任一地址。核对失败时不会提交下载。
+执行 `probe` 或下载前，应在博图界面打开指定工程，保存修改并保持离线。目标必须已完整绑定，工程 CPU 类型须与保存值一致，且工程中恰有一个 CPU 接口匹配绑定 IP。三种下载均需相应的下载权限和工程归档权限，提交前均会重新核对目标。核对失败时不会提交下载，也不会改用其他接口。
+
+- **真实 PLC** 按 PN/IE 网卡名称和序号搜索，排除 PLCSIM 接口。请另行核实所选网卡实际连接的网络。
+- **TCP/IP 仿真 PLC** 只允许 `Siemens PLCSIM Virtual Ethernet Adapter`。本机隔离仿真时，请在 PLCSIM Advanced 将 TCP/IP communication 设置为 `<Local>`，避免其他物理网卡与仿真实例同网段。工具不替操作者配置或验证网络隔离。参见[西门子控制面板设置](https://support.industry.siemens.com/cs/attachments/109997788/s7-plcsim_advanced_function_manual_en-US_en-US.pdf#page=56)和[本机通信要求](https://docs.tia.siemens.cloud/r/simatic_s7_1500_et_200mp_manual_collection_enus_21/comprehensive-information/cpu-function-manuals/s7-plcsim-advanced/communication-paths/local-communication)。
+- **Softbus 仿真 PLC** 通过本机 PLCSIM Advanced V8.0 x64 API 读取已上电实例，按名称、CPU 订货号、X 接口、唯一 IP 核对，并匹配博图的 `PN/IE → PLCSIM` 目标接口。无需 MAC，不使用网卡搜索。工具不会创建、上电、关闭实例或自动修改 IP。实例重建或组态变更后，请刷新并重新核实绑定。
+
+两种网卡模式都要求搜索结果中只有一台设备同时匹配 IP 和 MAC，且其他设备不能占用其中任一地址。Softbus 单独校验实例名和 IP 的唯一性。手工填写地址、保存草稿或曾经核对成功都不能跳过下载前的核对。
 
 ## 密码与更新
 
-PLC 访问密码按当前 Windows 用户使用 DPAPI 加密，并绑定工程、PLC 名、CPU 型号、网卡和目标 IP/MAC。密文在受保护的权限文件中，不进入命令行、日志和 AI 说明。同一 Windows 用户下运行的其他程序可能拥有相同的系统权限，请勿把此功能视为账户间隔离的替代品。
+PLC 访问密码按当前 Windows 用户使用 DPAPI 加密，并绑定工程、PLC 名、CPU 型号、绑定方式和目标 IP。网卡模式还绑定网卡名称、序号和 CPU 接口 MAC，Softbus 还绑定实例名和 X 接口。更换绑定方式或目标时清除原密码。密文在受保护的权限文件中，不进入命令行、日志和 AI 说明。同一 Windows 用户下运行的其他程序可能拥有相同的系统权限，请勿把此功能视为账户间隔离的替代品。
 
 仅在已授权的下载流程中，经目标核对后，才响应安全连接上的指定密码验证。仅支持访问密码和允许单密码方式的身份验证，不处理仅允许用户名登录的要求、主密钥、证书信任或新密码设置。未支持的回调会中止操作。单次请求失败时请检查目标，不要循环重试。
 
@@ -39,7 +45,7 @@ PLC 访问密码按当前 Windows 用户使用 DPAPI 加密，并绑定工程、
 
 ## 撤销权限
 
-在面板中将对应操作改为“禁止”并保存，列表中的所有 PLC 同时生效。点击“禁止下载和启停”并保存可禁止下载及启停回调。通过 `permissions` 核对生效结果。撤销授权或授权到期均不影响刷新网卡、搜索 PLC 和单独核对设备，也无法撤回已经提交的下载或代替紧急停止。
+在面板中将对应操作改为“禁止”并保存，列表中的所有 PLC 同时生效。点击“禁止下载和启停”并保存可禁止下载及启停回调。通过 `permissions` 核对生效结果。撤销授权或授权到期均不影响列出实例、刷新网卡、搜索 PLC 和单独核对目标，也无法撤回已经提交的下载或代替紧急停止。
 
 如需撤销博图对 EXE 的长期信任，先结束相关操作并退出工具。由管理员核对 `HKEY_LOCAL_MACHINE\SOFTWARE\Siemens\Automation\Openness\AllowList` 中匹配此 EXE 路径的条目，仅移除对应授权。保留其他程序的条目。重新附加时应再次出现博图确认提示。详见 [V21 允许列表变更](https://docs.tia.siemens.cloud/r/en-us/v21/readme-tia-portal-openness/major-changes-for-long-term-stability-in-tia-portal-openness-v21)。
 

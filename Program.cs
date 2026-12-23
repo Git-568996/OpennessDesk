@@ -24,7 +24,7 @@ namespace OpennessDesk
             var name = new AssemblyName(args.Name);
             if (!name.Name.StartsWith("Siemens.", StringComparison.Ordinal) ||
                 name.Name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return null;
-            string file = Path.Combine(Paths.Api, name.Name + ".dll");
+            string file = name.Name == Softbus.ApiName ? Softbus.ApiPath : Path.Combine(Paths.Api, name.Name + ".dll");
             return File.Exists(file) ? Assembly.LoadFrom(file) : null;
         }
 
@@ -33,6 +33,7 @@ namespace OpennessDesk
             Console.WriteLine("OpennessDesk " + Version);
             Console.WriteLine("EXE " + Paths.Exe + "\nSHA-256 " + Paths.Hash(Paths.Exe));
             Console.WriteLine("Installed=" + Paths.Same(Paths.Exe, Paths.Installed));
+            Console.WriteLine("PLCSIM Advanced V8.0 API=" + (File.Exists(Softbus.ApiPath) ? "installed" : "not found (optional)"));
             foreach (var name in new[] { "Base", "Step7" })
             {
                 var file = Path.Combine(Paths.Api, "Siemens.Engineering." + name + ".dll");
@@ -122,7 +123,7 @@ namespace OpennessDesk
                     Paths.Log("settings", "saved " + Path.GetFileName(draft.Project) + " / 默认 " + draft.PlcName +
                         "  共享权限 PLC  " + string.Join("、", draft.Plcs.Select(x => x.Name)) + "  " +
                         string.Join("  ", Policy.Actions.Select(op => op.Title + "=" + draft.Modes[op.Key])));
-                }, args.ElementAtOrDefault(1) ?? "", args.ElementAtOrDefault(2) ?? "", Query, ListPlcs);
+                }, args.ElementAtOrDefault(1) ?? "", args.ElementAtOrDefault(2) ?? "", Query, ListPlcs, ListInstances);
             }
         }
 
@@ -139,6 +140,9 @@ namespace OpennessDesk
             if (!req.Discovery) throw new ArgumentException("不支持该查询。");
             return RunJob(req, revision);
         }
+
+        private static SimEndpoint[] ListInstances() =>
+            WithJob("instances", Softbus.List, rows => $"   {rows.Length} 个 Softbus 实例接口");
 
         private static NetworkResult RunJob(Request req, string revision = null) =>
             WithJob(req.Command, () => Execute(req, revision), result => result == null ? "" : req.Command == "search"
@@ -178,13 +182,16 @@ namespace OpennessDesk
             bool ask = req.NeedsConfirmation(p, DateTime.UtcNow.Ticks);
             p.RequireProject();
             var inputs = req.Sources.Length == 0 ? null : Imports.Load(req.Sources, p.Sources());
+            string verification = p.Kind == BindingKind.Softbus
+                ? "仅通过本机 PLCSIM 核对 Softbus 实例、CPU 订货号、接口和 IP。"
+                : "通过指定网卡核对目标 IP 和 MAC。";
             string summary = p.Project + "\r\n" + p.PlcName + "   " + p.CpuType + "\r\n" +
                 (req.Download && p.PasswordBlob.Length > 0 ? "如目标请求安全密码验证，将使用本机已保存的 PLC 访问密码。\r\n" : "") +
                 (req.Command == "search" ? $"仅在 PN/IE  {req.SearchCard(p)} 搜索。\r\n" :
                     req.VerifyTarget ? "目标  " + p.Target + "\r\n" : "") +
-                (req.Download ? "下载前将通过指定网卡核对目标 IP 和 MAC，未唯一匹配则中止。\r\n" : "") +
+                (req.Download ? "下载前" + verification + "未唯一匹配则中止。\r\n" : "") +
                 (req.Command == "adapters" ? "读取本机 PN/IE 网卡和工程 CPU 型号，不搜索网络。" :
-                    req.Command == "probe" ? "在指定网卡核对目标 IP 和 MAC。" :
+                    req.Command == "probe" ? verification :
                     string.Join("\r\n", req.Required.Select(op => op.Title + "    " + op.Detail))) +
                 (inputs == null ? "" : "\r\n" + inputs.Summary);
             Action check = () => req.Recheck(p);
@@ -219,10 +226,11 @@ namespace OpennessDesk
                 if (cmd == "help" || cmd == "--help")
                 {
                     Console.WriteLine("OpennessDesk " + Version + "  ·  V21\n--version | settings | setup [工程.ap21 [源目录]] | doctor | permissions | guide | inspect <输入...>");
+                    Console.WriteLine("instances             列出本机已上电的 PLCSIM Advanced Softbus 实例，不搜索网络");
                     Console.WriteLine("以下命令可在命令名后加 --plc <名称> 指定一台已保存的 PLC，省略时使用默认 PLC。");
                     Console.WriteLine("adapters              列出本机 PN/IE 网卡及工程 CPU 型号，无需工具授权");
                     Console.WriteLine("search                在指定 PLC 已保存的网卡上搜索可访问设备，无需工具授权");
-                    Console.WriteLine("probe                 核对指定 PLC 的 IP 和 MAC，无需工具授权。下载前始终强制核对");
+                    Console.WriteLine("probe                 核对已绑定的网络设备或 Softbus 实例，无需工具授权。下载前始终强制核对");
                     foreach (var op in Policy.Actions)
                         Console.WriteLine("{0,-21} {1}   {2}", op.Key == "stop" || op.Key == "start" ? "  --" + op.Key : op.Key,
                             op.Title, op.Detail);
@@ -231,6 +239,15 @@ namespace OpennessDesk
                     return 0;
                 }
                 if (cmd == "doctor" && args.Length == 1) { Doctor(); return 0; }
+                if (cmd == "instances" && args.Length == 1)
+                {
+                    var instances = ListInstances();
+                    Console.WriteLine("Instance\tCPU\tArticle\tState\tInterface\tIP");
+                    foreach (var item in instances)
+                        Console.WriteLine($"{item.Name}\t{item.Cpu}\t{item.Article}\t{item.State}\t{item.Interface}\t{item.IP}");
+                    if (instances.Length == 0) Console.WriteLine("未发现已上电的 Softbus 实例。");
+                    return 0;
+                }
                 if (cmd == "guide" && args.Length == 1)
                 {
                     Paths.CheckInstalled();
@@ -253,8 +270,7 @@ namespace OpennessDesk
                         Console.WriteLine("PLC=" + p.PlcName + "  " + p.CpuType + "\nTarget=" + p.Target);
                         Console.WriteLine("共享权限 PLC（* 默认）");
                         foreach (var plc in p.Plcs)
-                            Console.WriteLine((plc.Name == p.PlcName ? "* " : "  ") + plc.Name + "  " + plc.CpuType + "  " + plc.InterfaceText +
-                                (plc.IP.Length == 0 ? "  未绑定现场地址" : "  " + plc.IP + "  " + plc.Mac));
+                            Console.WriteLine((plc.Name == p.PlcName ? "* " : "  ") + plc.Name + "  " + plc.CpuType + "  " + plc.Target);
                     }
                     foreach (var op in Policy.Actions)
                         Console.WriteLine("{0,-21} {1,-6}  {2}", op.Key, p.Effective(op, DateTime.UtcNow.Ticks), op.Title);
