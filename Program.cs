@@ -27,7 +27,8 @@ namespace OpennessDesk
         internal static bool ConfirmSettings(string title, string details, bool field, Form owner) =>
             Panel.Confirm(title, details, field, owner);
         internal static void SaveError(Form owner, Exception error) =>
-            MessageBox.Show(owner, error.Message, "无法保存设置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(owner, error.Message, error is PolicyReadException e && e.Phase == PolicyPhase.AfterSave
+                ? "设置已写入，尚未核实" : "无法保存设置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         internal static DialogResult EditAddress(Form dialog, Form owner) => dialog.ShowDialog(owner);
     }
 
@@ -58,6 +59,7 @@ namespace OpennessDesk
                 Console.WriteLine(AssemblyName.GetAssemblyName(file).FullName);
             }
             Console.WriteLine("Siemens.AllowList=" + Trust());
+            Console.WriteLine("允许列表只核对博图对当前 EXE 的授权。工具配置请用 permissions 单独核对。");
         }
 
         internal static string AllowListStatus(string[] names, Func<string, bool> matches)
@@ -115,7 +117,8 @@ namespace OpennessDesk
                 }
                 catch (Exception ex)
                 {
-                    Paths.Log("connect", "failed " + ex.GetType().Name);
+                    try { Paths.Log("connect", "failed " + (ex is PolicyReadException ? ex.Message : ex.GetType().Name)); }
+                    catch (Exception) { Console.Error.WriteLine("未能追加连接失败记录。"); }
                     throw;
                 }
             }
@@ -135,22 +138,42 @@ namespace OpennessDesk
                     throw new InvalidOperationException("权限面板正在启动。");
                 }
                 Policy p;
+                PolicyReadException reset = null;
                 try { p = Policy.Read(); }
-                catch (Exception e) when (e is CryptographicException || e is InvalidDataException)
+                catch (PolicyReadException e) when (e.CanReset)
                 {
-                    if (!Panel.Confirm("无法使用旧授权", "版本或权限文件已改变，是否从默认值重新设置？保存前不会覆盖原文件。", false))
+                    if (!Panel.Confirm("无法读取旧配置", ResetPrompt(e), false, acceptText: "从默认值开始"))
                         return false;
+                    reset = e;
                     p = new Policy();
                 }
                 return Panel.Edit(p, AuthorizePortal, Trust, draft => {
-                    draft.Save();
-                    draft.Revision = Policy.Read().Revision;
-                    Paths.Log("settings", "saved " + Path.GetFileName(draft.Project) + " / 默认 " + draft.PlcName +
-                        "  共享权限 PLC  " + string.Join("、", draft.Plcs.Select(x => x.Name)) + "  " +
-                        string.Join("  ", Policy.Actions.Select(op => op.Title + "=" + draft.Modes[op.Key])));
-                }, args.ElementAtOrDefault(1) ?? "", args.ElementAtOrDefault(2) ?? "", Query, ListPlcs, ListInstances);
+                    draft.Save(p.Revision, reset);
+                    reset = null;
+                    try
+                    {
+                        Paths.Log("settings", "saved " + Path.GetFileName(draft.Project) + " / 默认 " + draft.PlcName +
+                            "  共享权限 PLC  " + string.Join("、", draft.Plcs.Select(x => x.Name)) + "  " +
+                            string.Join("  ", Policy.Actions.Select(op => op.Title + "=" + draft.Modes[op.Key])));
+                    }
+                    catch (Exception)
+                    {
+                        MessageBox.Show("设置已保存并复核，但未能写入操作记录。请检查日志目录，勿重复保存。",
+                            "OpennessDesk", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                }, args.ElementAtOrDefault(1) ?? "", args.ElementAtOrDefault(2) ?? "", Query, ListPlcs, ListInstances,
+                    replacing: reset != null);
             }
         }
+
+        internal static string ResetPrompt(PolicyReadException error) =>
+            error.Message + "\r\n\r\n建议先取消。取消或只打开草稿都不会覆盖旧文件。" +
+            "\r\n\r\n从默认值开始后，请重新选择工程和源目录，核对 PLC 绑定、访问密码及各项权限。" +
+            "保存新设置将替换旧配置，程序的 .bak 备份不包含这些设置。";
+
+        internal static string PermissionStatus(Policy p) => "OpennessDesk " + Version + "\n" +
+            (p.Revision == Policy.NoFile ? "Policy=Missing  未找到配置文件。下列为默认值，尚未授予工程权限。" :
+                "Policy=Readable  已读取工具配置。请核对工程、PLC 绑定及有效权限。");
 
         // Invoked only by an explicit project selection or refresh in the settings panel.
         // The draft path has no CLI grants. Never use it for status, network access or writes.
@@ -202,7 +225,7 @@ namespace OpennessDesk
         {
             Policy p = Policy.Read();
             if (revision != null && p.Revision != revision)
-                throw new UnauthorizedAccessException("权限已发生变化，请重新打开面板并核对设置。");
+                throw new UnauthorizedAccessException(PolicyReadException.Describe(PolicyPhase.Recheck, PolicyStep.Changed));
             if (req.PlcName != null) p = p.ForPlc(req.PlcName);
             bool ask = req.NeedsConfirmation(p, DateTime.UtcNow.Ticks);
             p.RequireProject();
@@ -292,6 +315,7 @@ namespace OpennessDesk
                 {
                     Paths.CheckInstalled();
                     var p = Policy.Read();
+                    Console.WriteLine(PermissionStatus(p));
                     Console.WriteLine("Project=" + p.Project);
                     Console.WriteLine("SourceRoot=" + p.SourceRoot);
                     Console.WriteLine("SourceRootStatus=" + Policy.SourceStatus(p.SourceRoot, out bool available));

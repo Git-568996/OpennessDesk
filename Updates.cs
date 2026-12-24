@@ -198,6 +198,16 @@ namespace OpennessDesk
             }
         }
 
+        private const string UpgradeScope = "更新期间请暂停命令。更换 EXE 后，旧设置可能无法读取，授权不会自动继承。" +
+            "工程、源目录、PLC 绑定、密码和权限可能需要重设。";
+        private const string UpgradeReview = "重启后先运行 doctor 和 permissions，单独核对博图允许列表，再决定是否保存设置。";
+        private const string UpgradeBackup = "安装目录的 .bak 仅备份旧程序。更新不会迁移 permissions.bin。";
+
+        internal static string InstallPrompt(Release release, string target) =>
+            $"安装 v{release.Version.ToString(3)} 并重启 OpennessDesk？\r\n\r\n" +
+            $"来源    GitHub / {Repo}\r\n文件    {target}\r\nSHA-256    {release.Digest}\r\n\r\n" +
+            UpgradeScope + "\r\n" + UpgradeReview + "\r\n" + UpgradeBackup;
+
         internal static void Add(TabControl tabs, Source server = null)
         {
             var releases = server ?? new Source();
@@ -242,8 +252,11 @@ namespace OpennessDesk
             var infoFrame = Inset(info);
             infoFrame.Margin = new Padding(0, 8, 0, 14);
             layout.Controls.Add(infoFrame);
-            layout.Controls.Add(Notice("安装后程序将重启。新版需重新核对博图允许列表和应用权限。更新不会自动授予任何权限。"));
-            Note("旧程序将备份到安装目录。需要回退时请退出所有实例，将相应版本的 .bak 文件恢复为 OpennessDesk.exe。", Muted);
+            var scope = Notice(UpgradeScope);
+            scope.AccessibleName = "更新影响";
+            layout.Controls.Add(scope);
+            Note(UpgradeReview, Ink).AccessibleName = "更新后核对";
+            Note(UpgradeBackup + " 如需回退，请退出所有实例，将对应备份恢复为 OpennessDesk.exe。", Muted).AccessibleName = "更新备份";
             layout.SizeChanged += (s, e) => {
                 int width = layout.ClientSize.Width - layout.Padding.Horizontal;
                 if (width > 0)
@@ -323,9 +336,7 @@ namespace OpennessDesk
                 {
                     Ready();
                     if (verified == null || offered == null) return;
-                    string text = $"安装 v{offered.Version.ToString(3)} 并重启 OpennessDesk？\r\n\r\n" +
-                        $"来源    GitHub / {Repo}\r\n文件    {Paths.Installed}\r\nSHA-256    {offered.Digest}\r\n\r\n" +
-                        "旧程序会保留为同目录下的 .bak 备份。新版需重新核对博图允许列表并设置权限。";
+                    string text = InstallPrompt(offered, Paths.Installed);
                     if (!Panel.Confirm("安装更新并重启", text, false, page.FindForm())) return;
                     Install(offered, verified);
                     exit();

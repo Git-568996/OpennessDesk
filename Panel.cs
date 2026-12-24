@@ -51,7 +51,7 @@ namespace OpennessDesk
 
         internal static bool Edit(Policy policy, Func<string> authorize, Func<string> trustStatus, Action<Policy> savePolicy,
             string suggestedProject = "", string suggestedRoot = "", Func<Request, string, NetworkResult> query = null,
-            Func<string, PlcInfo[]> listPlcs = null, Func<SimEndpoint[]> listInstances = null)
+            Func<string, PlcInfo[]> listPlcs = null, Func<SimEndpoint[]> listInstances = null, bool replacing = false)
         {
             using (var form = Window("OpennessDesk  " + Program.Version + "  ·  访问权限", 1060, 800))
             {
@@ -97,7 +97,7 @@ namespace OpennessDesk
                         rootMessage = Policy.SourceStatus(path, out rootAvailable);
                         checkedRoot = path;
                     }
-                    string context = policy.Project.Length == 0 ? "新建草稿" :
+                    string context = replacing ? "重设草稿" : policy.Project.Length == 0 ? "新建草稿" :
                         project.Project != policy.Project ? "工程切换草稿" :
                         root.Text != policy.SourceRoot ? "未保存草稿" : "已保存设置";
                     bool known = checkedRoot == path;
@@ -232,16 +232,18 @@ namespace OpennessDesk
                         : "直接授权到期后，对应操作将被禁止。刷新网卡、搜索和核对设备不受影响。";
                 }
                 string currentPath = "";
+                string stale = null;
                 void Changed(object sender, EventArgs args)
                 {
-                    save.Enabled = project.Selected != null;
+                    save.Enabled = project.Selected != null && stale == null;
                     dirty = project.Project != policy.Project || root.Text != policy.SourceRoot ||
                         (policy.Project.Length > 0 && (project.Selected?.Name != policy.PlcName || !SamePlcs(project.Items, policy.Plcs))) ||
                         (expiry.Enabled && expiry.SelectedIndex != 0) ||
                         Policy.Actions.Any(op => choices[op.Key].SelectedIndex != (int)policy.Modes[op.Key]);
                     reset.Enabled = dirty;
-                    feedback.ForeColor = dirty ? Warning : Accent;
-                    feedback.Text = project.Reading ? "正在读取 PLC，尚不能保存" :
+                    feedback.ForeColor = dirty || replacing || stale != null ? Warning : Accent;
+                    feedback.Text = stale != null ? stale : project.Reading ? "正在读取 PLC，尚不能保存" :
+                        replacing ? "旧配置无法读取，保存将覆盖原文件" :
                         dirty ? "修改尚未保存，仍使用已保存的设置" : saved;
                 }
                 void Reload(string suggestion = "")
@@ -312,7 +314,11 @@ namespace OpennessDesk
                                 "\r\n绑定方式或目标改变时将清除对应的旧密码。\r\n\r\n直接授权的操作    " +
                                 (allowed.Length == 0 ? "无" : string.Join("、", allowed)) +
                                 "\r\n\r\n如需调整授权，请取消并检查离线或现场权限。" + before;
-                            if (!Desktop.ConfirmSettings("确认项目与权限范围", details, false, form)) return;
+                            if (replacing)
+                                details = "旧配置无法读取。本次保存将覆盖原文件，无法用程序的 .bak 恢复旧设置。" +
+                                    "若更新尚未完成，请取消。\r\n\r\n" + details;
+                            if (!Desktop.ConfirmSettings(replacing ? "确认覆盖旧配置" : "确认项目与权限范围",
+                                details, false, form)) return;
                         }
                         if (direct.Length > 0)
                         {
@@ -327,6 +333,7 @@ namespace OpennessDesk
                             if (!Desktop.ConfirmSettings("确认现场直接授权", details, true, form)) return;
                         }
                         savePolicy(draft);
+                        replacing = false;
                         policy.Revision = draft.Revision;
                         policy.Project = draft.Project;
                         policy.SourceRoot = draft.SourceRoot;
@@ -339,6 +346,13 @@ namespace OpennessDesk
                     }
                     catch (Exception ex)
                     {
+                        if (ex is PolicyReadException error && (error.Phase == PolicyPhase.AfterSave ||
+                            error.Step == PolicyStep.Changed))
+                        {
+                            stale = error.Phase == PolicyPhase.AfterSave
+                                ? "已写入，复读失败。请核对后重开面板" : "配置已变化，请重开面板核对";
+                            Changed(null, EventArgs.Empty);
+                        }
                         Desktop.SaveError(form, ex);
                     }
                 };
@@ -718,7 +732,8 @@ namespace OpennessDesk
         [DllImport("user32.dll")]
         private static extern bool FlashWindowEx(ref FlashInfo info);
 
-        internal static bool Confirm(string title, string details, bool field, Form owner = null, bool trialDownload = false)
+        internal static bool Confirm(string title, string details, bool field, Form owner = null, bool trialDownload = false,
+            string acceptText = "确认允许")
         {
             if (!Environment.UserInteractive) return false;
             using (var icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath))
@@ -738,7 +753,7 @@ namespace OpennessDesk
                     Text = (details ?? "").Replace("\r\n", "\n").Replace('\r', '\n').Replace("\n", "\r\n")
                 };
                 form.Controls.Add(Inset(text, true));
-                var accept = Button("确认允许", field ? Warning : Accent);
+                var accept = Button(acceptText, field ? Warning : Accent);
                 accept.DialogResult = DialogResult.OK;
                 accept.Enabled = false;
                 AddFrame(form, title, accept, field, trialDownload);

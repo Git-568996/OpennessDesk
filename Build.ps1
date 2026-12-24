@@ -98,7 +98,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Icon generation failed' }
 $flags += @('/target:exe',"/win32icon:$icon","/reference:$engine")
 & $csc @flags /main:OpennessDesk.Bootstrap "/resource:$engine,$dll" "/out:$exe" @appSources
 if ($LASTEXITCODE -ne 0) { throw 'Application build failed' }
-$sharedTests = 'BindingTests.cs','DownloadTests.cs','UpdateTests.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
+$sharedTests = 'BindingTests.cs','DownloadTests.cs','UpdateTests.cs','UpgradeTests.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
 & $csc @flags /main:OpennessDesk.Tests "/out:$tests" @testRefs @appSources $testFile @sharedTests
 if ($LASTEXITCODE -ne 0) { throw 'Test build failed' }
 $fixtures = Join-Path $build ('tests-' + [Guid]::NewGuid().ToString('N'))

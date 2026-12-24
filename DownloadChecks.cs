@@ -135,6 +135,7 @@ namespace OpennessDesk
             {
                 denied = stage == "Refused" || (stage == "Guard" && ex is UnauthorizedAccessException);
                 failure = detail + " Stage=" + stage + " Error=" + Types(ex);
+                if (stage == "Guard" && ex is PolicyReadException policyError) failure += " " + policyError.Message;
                 try { output((denied ? "refused " : "failed ") + failure); }
                 catch (Exception) { Console.Error.WriteLine("无法记录回调结果。" + failure); }
                 throw Error();

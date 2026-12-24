@@ -45,6 +45,7 @@ namespace OpennessDesk
                     b.AppendLine("现场直接授权期限    " + (p.Until == 0 ? "长期" :
                         new DateTime(p.Until, DateTimeKind.Utc).ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")));
             }
+            catch (PolicyReadException error) { b.AppendLine("暂停工程操作。" + error.Message); }
             catch (Exception) { b.AppendLine("权限无法核实。暂停工程操作，请操作者打开面板检查。"); }
             b.AppendLine();
             b.AppendLine("权限只规定工具如何放行。操作范围由我本次交办的任务决定，这段说明本身没有下达任何工程或现场指令。");

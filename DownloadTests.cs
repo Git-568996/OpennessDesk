@@ -44,6 +44,10 @@ namespace OpennessDesk
             audit = new CallbackTrace(() => { throw new UnauthorizedAccessException(secret); }, log.Add);
             Reject<UnauthorizedAccessException>(() => audit.Credential("Authenticate", item, () => { ++writes; return true; }));
             Check(writes == 2 && log.Last().Contains("Stage=Guard") && !log.Last().Contains(secret), "revoked before response");
+            audit = new CallbackTrace(() => { throw new PolicyReadException(PolicyPhase.Recheck, PolicyStep.Unprotect, secret); }, log.Add);
+            Reject<InvalidOperationException>(() => audit.CheckBefore(item, value => ++writes));
+            Check(writes == 2 && log.Last().Contains("Recheck/Unprotect") && audit.Error().Message.Contains("可能已部分执行") &&
+                !audit.Error().ToString().Contains(secret), "callback retains sanitized policy diagnostics and submission warning");
             audit = new CallbackTrace(() => { }, log.Add);
             Reject<InvalidOperationException>(() => audit.Credential("Prepare", item, () => { throw new IOException(secret); }));
             Check(log.Last().Contains("Selection=Credential") && !audit.Error().ToString().Contains(secret) &&

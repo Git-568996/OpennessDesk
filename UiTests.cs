@@ -34,8 +34,12 @@ namespace OpennessDesk
         internal static string Home;
         internal static Action<Form> Scenario, Editor;
         internal static bool Approve = true;
-        internal static string Error;
-        internal static bool ConfirmSettings(string title, string details, bool field, Form owner) => Approve;
+        internal static string Error, Prompt;
+        internal static bool ConfirmSettings(string title, string details, bool field, Form owner)
+        {
+            Prompt = title + "\n" + details;
+            return Approve;
+        }
         internal static void SaveError(Form owner, Exception error) => Error = error.Message;
 
         [DllImport("user32.dll")]
@@ -379,6 +383,53 @@ namespace OpennessDesk
             Find<Button>(f, "指定地址 Lab").PerformClick();
         }
 
+        private static void ExerciseRecovery()
+        {
+            foreach (var phase in new[] { PolicyPhase.Initial, PolicyPhase.BeforeSave, PolicyPhase.AfterSave })
+            {
+                var policy = new Policy();
+                int attempts = 0;
+                Desktop.Error = Desktop.Prompt = null;
+                Desktop.Scenario = form => {
+                    string Feedback() => Find<Label>(form, "保存状态").Text;
+                    var project = Find<TextBox>(form, "TIA Portal V21 工程");
+                    var save = Button(form, "保存设置");
+                    Check(Feedback().Contains("覆盖") && !save.Enabled && policy.Plcs.Length == 0,
+                        "unreadable settings start in a clearly marked empty draft");
+                    project.Text = a;
+                    Click(form, "刷新 PLC");
+                    Wait(() => project.Enabled, "recovery PLC list");
+                    Find<ComboBox>(form, "默认 PLC").SelectedIndex = 0;
+                    Desktop.Approve = false;
+                    Click(form, "保存设置");
+                    Check(attempts == 0 && Desktop.Prompt.Contains("确认覆盖旧配置") && Desktop.Prompt.Contains(".bak") &&
+                        Feedback().Contains("覆盖"), "declining overwrite keeps draft without saving");
+                    Desktop.Approve = true;
+                    Click(form, "保存设置");
+                    if (phase == PolicyPhase.Initial)
+                    {
+                        Check(attempts == 1 && Desktop.Error == null && Feedback().Contains("已保存") &&
+                            policy.Project == a && !policy.HasTarget && policy.Modes["status"] == Mode.Ask &&
+                            policy.Modes["download-software"] == Mode.Deny, "explicit reset saves without inheriting grants");
+                        return;
+                    }
+                    Click(form, "状态");
+                    Click(form, "项目设置");
+                    Check(attempts == 1 && !save.Enabled && Feedback().Contains(phase == PolicyPhase.AfterSave ?
+                        "复读失败" : "配置已变化") && Desktop.Error.Contains("permissions"),
+                        "stale draft cannot overwrite on retry " + phase);
+                };
+                Panel.Edit(policy, () => { throw new Exception("Unexpected connection"); }, () => "MATCH", draft => {
+                    attempts++;
+                    if (phase != PolicyPhase.Initial) throw new PolicyReadException(phase,
+                        phase == PolicyPhase.AfterSave ? PolicyStep.Unprotect : PolicyStep.Changed);
+                    draft.Revision = "mock";
+                }, listPlcs: ListPlcs, listInstances: () => new[] { Instance() },
+                    query: (req, rev) => throw new Exception("Unexpected recovery query"), replacing: true);
+            }
+            Desktop.Error = Desktop.Prompt = null;
+        }
+
         // In-memory responses only. This handler has no transport or real credentials.
         private sealed class ReleaseFixtures : HttpMessageHandler
         {
@@ -539,6 +590,29 @@ namespace OpennessDesk
                 RunAction("下载并校验");
                 Check(install.Enabled && !download.Enabled && status.Text.Contains("校验通过") && info.Text.Contains("备用"),
                     "recovered fallback allows verified manual install");
+
+                // Inspect the same prompt used by the install handler without opening a dialog or touching the installation.
+                var target = Path.Combine(Desktop.Home, "OpennessDesk.exe");
+                var prompt = Updates.InstallPrompt(new Updates.Release(new Version(65000, 1, 0), mock.Hash, 1), target);
+                Check(prompt.Contains("v65000.1.0") && prompt.Contains("GitHub / Git-568996/OpennessDesk") &&
+                    prompt.Contains(target) && prompt.Contains("SHA-256") && prompt.Contains(mock.Hash),
+                    "installation confirmation identifies the verified release and target");
+                int beforeResize = mock.Requests;
+                form.ClientSize = new Size(510, 680);
+                SwitchPages();
+                var notices = new[] { "更新影响", "更新后核对", "更新备份" }.Select(name => Find<Label>(form, name)).ToArray();
+                string pageText = string.Join("\n", notices.Select(label => label.Text));
+                foreach (var phrase in new[] { "暂停命令", "更换 EXE", "旧设置可能无法读取", "授权不会自动继承",
+                    "工程、源目录、PLC 绑定、密码和权限可能需要重设", "先运行 doctor 和 permissions",
+                    "单独核对博图允许列表", "再决定是否保存", ".bak 仅备份旧程序", "不会迁移 permissions.bin" })
+                    Check(pageText.Contains(phrase) && prompt.Contains(phrase), "upgrade guidance on page and confirmation " + phrase);
+                Check(notices.All(label => label.Visible && label.Right <= tabs.SelectedTab.ClientSize.Width &&
+                    label.Height >= label.GetPreferredSize(new Size(label.Width, 0)).Height) &&
+                    notices[0].Height > notices[0].Font.Height * 1.5, "narrow update page wraps guidance without clipping");
+                Check(install.Enabled && !download.Enabled && mock.Requests == beforeResize,
+                    "reading upgrade guidance preserves manual installation without new requests");
+                tabs.SelectedTab.ScrollControlIntoView(notices.Last());
+                Capture(form, "updates-upgrade");
             }
             Check(mock.Closed, "closing update page disposes source");
         }
@@ -572,6 +646,7 @@ namespace OpennessDesk
                 persisted.Modes["start"] = Mode.Ask;
                 persisted.Until = DateTime.UtcNow.AddMinutes(-5).Ticks;
                 Run(Policy.Decode(persisted.Encode()), Reopen);
+                ExerciseRecovery();
                 ExerciseUpdates();
                 Check(!AppDomain.CurrentDomain.GetAssemblies().Any(x => x.GetName().Name.StartsWith("Siemens.")),
                     "No Siemens runtime loaded");

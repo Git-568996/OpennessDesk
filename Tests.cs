@@ -468,6 +468,7 @@ namespace OpennessDesk
             CheckSessionSelection(root);
             CheckTargets();
             CheckBindings(root.FullName);
+            CheckUpgrade(root.FullName);
             CheckPermissions(root);
             foreach (var cmd in new[] { "start", "stop", "unknown", "apply", "compile --force",
                 "adapters --yes", "adapters TEST", "search --stop", "search TEST",

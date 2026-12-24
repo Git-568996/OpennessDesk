@@ -162,6 +162,7 @@ namespace OpennessDesk
             Devices(args.Single());
             MultiplePlcs(args.Single());
             CheckBindings(args.Single());
+            CheckUpgrade(args.Single());
             Console.WriteLine("PASS " + count + " hosted checks");
             return 0;
         }
