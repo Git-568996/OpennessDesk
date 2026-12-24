@@ -28,10 +28,21 @@ namespace OpennessDesk
             private PlcInfo[] pending;
             private string preferred;
 
-            internal string Project => path.Text.Trim();
+            internal string Project
+            {
+                get
+                {
+                    string value = path.Text.Trim();
+                    // The same Windows file must not become a different authorization scope
+                    // just because a picker or a paste changed the letter case.
+                    return string.Equals(value, policy.Project, StringComparison.OrdinalIgnoreCase) ? policy.Project : value;
+                }
+            }
+            internal bool Reading => busy;
             internal PlcInfo Selected => selector.SelectedItem as PlcInfo;
             internal PlcInfo[] Items { get; private set; } = Array.Empty<PlcInfo>();
             internal event EventHandler Changed;
+            internal event Action ReadFinished;
 
             internal ProjectPicker(Form owner, TableLayoutPanel page, Policy policy, Func<string, PlcInfo[]> listPlcs)
             {
@@ -87,8 +98,8 @@ namespace OpennessDesk
             {
                 cpu.Text = Selected?.CpuType ?? "";
                 if (Items.Length > 0)
-                    message.Text = $"工程中有 {Items.Length} 台 PLC。" +
-                        (Selected == null ? "请选择默认 PLC。" : "未指定目标时使用所选 PLC。");
+                    message.Text = $"{Path.GetFileName(Project)}    ·    {Items.Length} 台 PLC。" +
+                        (Selected == null ? "请选择默认 PLC。" : "副本仿真下载须显式指定 PLC。");
                 Changed?.Invoke(this, EventArgs.Empty);
             }
 
@@ -139,6 +150,8 @@ namespace OpennessDesk
                 int snapshot = generation;
                 void Complete(PlcInfo[] result, string error)
                 {
+                    // TIA may have granted access even if listing failed or the draft was reset.
+                    ReadFinished?.Invoke();
                     if (snapshot != generation || file != Project) return;
                     busy = false;
                     if (error != null)

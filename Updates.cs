@@ -283,7 +283,7 @@ namespace OpennessDesk
             var info = new TextBox {
                 Dock = DockStyle.Top, Multiline = true, ReadOnly = true, WordWrap = true, Height = 74,
                 ForeColor = Ink, ScrollBars = ScrollBars.Vertical,
-                Text = "发布文件    " + Asset + "\r\n安装目录    " + Paths.Home
+                Text = "发布文件    " + Asset + "\r\n安装目录    " + Desktop.Home
             };
             var infoFrame = Inset(info);
             infoFrame.Margin = new Padding(0, 8, 0, 14);

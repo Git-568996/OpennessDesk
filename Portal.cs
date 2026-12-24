@@ -63,7 +63,7 @@ namespace OpennessDesk
             if (online == null || online.State != OnlineState.Offline)
                 throw new InvalidOperationException("未确认工程离线，已停止。不会切换现有连接状态。");
             if (clean && project.IsModified)
-                throw new InvalidOperationException("工程有未保存改动，不会替你保存或放弃这些改动。");
+                throw new InvalidOperationException("工程有未保存的修改。" + ProjectTrace.Review);
         }
 
         private void Status()
@@ -75,16 +75,21 @@ namespace OpennessDesk
             Field.ListInterfaces(cpu);
         }
 
-        private FileInfo Archive(DirectoryInfo folder, string name)
+        private FileInfo Archive(DirectoryInfo folder, string name, out string digest, ProjectTrace trace = null)
         {
+            trace?.RequireClean("BeforeArchive");
             Offline(true);
             var file = new FileInfo(Path.Combine(folder.FullName, name + ".zap21"));
             if (file.Exists) throw new IOException("归档已存在。");
-            project.Archive(folder, file.Name, ProjectArchivationMode.Compressed);
+            try { project.Archive(folder, file.Name, ProjectArchivationMode.Compressed); }
+            catch { trace?.Observe("ArchiveFailed"); throw; }
+            trace?.RequireClean("AfterArchive");
             Offline(true);
             file.Refresh();
             if (!file.Exists || file.Length == 0) throw new IOException("博图未创建有效归档。");
-            string proof = file.FullName + "  SHA-256 " + Paths.Hash(file.FullName);
+            Paths.RejectLink(file.FullName);
+            digest = Paths.Hash(file.FullName);
+            string proof = file.FullName + "  SHA-256 " + digest;
             Console.WriteLine(proof);
             Paths.Log("archive", proof);
             return file;
@@ -105,11 +110,13 @@ namespace OpennessDesk
                 throw new InvalidOperationException("PLC 有不一致的块或类型。");
         }
 
-        private string Compile(string stage)
+        private string Compile(string stage, string audit = null)
         {
             Offline();
             var result = sw.GetService<ICompilable>().Compile();
-            Console.WriteLine($"{stage}  {sw.Name} {result.State}  errors={result.ErrorCount}  warnings={result.WarningCount}");
+            string summary = $"{stage}  {sw.Name} {result.State}  errors={result.ErrorCount}  warnings={result.WarningCount}";
+            Console.WriteLine(summary);
+            if (audit != null) Paths.Log(audit, "copy " + summary);
             Messages(result.Messages);
             if (result.State == CompilerResultState.Error || result.ErrorCount != 0 || result.WarningCount != 0)
                 throw new InvalidOperationException("编译出现错误或警告，未继续保存。");
@@ -143,35 +150,73 @@ namespace OpennessDesk
             Paths.Log("saved", project.Path.FullName);
         }
 
-        private static string Trial(Policy policy, FileInfo archive, DirectoryInfo folder, Imports inputs, Action check)
+        private void CheckSimulation()
+        {
+            if (project.GetService<PlcSimulationSettingsProvider>()?.IsSimulationDuringBlockCompilationEnabled != true)
+                throw new InvalidOperationException("仿真下载要求工程启用“编译块时支持仿真”，请在博图中核对并重新编译。");
+        }
+
+        private static string Trial(Policy policy, FileInfo archive, string digest, DirectoryInfo folder, Imports inputs,
+            Action check, Action<Portal, TrialCopy> download = null)
         {
             check();
             var dest = Paths.NewFolder(folder.FullName, "copy");
             Console.WriteLine("Restore " + dest.FullName);
+            string audit = download == null ? null : "trial-download";
             using (var tia = new TiaPortal(TiaPortalMode.WithoutUserInterface))
             {
-                var p = tia.Projects.Retrieve(archive, dest);
-                FileInfo path = p.Path;
+                Project p;
+                using (TrialCopy.OpenArchive(archive, digest))
+                {
+                    check();
+                    p = tia.Projects.Retrieve(archive, dest);
+                }
+                TrialCopy trial;
                 string expected;
                 try
                 {
-                    if (!path.FullName.StartsWith(dest.FullName + "\\", StringComparison.OrdinalIgnoreCase) ||
-                        Paths.Same(path.FullName, policy.Project))
-                        throw new IOException("博图返回了意外的副本路径。");
+                    trial = new TrialCopy(dest, policy.Project, p.Path);
+                    Console.WriteLine("TrialCopy=" + trial.Path.FullName);
+                    if (audit != null) Paths.Log(audit, "copy " + trial.Path.FullName + "  Before SHA-256 " + digest);
                     using (var access = tia.ExclusiveAccess("OpennessDesk trial"))
                     {
+                        check();
+                        trial.RequirePath(p.Path);
                         var copy = new Portal(p, policy);
+                        if (download != null) copy.CheckSimulation();
                         copy.Import(inputs, access, folder, check);
-                        expected = copy.Compile("COPY");
+                        expected = copy.Compile("COPY", audit);
+                        trial.RequirePath(p.Path);
                         copy.Save(check);
                     }
                 }
                 finally { p.Close(); }
-                p = tia.Projects.Open(path);
+                check();
+                trial.RequirePath(trial.Path);
+                p = tia.Projects.Open(trial.Path);
                 try
                 {
-                    if (!Paths.Same(p.Path.FullName, path.FullName) || new Portal(p, policy).Compile("REOPENED") != expected)
-                        throw new InvalidOperationException("重开后的副本对象清单不符。");
+                    using (tia.ExclusiveAccess("OpennessDesk verify trial"))
+                    {
+                        check();
+                        trial.RequirePath(p.Path);
+                        var copy = new Portal(p, policy);
+                        if (download != null)
+                        {
+                            copy.Offline(true);
+                            copy.CheckSimulation();
+                        }
+                        string actual = copy.Compile("REOPENED", audit);
+                        trial.Verify(p.Path, expected, actual);
+                        if (download != null)
+                        {
+                            // Only this newly restored, exclusively owned copy can be saved here.
+                            if (p.IsModified) copy.Save(check);
+                            check();
+                            trial.RequirePath(p.Path);
+                            download(copy, trial);
+                        }
+                    }
                 }
                 finally { p.Close(); }
                 return expected;
@@ -187,12 +232,20 @@ namespace OpennessDesk
         }
 
         private void Run(Request req, Policy policy, Imports inputs, ExclusiveAccess access, Action check,
-            Action<string> authorize)
+            Action<string> authorize, ProjectTrace trace)
         {
+            void OriginalReady()
+            {
+                if (!Paths.Same(project.Path.FullName, policy.Project)) throw new IOException("原工程路径变化。");
+                Paths.RejectLink(policy.Project);
+                Offline(true);
+            }
+
             check();
             if (req.Command == "status") { Status(); return; }
+            trace?.RequireClean("ControllerSelected");
             Offline(true);
-            if (req.Command == "probe") { Field.Run(cpu, req, policy, check); return; }
+            if (req.Command == "probe") { Field.Run(cpu, req, policy, check, trace, OriginalReady); return; }
             string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N").Substring(0, 6);
             if (req.Command == "export")
             {
@@ -204,33 +257,65 @@ namespace OpennessDesk
                 Offline(true);
                 return;
             }
-            const string note = "\r\n已独占锁定已保存的工程。下载可能立即影响设备。请核实目标、程序版本及现场安全条件。";
+            string note = req.TrialDownload
+                ? "\r\n已独占锁定已保存的原工程。将分别归档原工程和验证后的副本，仅向上述本机 Softbus 实例下载副本的全部软件。请核实输入及仿真隔离。"
+                : "\r\n已独占锁定已保存的工程。下载可能立即影响设备。请核实目标、程序版本及现场安全条件。";
             bool askArchive = policy.Modes["archive"] == Mode.Ask;
             if (req.Download)
             {
-                if (policy.Kind != BindingKind.Physical &&
-                    project.GetService<PlcSimulationSettingsProvider>()?.IsSimulationDuringBlockCompilationEnabled != true)
-                    throw new InvalidOperationException("仿真下载要求工程启用“编译块时支持仿真”，请在博图中核对并重新编译。");
+                if (policy.Kind != BindingKind.Physical) CheckSimulation();
                 Consistent();
                 if (askArchive) authorize(note + "\r\n将先生成工程归档，再核对设备并下载。");
             }
             check();
             var parent = OutputRoot("Archives");
             var folder = Paths.NewFolder(parent.FullName, stamp + "-Openness");
-            var before = Archive(folder, "Before");
+            var before = Archive(folder, "Before", out string digest, trace);
             if (req.Command == "archive") return;
             if (req.Download)
             {
-                if (!askArchive) authorize(note + "\r\n本次归档  " + before.FullName + "\r\nSHA-256  " + Paths.Hash(before.FullName));
-                Offline(true);
-                Field.Run(cpu, req, policy, check);
+                if (!askArchive) authorize(note + "\r\n本次归档  " + before.FullName + "\r\nSHA-256  " + digest);
+                trace.RequireClean("DownloadAuthorized");
+                OriginalReady();
+                if (req.TrialDownload)
+                {
+                    // Pin the local instance across both compiles. Keep the original policy for
+                    // rechecks and credential binding. Never switch to a different project grant.
+                    check();
+                    var endpoint = Softbus.Verify(policy, Softbus.List());
+                    var trialFolder = Paths.NewFolder(folder.FullName, "trial");
+                    Trial(policy, before, digest, trialFolder, inputs, check,
+                        (copy, trial) => {
+                            void Ready()
+                            {
+                                trace.RequireClean("BeforeCopySubmit");
+                                OriginalReady();
+                                trial.RequirePath(copy.project.Path);
+                                copy.Offline(true);
+                                copy.CheckSimulation();
+                            }
+                            var copyTrace = ProjectTrace.For(req, true, () => copy.project.IsModified);
+                            copyTrace.RequireClean("ReopenedVerified");
+                            trace.RequireClean("AfterRecompile");
+                            var verified = copy.Archive(trialFolder, "Verified", out string hash, copyTrace);
+                            using (TrialCopy.OpenArchive(verified, hash))
+                            {
+                                Paths.Log(req.Command, "verified " + trial.Path.FullName + "  archive " +
+                                    verified.FullName + "  SHA-256 " + hash + "  " + policy.Target);
+                                Field.Run(copy.cpu, req, policy, check, copyTrace, Ready, endpoint.Id);
+                            }
+                        });
+                    trace.Observe("AfterTrial");
+                    return;
+                }
+                Field.Run(cpu, req, policy, check, trace, OriginalReady);
                 return;
             }
 
             string expected = null;
             if (req.Includes("trial"))
             {
-                expected = Trial(policy, before, Paths.NewFolder(folder.FullName, "trial"), inputs, check);
+                expected = Trial(policy, before, digest, Paths.NewFolder(folder.FullName, "trial"), inputs, check);
                 Offline(true);
                 if (req.Command == "trial") return;
             }
@@ -251,7 +336,7 @@ namespace OpennessDesk
                 throw;
             }
             check();
-            var final = Archive(folder, "Final");
+            var final = Archive(folder, "Final", out _);
             Console.WriteLine("Original saved, final archive: " + final.FullName);
         }
 
@@ -334,7 +419,7 @@ namespace OpennessDesk
             void Check() => Policy.RequireProjectFile(path);
             Check();
             PlcInfo[] result = null;
-            WithProject(path, false, "plcs", Check, (project, access) =>
+            WithProject(path, false, "plcs", Check, (project, access, trace) =>
             {
                 Check();
                 // Retain duplicate names so the picker can flag ambiguous targets. No TIA object escapes the session.
@@ -350,7 +435,7 @@ namespace OpennessDesk
         {
             p.RequireProject();
             NetworkResult result = null;
-            WithProject(p.Project, request.Field, request.Command, check, (original, access) =>
+            WithProject(p.Project, request.Field, request.Command, check, (original, access, trace) =>
             {
                 var portal = new Portal(original, p);
                 check();
@@ -360,23 +445,31 @@ namespace OpennessDesk
                     portal.Offline(true);
                     result = Field.Search(portal.cpu, request.SearchCard(p), check);
                 }
-                else portal.Run(request, p, inputs, access, check, authorize);
-            });
+                else portal.Run(request, p, inputs, access, check, authorize, trace);
+            }, request.VerifyTarget ? request : null);
             return result;
         }
 
         private static void WithProject(string path, bool requireUi, string command, Action check,
-            Action<Project, ExclusiveAccess> work)
+            Action<Project, ExclusiveAccess, ProjectTrace> work, Request monitor = null)
         {
             var endpoint = Endpoint.Select(Endpoint.List(), path, requireUi);
             void Work(TiaPortal tia, Project original)
             {
-                using (var access = tia.ExclusiveAccess("OpennessDesk " + command))
+                var trace = monitor == null ? null : ProjectTrace.For(monitor, false, () => original.IsModified);
+                trace?.RequireClean("BeforeExclusive");
+                try
                 {
-                    if (!Paths.Same(original.Path.FullName, path)) throw new IOException("工程路径变化。");
-                    Console.WriteLine(original.Path.FullName);
-                    work(original, access);
+                    using (var access = tia.ExclusiveAccess("OpennessDesk " + command))
+                    {
+                        if (!Paths.Same(original.Path.FullName, path)) throw new IOException("工程路径变化。");
+                        Console.WriteLine(original.Path.FullName);
+                        trace?.RequireClean("Exclusive");
+                        try { work(original, access, trace); }
+                        finally { trace?.Observe("BeforeRelease"); }
+                    }
                 }
+                finally { trace?.Observe("AfterExclusive"); }
             }
 
             check();

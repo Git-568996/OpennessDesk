@@ -12,6 +12,7 @@ namespace OpennessDesk
         private sealed class Discovery
         {
             internal NetworkCard[] Cards = Array.Empty<NetworkCard>();
+            internal bool Refreshed;
             internal NetworkCard Source;
             internal Station[] Stations = Array.Empty<Station>();
             internal string Time;
@@ -98,7 +99,7 @@ namespace OpennessDesk
                             using (var dialog = Window("指定地址  ·  " + plc.Name, 836, 708))
                             {
                                 new AddressEditor(dialog, policy, project, plc, cache, query, listInstances);
-                                if (dialog.ShowDialog(parent) != DialogResult.OK) return;
+                                if (Desktop.EditAddress(dialog, parent) != DialogResult.OK) return;
                             }
                             Display();
                             Changed?.Invoke(this, EventArgs.Empty);
@@ -155,6 +156,9 @@ namespace OpennessDesk
                 UseSystemPasswordChar = true, MaxLength = 256, AllowDrop = false };
             private bool busy, updating, removing;
             private NetworkCard Card => cards.SelectedItem as NetworkCard;
+            private bool MissingCard => Card != null && cache.Refreshed &&
+                cache.Cards.Count(n => n.Matches(Card.Name, Card.Number)) != 1;
+            private const string CardWarning = "当前网卡未找到或不唯一，原设置已保留。请核对后重新选择。";
 
             internal AddressEditor(Form parent, Policy policy, ProjectPicker project, PlcInfo plc, Discovery cache,
                 Func<Request, string, NetworkResult> query, Func<SimEndpoint[]> listInstances)
@@ -489,6 +493,11 @@ namespace OpennessDesk
                 empty.Visible = true;
                 select.Enabled = false;
                 UpdateButtons();
+                if (MissingCard)
+                {
+                    Say(CardWarning, true);
+                    return;
+                }
                 if (reuse && SavedPlc() && cache.Source != null && cache.Source.Supports(Kind))
                 {
                     if (Card == null)
@@ -518,7 +527,7 @@ namespace OpennessDesk
                 password.Enabled = !IsSoftbus || (!busy && !cleared && InstanceProblem(SelectedInstance).Length == 0);
                 accept.Enabled = !busy && (password.Enabled || cleared);
                 refresh.Enabled = !busy && SavedPlc();
-                search.Enabled = refresh.Enabled && Card?.Supports(Kind) == true;
+                search.Enabled = refresh.Enabled && Card?.Supports(Kind) == true && !MissingCard;
             }
 
             private void LoadCards(string name, int number)
@@ -563,7 +572,7 @@ namespace OpennessDesk
 
             private void Start(bool scan)
             {
-                if (busy || IsSoftbus || !SavedPlc() || (scan && Card?.Supports(Kind) != true)) return;
+                if (busy || IsSoftbus || !SavedPlc() || (scan && (Card?.Supports(Kind) != true || MissingCard))) return;
                 string plcName = plc.Name;
                 var card = Card;
                 busy = true;
@@ -579,10 +588,10 @@ namespace OpennessDesk
                     if (!scan)
                     {
                         cache.Cards = data.Cards;
+                        cache.Refreshed = true;
                         LoadCards(card?.Name ?? "", card?.Number ?? 1);
                         UpdateButtons();
-                        if (card != null && data.Cards.Count(n => n.Matches(card.Name, card.Number)) != 1)
-                            Say("当前网卡未找到或不唯一，原设置已保留。请核对后重新选择。", true);
+                        if (MissingCard) Say(CardWarning, true);
                         else Say(cards.Items.Count > 0 ? $"已读取 {cards.Items.Count} 个接口。选好网卡即可搜索。" :
                             Kind == BindingKind.TcpIp ? "未找到 PLCSIM 虚拟网卡，请检查 PLCSIM Advanced 的 TCP/IP 模式。" :
                             "博图未返回可用的真实 PLC 网卡。");

@@ -28,7 +28,7 @@ jobs:
           persist-credentials: false
 
       - name: Build and run offline tests
-        run: ./Build.ps1 -Hosted
+        run: ./Build.ps1 -Hosted -UiTests
 
       - name: Check standalone CLI and prepare checksums
         id: package

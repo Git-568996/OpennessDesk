@@ -33,7 +33,9 @@ $desk = Join-Path $env:LOCALAPPDATA 'OpennessDesk\OpennessDesk.exe'
 
 ### GitHub Actions
 
-本地默认构建从源码编译全部内容。维护者变更工程组件时，请在已安装 V21 SDK 和 PLCSIM Advanced V8.0 x64 API 的电脑执行 `.\Build.ps1 -RefreshEngine`，通过离线检查后，将组件源码、`eng/OpennessDesk.Engine.dll` 和 `eng/engine.sha256` 一同提交。DLL 仅含本项目的代码。清单可检测源码与缓存版本的意外不一致，不能代替对提交的审查。可在本机运行 `.\Build.ps1 -Hosted` 复现托管机流程。
+本地默认构建从源码编译全部内容。维护者变更工程组件时，请在已安装 V21 SDK 和 PLCSIM Advanced V8.0 x64 API 的电脑执行 `.\Build.ps1 -RefreshEngine -UiTests`，通过离线检查后，将组件源码、`eng/OpennessDesk.Engine.dll` 和 `eng/engine.sha256` 一同提交。DLL 仅含本项目的代码。清单可检测源码与缓存版本的意外不一致，不能代替对提交的审查。可在本机运行 `.\Build.ps1 -Hosted -UiTests` 复现托管机流程。
+
+`-UiTests` 另行编译独立的 WinForms 测试程序，在隐藏子窗口中操作实际控件。工程、PLC、授权、保存和连接回调均使用模拟数据。测试不启动安装版、不显示托盘图标、不使用安装版唤醒事件。每次运行在 `build\ui-*` 下新建测试目录并保存本机复核用截图，截图可能含本机路径，不随软件分发。
 
 [构建工作流](.github/workflows/build.yml) 在 Windows 上核对工程组件与源码摘要，编译桌面程序和 CLI，将工程组件嵌入 EXE，运行不依赖博图的测试及独立启动检查。发布时更新 `Version.cs`，待主分支检查通过后，在同一提交推送匹配的轻量标签（如 `v1.0.0`）。发布任务只上传核验过的 EXE、校验清单和许可文件。
 
@@ -54,17 +56,19 @@ $desk = Join-Path $env:LOCALAPPDATA 'OpennessDesk\OpennessDesk.exe'
 
 双击安装版也可打开面板。关闭窗口或最小化会收至托盘，单击图标恢复面板，右键可重新请求授权、查看 AI 使用说明或退出。托盘退出后，命令行仍能读取已保存的权限。首次运行 `setup` 可传入工程和源目录两个绝对路径，仅预填表单。核对路径后点击“刷新 PLC”读取列表。
 
+状态页分别显示“工程连接测试”和“博图长期授权”。前者仅表示对所选工程的最近一次连接测试结果。后者与 `doctor` 使用同一个允许列表检查，核对当前 EXE 的路径、摘要和修改时间。读取 PLC、保存设置、切回状态页、重新激活窗口或恢复托盘面板时会重新核对。看到“未找到记录”“条目不匹配”或“暂时无法确认”时，请先核对当前 EXE 和 `doctor` 结果。保存工具配置不会改写博图允许列表。
+
 ### 交给本机 AI 助手
 
 在面板或托盘菜单打开“AI 使用说明”，点击“复制 AI 引导词”。内容包含本机 EXE 和工程路径、PLC 名称、已保存权限、有效期、命令示例及失败处理要求。发送给外部服务前请检查这些路径和名称是否适合分享。该文本不代表一次具体操作指令。工具不会自动向 AI 服务发送数据。
 
 ## 命令与权限
 
-**同一工程中已保存的所有 PLC 共用一套权限、现场直接授权期限和源文件根目录。** 每台 PLC 分别保存绑定方式、目标和访问密码。给仿真 PLC 开通下载权限时，同一列表中绑定的真实 PLC 也会获得该权限。
+**同一工程中已保存的所有 PLC 共用一套权限、现场直接授权期限和源文件根目录。** 每台 PLC 分别保存绑定方式、目标和访问密码。为仿真开通常规下载权限时，同一列表中绑定的真实 PLC 也会获得该权限。副本仿真下载另有本机 Softbus 限制。
 
-切换到其他工程时，面板将新工程的现场权限重置为禁止。保存后再配置绑定目标和现场权限。保存前可点击“撤销修改”恢复原工程及其设置。
+切换到其他工程时，面板将新工程的现场权限重置为禁止，不继承旧工程的现场直接授权期限。源文件根目录保留当前填写值，请在保存前核对目录范围。状态页显示已保存的配置。保存前可点击“撤销修改”恢复原工程及其设置。
 
-用 `permissions` 查看已保存的 PLC 列表和默认项。每条工程命令只选择一台 PLC。可在命令名后加 `--plc <名称>` 临时指定目标，不改变已保存的默认项。名称区分大小写，必须唯一匹配。假设默认 PLC 为 `Main`，另有一台 `Sub`，可分别读取状态。
+用 `permissions` 查看已保存的 PLC 列表和默认项。每条工程命令只选择一台 PLC。在命令名后加 `--plc <名称>` 临时指定目标，不改变已保存的默认项。`trial-download` 必须指定，其他工程命令可省略。名称区分大小写，必须唯一匹配。假设默认 PLC 为 `Main`，另有一台 `Sub`，可分别读取状态。
 
 ```powershell
 & $desk status
@@ -85,19 +89,24 @@ $desk = Join-Path $env:LOCALAPPDATA 'OpennessDesk\OpennessDesk.exe'
 | `export` | 导出工程快照 | 导出快照 |
 | `archive` | 新建工程归档 | 工程归档 |
 | `trial` | 还原归档，在副本中按需导入、编译并重开检查 | 副本试编、工程归档 |
+| `trial-download` | 仅从本次验证的副本向本机已绑定的 Softbus 实例下载全部软件 | 副本仿真下载、副本试编、工程归档、完整软件下载 |
 | `compile` | 编译并保存原工程 | 编译原工程、工程归档 |
 | `apply` | 先验证副本，再导入、编译并保存原工程 | 写回原工程、副本试编、编译原工程、工程归档 |
 | `download-changes` | 软件增量下载 | 软件增量下载、工程归档 |
 | `download-software` | 完整软件下载 | 完整软件下载、工程归档 |
 | `download-all` | 硬件和软件下载 | 硬件和软件下载、工程归档 |
 
-执行 `probe` 或下载前，须完整绑定所选 PLC，并在博图界面中打开已保存的工程，保持离线且没有未保存的修改。**三种下载都会在提交前自动核对目标**，无需预先执行 `search` 或 `probe`。核对失败时不会提交下载，也不会切换绑定方式或网卡。
+执行 `probe` 或下载前，须完整绑定所选 PLC，并在博图界面中打开已保存的工程，保持离线且没有未保存的修改。**所有下载都会在提交前自动核对目标**，无需预先执行 `search` 或 `probe`。核对失败时不会提交下载，也不会切换绑定方式或网卡。
+
+核对和下载时查看 `project scope=Original` 各阶段的 `Modified`。若出现 `FirstModified`，它与 `Previous` 标出首次发现修改的时间区间，无法单凭这个标志确认修改者。提交前发现修改会中止。若提交后才出现修改，下载结果仍单独报告。请先核实 CPU 状态，在博图中检查改动，由操作者决定如何处理，再用 `status` 核对离线且 `Modified=False`。不要自动保存、丢弃修改或重试下载。详见[问题记录与实测清单](docs/softbus-trial.md)。
 
 工程归档和快照分别保存在当前用户的 `Documents\OpennessDesk\Archives` 和 `Documents\OpennessDesk\Exports`。原工程写入前先自行保存手头的修改。写入失败时应检查博图是否还有未保存的改动。
 
 退出码 `0` 表示命令完成，`1` 表示操作失败，`2` 表示参数错误，`3` 表示取消或访问被拒。工具不会自动重试下载。导出不完整时仍会保留 `manifest.tsv` 供排查。编译出现错误或警告会阻止本次保存。每次归档都会新建目录，副本和导出文件需要自行保管和清理。
 
 ## 准备导入
+
+先查看 `permissions` 的 `SourceRoot` 和 `SourceRootStatus`。即使 `trial`、`apply` 都是 Allow，带文件的操作仍需要单独配置源文件根目录。请在“项目设置”选择本地专用目录，点击“检查目录”或按回车只读检查，核对后保存。检查仅确认目录存在、路径和链接限制，不遍历文件。草稿不会影响命令行。再用 `inspect` 预检具体输入，无需连接博图。不带输入的试编不需要源目录。
 
 每个参数指向源文件根目录内的一份文件。`scl`、`udt` 用于 UTF-8 源码，`block`、`type`、`tags` 用于博图导出的 XML。使用 `类型:相对路径[:组名]`，省略组名时保留已有对象所在组，新对象放到根组。OPC UA 接口使用 `ua:相对路径.xml:接口名`，明确指定目标接口。
 
@@ -124,6 +133,22 @@ $inputs = @('udt:Types/Example.udt', 'scl:Blocks/Example.scl')
 ![选择 Softbus 实例，使用模拟数据](docs/softbus.png)
 
 也可通过安装版运行 `& $desk instances` 独立列出本机实例，无需打开博图或保存工程。若找不到可用实例，请先检查 `& $desk doctor` 中的仿真 API 安装状态、实例供电及通信模式。实例 IP 缺失、重复或订货号不匹配时，请核实仿真组态后再刷新。绑定操作不会创建、上电、关闭实例或自动修改 IP。
+
+#### 从副本下载到隔离仿真实例
+
+以下功能仅在本仓库源码构建中完成离线检查，尚待隔离实例实测。请先确认目标为本机已隔离的 Softbus 虚拟 CPU，原工程已启用“编译块时支持仿真”。
+
+1. 在“离线工程”核对“副本试编”和“工程归档”。在“现场权限”将默认禁止的“副本仿真下载”和“完整软件下载”设为“每次确认”，保存设置。若要允许博图请求停机或启动，须分别授权并在命令中显式传入对应选项。**普通完整软件下载和启停权限也适用于同一列表中的真实设备。**
+2. 确认工程、目标、输入摘要与操作范围。命令格式为 `trial-download --plc <名称> [--stop] [--start] [输入...]`。所有选项放在输入之前。下例使用虚构名称和文件，不申请启停。
+
+   ```powershell
+   & $desk permissions
+   & $desk inspect scl:Blocks/Example.scl
+   & $desk trial-download --plc LabController scl:Blocks/Example.scl
+   ```
+
+3. 工具创建原工程归档 `Before.zap21`，仅向新还原的副本导入。编译、保存、重开复编和对象清单检查通过后，另存副本归档 `trial\Verified.zap21`，再从同一打开的副本下载全部软件。控制台和本地记录含副本路径、归档摘要与结果。不接受旧副本、工程路径、归档、硬件下载或增量下载参数。
+4. 分别检查博图返回的 `TIA` 结果、`StopCallback` / `StartCallback`、`StopSelected` / `StartSelected` 和 `CPUActual`。Softbus 下载后只读采样同一实例一次。若无法确认身份或读取状态，显示 `Unknown` 并以非零退出码结束。网卡模式显示 `Unverified`。选中启动时，采样结果仍可能为 Stop。提交后有异常应先检查虚拟 CPU，禁止盲目重试。
 
 ### 真实 PLC 和 TCP/IP 仿真 PLC
 
@@ -160,6 +185,8 @@ $inputs = @('udt:Types/Example.udt', 'scl:Blocks/Example.scl')
 仿真下载前，请在博图中确认已启用“编译块时支持仿真”（Support simulation during block compilation）。工具不会自动修改此设置。详见[西门子仿真下载要求](https://docs.tia.siemens.cloud/r/simatic_s7_1500_et_200mp_manual_collection_enus_21/comprehensive-information/cpu-function-manuals/s7-plcsim-advanced/simulating/simulating-a-cpu/downloading-a-step-7-project)。
 
 下载可分别申请 `--stop` 和 `--start` 权限，仅在博图请求对应下载回调时生效。工具不提供独立 CPU 启停命令。具体限制与复核要求见 [SECURITY.md](SECURITY.md)。
+
+回调诊断中的 `Phase`、`Callback`、`Selection` 标明阶段、类型及拟选值。`Pending` 代表准备赋值，`Applied` 代表回调处理完成。若看到 `Stage=Apply`，请核对同一条记录中的类型和选择。未申请停机却收到停机回调时，工具直接拒绝并报告 `StopNotAuthorized`，不调用停机属性。不能据此自行添加启停参数或重试。
 
 ## 许可
 

@@ -13,6 +13,24 @@ using Microsoft.Win32;
 
 namespace OpennessDesk
 {
+    // Native shell and modal boundaries. The isolated UI tests compile the same panel
+    // with a private host, without this entry point or any installed settings.
+    internal static class Desktop
+    {
+        internal const string RestoreEvent = @"Local\OpennessDesk.Restore";
+        internal static string Home => Paths.Home;
+        internal static void Run(Form form, NotifyIcon tray)
+        {
+            form.Shown += (s, e) => tray.Visible = true;
+            Application.Run(form);
+        }
+        internal static bool ConfirmSettings(string title, string details, bool field, Form owner) =>
+            Panel.Confirm(title, details, field, owner);
+        internal static void SaveError(Form owner, Exception error) =>
+            MessageBox.Show(owner, error.Message, "无法保存设置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        internal static DialogResult EditAddress(Form dialog, Form owner) => dialog.ShowDialog(owner);
+    }
+
     internal static class Program
     {
         internal static string Version => typeof(Program).Assembly.GetName().Version.ToString(3);
@@ -44,14 +62,18 @@ namespace OpennessDesk
 
         internal static string AllowListStatus(string[] names, Func<string, bool> matches)
         {
-            bool found = false;
+            bool found = false, unreadable = false;
             foreach (var name in names)
             {
                 if (!Regex.IsMatch(name, @"\AEntry(?: \([0-9]+\))?\z",
                     RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) continue;
                 found = true;
-                if (matches(name)) return "MATCH";
+                // One inaccessible or disappearing entry must not hide a later exact match.
+                try { if (matches(name)) return "MATCH"; }
+                catch (Exception ex) when (ex is UnauthorizedAccessException || ex is IOException ||
+                    ex is System.Security.SecurityException) { unreadable = true; }
             }
+            if (unreadable) return "UNKNOWN";
             return found ? "CHECK_ENTRY" : "NOT_FOUND";
         }
 
@@ -67,9 +89,12 @@ namespace OpennessDesk
                 return AllowListStatus(entries.GetSubKeyNames(), name =>
                 {
                     using (var entry = entries.OpenSubKey(name, false))
-                        return entry != null && string.Equals(entry.GetValue("Path") as string, Paths.Exe,
+                    {
+                        if (entry == null) throw new IOException("博图允许列表条目已变化。");
+                        return string.Equals(entry.GetValue("Path") as string, Paths.Exe,
                             StringComparison.OrdinalIgnoreCase) && hash == entry.GetValue("FileHash") as string &&
                             date == entry.GetValue("DateModified") as string;
+                    }
                 });
             }
         }
@@ -102,7 +127,7 @@ namespace OpennessDesk
             {
                 if (!created)
                 {
-                    if (EventWaitHandle.TryOpenExisting(@"Local\OpennessDesk.Restore", out var signal))
+                    if (EventWaitHandle.TryOpenExisting(Desktop.RestoreEvent, out var signal))
                     {
                         using (signal) signal.Set();
                         return true;
@@ -186,6 +211,7 @@ namespace OpennessDesk
                 ? "仅通过本机 PLCSIM 核对 Softbus 实例、CPU 订货号、接口和 IP。"
                 : "通过指定网卡核对目标 IP 和 MAC。";
             string summary = p.Project + "\r\n" + p.PlcName + "   " + p.CpuType + "\r\n" +
+                (req.TrialDownload ? "只下载本次新归档还原、试编和重开复编通过的副本。原工程保持打开，不写回、不更换绑定。\r\n" : "") +
                 (req.Download && p.PasswordBlob.Length > 0 ? "如目标请求安全密码验证，将使用本机已保存的 PLC 访问密码。\r\n" : "") +
                 (req.Command == "search" ? $"仅在 PN/IE  {req.SearchCard(p)} 搜索。\r\n" :
                     req.VerifyTarget ? "目标  " + p.Target + "\r\n" : "") +
@@ -198,7 +224,7 @@ namespace OpennessDesk
             void Authorize(string context)
             {
                 string details = summary + context;
-                if (ask && !Panel.Confirm(req.Required[0].Title, details, req.Field))
+                if (ask && !Panel.Confirm(req.Required[0].Title, details, req.Field, trialDownload: req.TrialDownload))
                     throw new UnauthorizedAccessException("已取消本次请求。");
                 check();
                 Paths.Log(req.Command, (ask ? "confirmed " : "allowed ") + details);
@@ -227,14 +253,16 @@ namespace OpennessDesk
                 {
                     Console.WriteLine("OpennessDesk " + Version + "  ·  V21\n--version | settings | setup [工程.ap21 [源目录]] | doctor | permissions | guide | inspect <输入...>");
                     Console.WriteLine("instances             列出本机已上电的 PLCSIM Advanced Softbus 实例，不搜索网络");
-                    Console.WriteLine("以下命令可在命令名后加 --plc <名称> 指定一台已保存的 PLC，省略时使用默认 PLC。");
+                    Console.WriteLine("命令后用 --plc <名称> 选一台已保存的 PLC。trial-download 必须指定，其他命令可用默认项。");
                     Console.WriteLine("adapters              列出本机 PN/IE 网卡及工程 CPU 型号，无需工具授权");
                     Console.WriteLine("search                在指定 PLC 已保存的网卡上搜索可访问设备，无需工具授权");
                     Console.WriteLine("probe                 核对已绑定的网络设备或 Softbus 实例，无需工具授权。下载前始终强制核对");
                     foreach (var op in Policy.Actions)
                         Console.WriteLine("{0,-21} {1}   {2}", op.Key == "stop" || op.Key == "start" ? "  --" + op.Key : op.Key,
                             op.Title, op.Detail);
-                    Console.WriteLine("三种下载均需工程归档权限，提交前自动核对目标，无需预先执行 search 或 probe。");
+                    Console.WriteLine("trial-download --plc <名称> [--stop] [--start] [输入...]  仅限本机 Softbus，另需 trial 和 download-software。");
+                    Console.WriteLine("所有下载均需工程归档权限，提交前自动核对目标，无需预先执行 search 或 probe。");
+                    Console.WriteLine("permissions 可检查源文件根目录。导入前可用 inspect <输入...> 只读预检，不连接博图。");
                     Console.WriteLine("输入  类型:相对路径[:组名]   支持 scl、udt、block、type、tags 或 ua:相对路径.xml:接口名。");
                     return 0;
                 }
@@ -265,6 +293,10 @@ namespace OpennessDesk
                     Paths.CheckInstalled();
                     var p = Policy.Read();
                     Console.WriteLine("Project=" + p.Project);
+                    Console.WriteLine("SourceRoot=" + p.SourceRoot);
+                    Console.WriteLine("SourceRootStatus=" + Policy.SourceStatus(p.SourceRoot, out bool available));
+                    if (!available)
+                        Console.WriteLine("操作授权不代表输入可用。inspect、apply 及带输入的试编需要可用的源文件根目录。");
                     if (p.Project.Length > 0)
                     {
                         Console.WriteLine("PLC=" + p.PlcName + "  " + p.CpuType + "\nTarget=" + p.Target);

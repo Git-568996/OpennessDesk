@@ -147,7 +147,23 @@ namespace OpennessDesk
                 new[] { new KeyValuePair<string, string>(p.IP, null) }, new KeyValuePair<string, string>[0] })
                 Reject<InvalidOperationException>(() => Field.VerifyIdentity(p, bad), "ambiguous or missing PLC");
             Check(Field.Options(Parse("download-changes")) == DownloadOptions.SoftwareOnlyChanges, "delta");
+            int stopWrites = 0;
+            var log = new List<string>();
+            var audit = new CallbackTrace(() => { }, log.Add);
+            Reject<UnauthorizedAccessException>(() => Field.PrepareStop(Parse("download-changes"),
+                audit, new object(), value => ++stopWrites));
+            Check(stopWrites == 0 && audit.Rejected && log.Single().Contains("Selection=None Reason=StopNotAuthorized"),
+                "unauthorized stop refused without assigning even NoAction");
+            audit = new CallbackTrace(() => { }, log.Add);
+            Field.PrepareStop(Parse("download-software", "--stop"), audit, new object(), value => {
+                Check(value == StopModulesSelections.StopAll, "explicit stop selection");
+                ++stopWrites;
+            });
+            Check(stopWrites == 1 && !audit.Rejected && log.Last().Contains("StopModulesSelections.StopAll Status=Applied"),
+                "authorized stop assigned once");
             Check(Field.Options(Parse("download-software")) == DownloadOptions.Software, "software");
+            Check(Field.Options(Parse("trial-download", "--plc", "Example")) == DownloadOptions.Software,
+                "trial copy always uses complete software only");
             Check(Field.Options(Parse("download-all")) == (DownloadOptions.Hardware | DownloadOptions.Software), "full");
             Reject<InvalidOperationException>(() => Field.Options(Parse("probe")), "probe cannot download");
             Reject<InvalidOperationException>(() => Field.Options(Parse("search")), "search cannot download");
@@ -350,11 +366,11 @@ namespace OpennessDesk
             foreach (var op in Policy.Actions) p.Modes[op.Key] = Mode.Allow;
             var encoded = p.Encode();
             var text = Encoding.UTF8.GetString(encoded);
-            Check(text.StartsWith("OpennessDesk/5\n", StringComparison.Ordinal), "per-PLC binding version");
+            Check(text.StartsWith("OpennessDesk/6\n", StringComparison.Ordinal), "trial download permission version");
             Check(!text.Contains("\nsearch=") && !text.Contains("\nadapters=") && !text.Contains("\nprobe="),
                 "no persisted discovery or verification grants");
             foreach (var prior in new[] { "OpennessDesk/1", "OpennessDesk/2", "OpennessDesk/3" })
-                Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(text.Replace("OpennessDesk/5", prior))),
+                Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(text.Replace("OpennessDesk/6", prior))),
                     "reject old authorization format " + prior);
             var loaded = Policy.Decode(encoded);
             loaded.Plcs[0].CpuType = "";

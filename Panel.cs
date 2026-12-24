@@ -13,6 +13,42 @@ namespace OpennessDesk
 {
     internal static partial class Panel
     {
+        // The allow-list describes the executable. A connection test belongs to one
+        // project, while the saved operation permissions can change independently.
+        internal sealed class PortalStatus
+        {
+            private readonly Func<string> read;
+            private string project;
+            internal int ProjectGeneration { get; private set; }
+            internal string Trust { get; private set; }
+            internal string Label { get; private set; }
+            internal event Action Refreshed;
+
+            internal PortalStatus(Func<string> read) { this.read = read; }
+
+            internal bool SelectProject(string path)
+            {
+                if (string.Equals(project, path, StringComparison.OrdinalIgnoreCase)) return false;
+                project = path;
+                ProjectGeneration++;
+                return true;
+            }
+
+            internal void RefreshTrust()
+            {
+                try { Trust = read(); }
+                catch (Exception) { Trust = "UNKNOWN"; }
+                switch (Trust)
+                {
+                    case "MATCH": Label = "已长期授权"; break;
+                    case "NOT_FOUND": Label = "未找到记录"; break;
+                    case "CHECK_ENTRY": Label = "条目不匹配"; break;
+                    default: Label = "暂时无法确认"; break;
+                }
+                Refreshed?.Invoke();
+            }
+        }
+
         internal static bool Edit(Policy policy, Func<string> authorize, Func<string> trustStatus, Action<Policy> savePolicy,
             string suggestedProject = "", string suggestedRoot = "", Func<Request, string, NetworkResult> query = null,
             Func<string, PlcInfo[]> listPlcs = null, Func<SimEndpoint[]> listInstances = null)
@@ -38,34 +74,80 @@ namespace OpennessDesk
                 form.Controls.Add(Sidebar(form, tabs, heading));
 
                 var project = new ProjectPicker(form, settings, policy, listPlcs);
+                var portal = new PortalStatus(trustStatus);
+                project.ReadFinished += portal.RefreshTrust;
                 var pickRoot = Button("选择目录…");
+                var checkRoot = Button("检查目录");
                 var sourceGroup = Group(settings);
-                var root = new TextBox { AccessibleName = "源文件根目录（可选）", ForeColor = Ink };
+                var root = new TextBox { AccessibleName = "源文件根目录（有导入文件时必填）", ForeColor = Ink };
+                var rootStatus = Note("", Muted, true);
+                rootStatus.AccessibleName = "源目录状态";
+                rootStatus.MaximumSize = new Size(490, 0);
                 Row(sourceGroup, Note(root.AccessibleName, Ink, true));
                 Row(sourceGroup, Inset(root), pickRoot);
-                Row(sourceGroup, Note("仅在导入源文件时需要。请选择专用目录，避免授权读取无关文件。", Muted));
+                Row(sourceGroup, rootStatus, checkRoot);
+                Row(sourceGroup, Note("检查目录不会保存设置。inspect 仅使用已保存的目录。请只授权专用目录，避免读取无关文件。", Muted));
+                string checkedRoot = null, rootMessage = null;
+                bool rootAvailable = false;
+                void ShowRootStatus(bool refresh)
+                {
+                    string path = root.Text.Trim();
+                    if (refresh || path.Length == 0)
+                    {
+                        rootMessage = Policy.SourceStatus(path, out rootAvailable);
+                        checkedRoot = path;
+                    }
+                    string context = policy.Project.Length == 0 ? "新建草稿" :
+                        project.Project != policy.Project ? "工程切换草稿" :
+                        root.Text != policy.SourceRoot ? "未保存草稿" : "已保存设置";
+                    bool known = checkedRoot == path;
+                    rootStatus.ForeColor = !known || path.Length == 0 ? Caution : rootAvailable ? Success : Warning;
+                    rootStatus.Text = context + "   ·   " + (known ? rootMessage : "待检查。按回车或点击“检查目录”。");
+                }
+                checkRoot.Click += (s, e) => ShowRootStatus(true);
+                void RecheckVisibleRoot()
+                {
+                    // Don't probe a path that is still being typed or was only suggested.
+                    if (tabs.SelectedTab == settings.Parent && root.Text.Trim() == checkedRoot)
+                        ShowRootStatus(true);
+                }
+                tabs.SelectedIndexChanged += (s, e) => RecheckVisibleRoot();
+                form.Activated += (s, e) => RecheckVisibleRoot();
+                root.KeyDown += (s, e) => {
+                    if (e.KeyCode != Keys.Enter) return;
+                    e.SuppressKeyPress = true;
+                    ShowRootStatus(true);
+                };
                 const string scope = "列表中所有 PLC 共用权限和有效期。每台 PLC 单独指定真实设备或仿真实例及访问密码。";
                 var scopeNotice = Notice(scope);
                 Row(settings, scopeNotice);
                 pickRoot.Click += (s, e) => {
                     using (var dialog = new FolderBrowserDialog { Description = "选择允许导入源文件的根目录", ShowNewFolderButton = false })
-                        if (dialog.ShowDialog(form) == DialogResult.OK) root.Text = dialog.SelectedPath;
+                    {
+                        if (dialog.ShowDialog(form) != DialogResult.OK) return;
+                        root.Text = dialog.SelectedPath;
+                        ShowRootStatus(true);
+                    }
                 };
                 bool dirty = false;
                 var picker = new DevicePicker(form, devices, policy, project, query, listInstances);
                 var expiry = Options(0, "保留原值（" + Deadline(policy.Until) + "）", "30 分钟", "2 小时", "8 小时", "长期有效");
+                expiry.AccessibleName = "现场直接授权期限";
                 expiry.Width = expiry.DropDownWidth = 320;
                 var allowReads = Button("直接授权读取、导出、归档和副本试编");
                 var denyAll = Button("禁止下载和启停");
                 denyAll.ForeColor = Warning;
                 Row(Group(offline), Note("所有 PLC 共用权限。直接授权后，当前用户下的其他程序也可调用。", Muted), allowReads);
                 var limits = Group(field);
-                Row(limits, Note("以下权限适用于工程中的所有已保存 PLC。", Ink, true), denyAll);
+                Row(limits, Note("工程中已保存的 PLC 共用以下权限。", Ink, true), denyAll);
                 Rule(limits);
                 Row(limits, Note("现场直接授权期限", Ink, true), expiry);
                 limits.SizeChanged += (s, e) => expiry.Width = Math.Min(expiry.DropDownWidth, limits.Width / 2);
-                Row(limits, Note("下载需工程归档权限。下载前自动核对网络设备或 Softbus 实例，核对失败即中止。启停仅限下载流程。", Warning));
-                Row(limits, Note("直接授权到期后，对应操作将被禁止。刷新网卡、搜索和核对设备不受影响。", Muted));
+                Row(limits, Note("下载需工程归档权限，目标核对失败即中止。启停仅限下载流程。", Muted));
+                Row(limits, Note("副本仿真下载仅限本机 Softbus。所需的完整软件下载权限和可选的启停权限也适用于已绑定的真实设备。", Warning));
+                var expiryHint = Note("", Muted);
+                expiryHint.AccessibleName = "授权期限提示";
+                Row(limits, expiryHint);
 
                 var offlineActions = Group(offline);
                 var fieldActions = Group(field);
@@ -105,8 +187,11 @@ namespace OpennessDesk
                 var save = Button("保存设置", Accent);
                 var reset = Button("撤销修改");
                 var feedback = Note("", Accent, true);
+                feedback.AccessibleName = "保存状态";
                 var offlineSummary = Note("", Ink);
                 var fieldSummary = Note("", Ink);
+                offlineSummary.AccessibleName = "已保存的离线权限";
+                fieldSummary.AccessibleName = "已保存的现场权限";
                 var footer = Strip();
                 footer.Dock = DockStyle.Bottom;
                 footer.Padding = new Padding(0, 13, 0, 13);
@@ -134,12 +219,17 @@ namespace OpennessDesk
                     bool configured = !string.IsNullOrWhiteSpace(policy.Project);
                     offlineSummary.Text = configured ? $"直接授权 {reads} 项" : "尚未绑定工程";
                     fieldSummary.Text = configured ? status : "全部禁止";
-                    string deadline = Deadline(policy.Until);
+                    string deadline = Deadline(project.Project == policy.Project ? policy.Until : 0);
                     if (priorExpiry != deadline && !expiry.DroppedDown)
                     {
                         priorExpiry = deadline;
                         expiry.Items[0] = "保留原值（" + deadline + "）";
                     }
+                    bool keepingExpired = expired && project.Project == policy.Project && expiry.Enabled && expiry.SelectedIndex == 0;
+                    expiryHint.ForeColor = keepingExpired ? Warning : Muted;
+                    expiryHint.Text = keepingExpired
+                        ? "直接授权已过期，对应操作已禁止。需要续期时请重新选择期限并保存。"
+                        : "直接授权到期后，对应操作将被禁止。刷新网卡、搜索和核对设备不受影响。";
                 }
                 string currentPath = "";
                 void Changed(object sender, EventArgs args)
@@ -151,34 +241,46 @@ namespace OpennessDesk
                         Policy.Actions.Any(op => choices[op.Key].SelectedIndex != (int)policy.Modes[op.Key]);
                     reset.Enabled = dirty;
                     feedback.ForeColor = dirty ? Warning : Accent;
-                    feedback.Text = dirty ? "修改尚未保存，仍使用已保存的设置" : saved;
+                    feedback.Text = project.Reading ? "正在读取 PLC，尚不能保存" :
+                        dirty ? "修改尚未保存，仍使用已保存的设置" : saved;
                 }
                 void Reload(string suggestion = "")
                 {
                     project.Reload(suggestion);
                     root.Text = policy.SourceRoot;
+                    ShowRootStatus(true);
                     foreach (var op in Policy.Actions) choices[op.Key].SelectedIndex = (int)policy.Modes[op.Key];
-                    Summary();
                     expiry.SelectedIndex = expiry.Enabled ? 0 : 1;
+                    Summary();
                     Changed(null, EventArgs.Empty);
                 }
                 foreach (var choice in choices.Values) choice.SelectedIndexChanged += Changed;
                 expiry.SelectedIndexChanged += Changed;
-                root.TextChanged += Changed;
+                expiry.SelectedIndexChanged += (s, e) => Summary();
+                expiry.EnabledChanged += (s, e) => Summary();
+                tabs.SelectedIndexChanged += (s, e) => { if (tabs.SelectedTab == field.Parent) Summary(); };
+                root.TextChanged += (s, e) => {
+                    ShowRootStatus(false);
+                    Changed(s, e);
+                };
                 picker.Changed += Changed;
                 project.Changed += (s, e) => {
                     bool newPath = !string.Equals(project.Project, currentPath, StringComparison.OrdinalIgnoreCase);
-                    if (newPath)
+                    bool other = project.Project != policy.Project;
+                    if (newPath && other)
                     {
-                        bool other = !string.Equals(project.Project, policy.Project, StringComparison.OrdinalIgnoreCase);
-                        if (other) DenyField();
-                        scopeNotice.Text = other && policy.Project.Length > 0 ? scope +
-                            "\r\n切换工程后现场权限已重置为禁止。保存后可重新配置目标和现场权限。" : scope;
+                        DenyField();
+                        expiry.SelectedIndex = 1;
                     }
+                    // Saving changes the baseline even when the path in the editor stays the same.
+                    scopeNotice.Text = other && policy.Project.Length > 0 ? scope +
+                        "\r\n已重置新工程的现场权限。源目录沿用当前填写值，请在保存前核对。" : scope;
                     currentPath = project.Project;
+                    ShowRootStatus(false);
+                    Summary();
                     Changed(s, e);
                 };
-                reset.Click += (s, e) => Reload();
+                reset.Click += (s, e) => { Reload(); portal.RefreshTrust(); };
                 Reload(suggestedProject);
                 if (policy.Project.Length == 0 && suggestedProject.Length != 0)
                     root.Text = suggestedRoot;
@@ -187,7 +289,7 @@ namespace OpennessDesk
                     {
                         var draft = new Policy {
                             Project = project.Project, SourceRoot = root.Text.Trim(),
-                            Until = policy.Until
+                            Until = project.Project == policy.Project ? policy.Until : 0
                         };
                         draft.SetPlcs(project.Items.Select(x => x.Copy()).ToArray(), project.Selected?.Name);
                         foreach (var op in Policy.Actions)
@@ -210,7 +312,7 @@ namespace OpennessDesk
                                 "\r\n绑定方式或目标改变时将清除对应的旧密码。\r\n\r\n直接授权的操作    " +
                                 (allowed.Length == 0 ? "无" : string.Join("、", allowed)) +
                                 "\r\n\r\n如需调整授权，请取消并检查离线或现场权限。" + before;
-                            if (!Confirm("确认项目与权限范围", details, false, form)) return;
+                            if (!Desktop.ConfirmSettings("确认项目与权限范围", details, false, form)) return;
                         }
                         if (direct.Length > 0)
                         {
@@ -220,8 +322,9 @@ namespace OpennessDesk
                                 "只有完整绑定网络目标或 Softbus 实例的 PLC 才能核对或下载。\r\n" +
                                 $"有效期    {Deadline(draft.Until)}\r\n\r\n" +
                                 string.Join("\r\n", direct.Select(op => "• " + op.Title + "    " + op.Detail)) +
-                                "\r\n\r\n我已核实绑定方式和目标。授权也适用于列表中的真实设备，已确认设备状态和现场安全条件。";
-                            if (!Confirm("确认现场直接授权", details, true, form)) return;
+                                "\r\n\r\n副本仿真下载仅限本机 Softbus。常规下载和启停权限也适用于列表中的真实设备。" +
+                                "\r\n我已核实绑定方式和目标，已确认设备状态和现场安全条件。";
+                            if (!Desktop.ConfirmSettings("确认现场直接授权", details, true, form)) return;
                         }
                         savePolicy(draft);
                         policy.Revision = draft.Revision;
@@ -232,13 +335,14 @@ namespace OpennessDesk
                         foreach (var op in Policy.Actions) policy.Modes[op.Key] = draft.Modes[op.Key];
                         saved = "设置已保存   ·   " + DateTime.Now.ToString("HH:mm:ss");
                         Reload();
+                        portal.RefreshTrust();
                     }
                     catch (Exception ex)
                     {
-                        MessageBox.Show(form, ex.Message, "无法保存设置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        Desktop.SaveError(form, ex);
                     }
                 };
-                RunTray(form, body, authorize, trustStatus, () => dirty, Summary, policy, tabs, overview, offlineSummary, fieldSummary);
+                RunTray(form, body, authorize, portal, () => dirty, Summary, policy, tabs, overview, offlineSummary, fieldSummary);
                 return true;
             }
         }
@@ -359,6 +463,7 @@ namespace OpennessDesk
         {
             var icon = new StatusIcon(48) { Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 10, 0) };
             var value = Note("", Ink, true);
+            value.AccessibleName = caption;
             value.Font = StatusFont;
             var item = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, Margin = Padding.Empty };
             item.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -375,14 +480,14 @@ namespace OpennessDesk
             };
         }
 
-        private static void RunTray(Form form, Surface body, Func<string> authorize, Func<string> trustStatus,
+        private static void RunTray(Form form, Surface body, Func<string> authorize, PortalStatus portal,
                                     Func<bool> unsaved, Action summary, Policy policy, TabControl tabs,
                                     TableLayoutPanel overview, Label offlineSummary, Label fieldSummary)
         {
             using (var icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath))
             using (var menu = new ContextMenuStrip { ShowImageMargin = false, BackColor = Color.White, Font = Body, Renderer = new TrayRenderer() })
             using (var tray = new NotifyIcon { Icon = icon ?? SystemIcons.Application, ContextMenuStrip = menu, Text = "OpennessDesk · 权限面板" })
-            using (var restore = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\OpennessDesk.Restore"))
+            using (var restore = new EventWaitHandle(false, EventResetMode.AutoReset, Desktop.RestoreEvent))
             using (var timer = new System.Windows.Forms.Timer { Interval = 500 })
             {
                 form.Icon = tray.Icon;
@@ -394,8 +499,8 @@ namespace OpennessDesk
                 header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
                 header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
                 header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-                var connectionState = Indicator(header, "博图连接");
-                var trust = Indicator(header, "博图授权");
+                var connectionState = Indicator(header, "工程连接测试");
+                var trust = Indicator(header, "博图长期授权");
                 var connect = Button("连接博图并请求授权", Accent);
                 var guide = Button("AI 使用说明");
                 var actions = new FlowLayoutPanel { AutoSize = true, Anchor = AnchorStyles.Right,
@@ -424,6 +529,7 @@ namespace OpennessDesk
                 notice.Controls.Add(mark);
                 notice.Controls.Add(result);
                 Row(connection, notice);
+                Row(connection, Note("长期授权按当前 EXE 匹配博图允许列表。一次连接测试通过只能说明当次连接成功。", Muted));
                 var populate = ConfigurationTable(overview, offlineSummary, fieldSummary);
 
                 void Message(Symbol symbol, Color color, string text)
@@ -435,7 +541,7 @@ namespace OpennessDesk
                 }
                 void Idle()
                 {
-                    connectionState(Symbol.Plug, Muted, "未连接");
+                    connectionState(Symbol.Plug, Muted, "未测试");
                     Message(Symbol.Info, Muted, string.IsNullOrWhiteSpace(policy.Project)
                         ? "请先在“项目设置”中选择并保存工程。"
                         : "请先在博图中打开下方工程。连接测试完成后，工具会自动断开。");
@@ -443,32 +549,33 @@ namespace OpennessDesk
 
                 bool exiting = false, hinted = false, waitingForSave = false;
                 string displayed = null;
+                Action showTest = Idle;
                 void RefreshProject()
                 {
                     string binding = Binding(policy);
                     if (binding == displayed && (!waitingForSave || unsaved() || string.IsNullOrWhiteSpace(policy.Project))) return;
-                    waitingForSave = false;
                     populate(policy);
-                    Idle();
+                    bool switched = portal.SelectProject(policy.Project);
+                    if (switched) showTest = Idle;
+                    if (switched || waitingForSave) showTest();
+                    waitingForSave = false;
                     displayed = binding;
                 }
                 RefreshProject();
                 overview.ResumeLayout();
                 var previous = FormWindowState.Normal;
                 bool restoring = false, hidePending = false;
-                void RefreshTrust()
-                {
-                    string status;
-                    try { status = trustStatus(); }
-                    catch (Exception) { status = "UNKNOWN"; }
-                    switch (status)
-                    {
-                        case "MATCH": trust(Symbol.ShieldCheck, Success, "已长期授权"); break;
-                        case "NOT_FOUND": trust(Symbol.ShieldAlert, Caution, "未长期授权"); break;
-                        case "CHECK_ENTRY": trust(Symbol.ShieldAlert, Caution, "需重新授权"); break;
-                        default: trust(Symbol.ShieldAlert, Muted, "暂时无法确认"); break;
-                    }
-                }
+                portal.Refreshed += () => {
+                    RefreshProject();
+                    summary();
+                    bool matched = portal.Trust == "MATCH";
+                    trust(matched ? Symbol.ShieldCheck : Symbol.ShieldAlert,
+                        matched ? Success : portal.Trust == "UNKNOWN" ? Muted : Caution, portal.Label);
+                };
+                tabs.SelectedIndexChanged += (s, e) => {
+                    if (tabs.SelectedTab == overview.Parent) portal.RefreshTrust();
+                };
+                form.Activated += (s, e) => { if (!restoring && !exiting) portal.RefreshTrust(); };
                 void Show()
                 {
                     if (exiting || form.IsDisposed || restoring) return;
@@ -485,8 +592,7 @@ namespace OpennessDesk
                         form.Activate();
                     }
                     finally { restoring = false; }
-                    RefreshProject();
-                    RefreshTrust();
+                    portal.RefreshTrust();
                     summary();
                     form.BeginInvoke((Action)(() => {
                         if (exiting || !form.Visible || form.WindowState == FormWindowState.Minimized) return;
@@ -546,18 +652,20 @@ namespace OpennessDesk
                             : "请先保存设置或撤销修改，再请求授权。");
                         return;
                     }
-                    string requested = displayed;
+                    int requested = portal.ProjectGeneration;
                     connect.Enabled = request.Enabled = false;
                     connectionState(Symbol.Pending, Accent, "正在连接");
                     Message(Symbol.Info, Accent, "请在博图中核对 OpennessDesk.exe。仅本次连接选“是”，长期授权选“全部选是”并确认 Windows 提示。");
                     void Done(string message, bool failed)
                     {
                         connect.Enabled = request.Enabled = true;
-                        RefreshProject();
-                        RefreshTrust();
-                        if (displayed != requested) return;
-                        connectionState(failed ? Symbol.Error : Symbol.Plug, failed ? Warning : Muted, failed ? "测试失败" : "已断开");
-                        Message(failed ? Symbol.Error : Symbol.Check, failed ? Warning : Success, message);
+                        portal.RefreshTrust();
+                        if (portal.ProjectGeneration != requested) return;
+                        showTest = () => {
+                            connectionState(failed ? Symbol.Error : Symbol.Check, failed ? Warning : Success, failed ? "测试失败" : "测试通过");
+                            Message(failed ? Symbol.Error : Symbol.Check, failed ? Warning : Success, message);
+                        };
+                        showTest();
                     }
                     try
                     {
@@ -589,11 +697,10 @@ namespace OpennessDesk
                     else if (form.Visible) { RefreshProject(); summary(); }
                 };
                 form.Shown += (s, e) => {
-                    tray.Visible = true;
-                    RefreshTrust();
+                    portal.RefreshTrust();
                     timer.Start();
                 };
-                Application.Run(form);
+                Desktop.Run(form, tray);
             }
         }
 
@@ -611,7 +718,7 @@ namespace OpennessDesk
         [DllImport("user32.dll")]
         private static extern bool FlashWindowEx(ref FlashInfo info);
 
-        internal static bool Confirm(string title, string details, bool field, Form owner = null)
+        internal static bool Confirm(string title, string details, bool field, Form owner = null, bool trialDownload = false)
         {
             if (!Environment.UserInteractive) return false;
             using (var icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath))
@@ -634,7 +741,7 @@ namespace OpennessDesk
                 var accept = Button("确认允许", field ? Warning : Accent);
                 accept.DialogResult = DialogResult.OK;
                 accept.Enabled = false;
-                AddFrame(form, title, accept, field);
+                AddFrame(form, title, accept, field, trialDownload);
                 var cancel = (Button)form.CancelButton;
                 form.AcceptButton = cancel;
                 form.ActiveControl = cancel;
@@ -678,7 +785,7 @@ namespace OpennessDesk
             return form;
         }
 
-        private static void AddFrame(Form form, string caption, Button primary, bool field)
+        private static void AddFrame(Form form, string caption, Button primary, bool field, bool trialDownload = false)
         {
             var title = Note(caption, Ink);
             title.Font = Heading;
@@ -686,7 +793,9 @@ namespace OpennessDesk
             title.Padding = new Padding(0, 8, 0, 14);
             if (field)
             {
-                var warning = Notice("现场操作可能影响真实设备");
+                var warning = Notice(trialDownload
+                    ? "仅下载到本机 Softbus，可能改变虚拟 CPU 的数据和运行状态"
+                    : "现场操作可能影响真实设备");
                 warning.Font = Strong;
                 warning.Dock = DockStyle.Top;
                 warning.Padding = new Padding(23, 0, 0, 12);

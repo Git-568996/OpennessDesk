@@ -17,6 +17,44 @@ using Siemens.Engineering.SW.Types;
 
 namespace OpennessDesk
 {
+    // Shared by the CLI and the loader. Parsing never opens a file or loads the Siemens SDK.
+    internal static class ImportSyntax
+    {
+        internal static string Extension(string kind) => kind == "scl" || kind == "udt" ? "." + kind : ".xml";
+
+        internal static (string Kind, string RelativePath, string[] Parts, string Group, string Interface) Parse(string spec)
+        {
+            var fields = spec.Split(':');
+            if (fields.Length < 2 || fields.Length > 3 ||
+                !new[] { "scl", "udt", "block", "type", "tags", "ua" }.Contains(fields[0]))
+                throw new ArgumentException("需要 类型:相对路径[:组名]，仅支持 scl、udt、block、type、tags、ua。");
+            string group = null, server = null;
+            if (fields[0] == "ua")
+            {
+                if (fields.Length != 3 || Parts(fields[2]).Length != 1)
+                    throw new ArgumentException("请按 ua:相对路径.xml:接口名 指定一个现有 OPC UA 服务器接口。");
+                server = fields[2];
+            }
+            else if (fields.Length == 3) group = string.Join("/", Parts(fields[2]));
+            var parts = Parts(fields[1]);
+            if (!string.Equals(Path.GetExtension(parts.Last()), Extension(fields[0]), StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("文件类型不符，预期 " + Extension(fields[0]));
+            return (fields[0], fields[1], parts, group, server);
+        }
+
+        internal static bool UnsafeChar(char c) => char.IsControl(c) ||
+            char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format;
+
+        private static string[] Parts(string path)
+        {
+            var parts = path.Split('/', '\\');
+            if (parts.Any(s => string.IsNullOrWhiteSpace(s) || s.EndsWith(".") || s != s.Trim() ||
+                s.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || s.Any(UnsafeChar)))
+                throw new ArgumentException("请使用目录内的相对路径或有效的组名。");
+            return parts;
+        }
+    }
+
     // Capture the approved inputs once. A later edit cannot change the batch used for writeback.
     internal sealed class Imports
     {
@@ -24,7 +62,7 @@ namespace OpennessDesk
         {
             internal string Kind, Group, Name, Description;
             internal byte[] Content;
-            internal string Extension => Kind == "scl" || Kind == "udt" ? "." + Kind : ".xml";
+            internal string Extension => ImportSyntax.Extension(Kind);
             internal string Category => Kind == "scl" ? "block" : Kind == "udt" ? "type" : Kind;
         }
 
@@ -38,52 +76,28 @@ namespace OpennessDesk
             var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var spec in specs)
             {
-                var fields = spec.Split(':');
-                if (fields.Length < 2 || fields.Length > 3 ||
-                    !new[] { "scl", "udt", "block", "type", "tags", "ua" }.Contains(fields[0]))
-                    throw new ArgumentException("需要 类型:相对路径[:组名]，仅支持 scl、udt、block、type、tags、ua。");
-                var item = new Item { Kind = fields[0] };
-                if (item.Kind == "ua")
-                {
-                    if (fields.Length != 3 || Parts(fields[2]).Length != 1)
-                        throw new ArgumentException("请按 ua:相对路径.xml:接口名 指定一个现有 OPC UA 服务器接口。");
-                    item.Name = fields[2];
-                }
-                else if (fields.Length == 3) item.Group = string.Join("/", Parts(fields[2]));
+                var input = ImportSyntax.Parse(spec);
+                var item = new Item { Kind = input.Kind, Group = input.Group, Name = input.Interface };
                 string path = sourceRoot.FullName;
                 RejectLink(path);
-                foreach (string part in Parts(fields[1]))
+                foreach (string part in input.Parts)
                 {
                     path = Path.Combine(path, part);
                     RejectLink(path);
                 }
-                if (!string.Equals(Path.GetExtension(path), item.Extension, StringComparison.OrdinalIgnoreCase))
-                    throw new ArgumentException("文件类型不符，预期 " + item.Extension);
                 var raw = File.ReadAllBytes(path);
                 item.Content = raw;
                 item.Name = item.Extension == ".xml" ? XmlTarget(item) : SourceTarget(item);
-                if (string.IsNullOrWhiteSpace(item.Name) || item.Name.Any(UnsafeChar) ||
+                if (string.IsNullOrWhiteSpace(item.Name) || item.Name.Any(ImportSyntax.UnsafeChar) ||
                     !names.Add(item.Category + ":" + item.Name))
-                    throw new InvalidDataException("对象名缺失、无效或重复 " + fields[1]);
+                    throw new InvalidDataException("对象名缺失、无效或重复 " + input.RelativePath);
                 string target = item.Kind == "ua" ? "OPC UA" : item.Group ?? "保留原组，新增放根组";
                 using (var sha = SHA256.Create())
-                    item.Description = $"{item.Kind} {fields[1]} → {item.Name}（{target}）\r\n" +
+                    item.Description = $"{item.Kind} {input.RelativePath} → {item.Name}（{target}）\r\n" +
                         "SHA-256 " + BitConverter.ToString(sha.ComputeHash(raw)).Replace("-", "");
                 batch.items.Add(item);
             }
             return batch;
-        }
-
-        private static bool UnsafeChar(char c) => char.IsControl(c) ||
-            char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format;
-
-        private static string[] Parts(string path)
-        {
-            var parts = path.Split('/', '\\');
-            if (parts.Any(s => string.IsNullOrWhiteSpace(s) || s.EndsWith(".") || s != s.Trim() ||
-                s.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || s.Any(UnsafeChar)))
-                throw new ArgumentException("请使用目录内的相对路径或有效的组名。");
-            return parts;
         }
 
         private static void RejectLink(string path)

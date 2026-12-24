@@ -63,6 +63,7 @@ namespace OpennessDesk
             new Operation("download-changes", "软件增量下载", "更新有变化的程序，可能立即影响运行", true),
             new Operation("download-software", "完整软件下载", "下载全部软件，可能改变数据及输出", true),
             new Operation("download-all", "硬件和软件下载", "更改设备组态与全部软件", true),
+            new Operation("trial-download", "副本仿真下载", "仅本机 Softbus，另需副本试编、归档和完整软件下载权限", true),
             new Operation("stop", "下载时停机", "允许 TIA 按需停止模块，影响现场输出", true),
             new Operation("start", "下载后启动", "允许 TIA 启动模块，可能使设备动作", true)
         };
@@ -155,12 +156,41 @@ namespace OpennessDesk
             RequireProjectFile(Project);
         }
 
-        internal DirectoryInfo Sources()
+        private static void CheckSourcePath(string path)
         {
-            if (SourceRoot.Length == 0) throw new InvalidDataException("请先选择源文件根目录并保存。");
-            Paths.RejectLink(SourceRoot);
-            if (!Directory.Exists(SourceRoot)) throw new DirectoryNotFoundException("源文件根目录不存在。");
-            return new DirectoryInfo(SourceRoot);
+            if (InvalidField(path) || !LocalPath(path) || Path.GetPathRoot(path) == path)
+                throw new InvalidDataException("请选择专用的本地源文件目录。");
+        }
+
+        private static DirectoryInfo RequireSources(string path)
+        {
+            if (string.IsNullOrEmpty(path))
+                throw new InvalidDataException("请先在“项目设置”选择源文件根目录并保存，再用 permissions 检查。");
+            CheckSourcePath(path);
+            Paths.RejectLink(path);
+            if (!Directory.Exists(path)) throw new DirectoryNotFoundException("源文件根目录不存在或不可访问。");
+            return new DirectoryInfo(path);
+        }
+
+        internal DirectoryInfo Sources() => RequireSources(SourceRoot);
+
+        // A read-only directory check. Never infer a root or enumerate unrelated source files.
+        internal static string SourceStatus(string path, out bool available)
+        {
+            available = false;
+            if (string.IsNullOrEmpty(path)) return "未配置。导入前请在“项目设置”选择专用目录并保存。";
+            try
+            {
+                RequireSources(path);
+                available = true;
+                return "可用。请用 inspect 只读预检具体输入。";
+            }
+            catch (Exception ex) when (ex is InvalidDataException || ex is IOException ||
+                ex is UnauthorizedAccessException || ex is System.Security.SecurityException ||
+                ex is ArgumentException || ex is NotSupportedException)
+            {
+                return "已配置但不可用。请核对本地目录、访问权限及路径中的链接。";
+            }
         }
 
         internal void Validate()
@@ -170,8 +200,7 @@ namespace OpennessDesk
                 InvalidField(Project) || InvalidField(SourceRoot))
                 throw new InvalidDataException("权限配置无效。");
             if (Project.Length > 0) CheckProjectPath(Project);
-            if (SourceRoot.Length > 0 && (!LocalPath(SourceRoot) || Path.GetPathRoot(SourceRoot) == SourceRoot))
-                throw new InvalidDataException("请选择专用的本地源文件目录。");
+            if (SourceRoot.Length > 0) CheckSourcePath(SourceRoot);
             if (Project.Length > 0 || Plcs.Length > 0) CheckNames(Plcs);
             var addresses = new HashSet<string>();
             var macs = new HashSet<string>();
@@ -244,7 +273,7 @@ namespace OpennessDesk
         }
 
         // No command line policy setter. A changed binary or relocated installation cannot inherit grants.
-        private const string Format = "OpennessDesk/5";
+        private const string Format = "OpennessDesk/6";
         private static string Settings => Path.Combine(Paths.Home, "permissions.bin");
         private static byte[] Entropy => Encoding.UTF8.GetBytes("OpennessDesk/v1\n" + Paths.Exe + "\n" +
             Paths.Hash(Paths.Exe) + "\n" + File.GetLastWriteTimeUtc(Paths.Exe).Ticks);
@@ -265,16 +294,19 @@ namespace OpennessDesk
             var lines = Encoding.UTF8.GetString(data).Split('\n');
             const int header = 5;
             bool legacy = lines[0] == "OpennessDesk/4";
+            // v4 and v5 have no grant for trial downloads. Keep the default Deny.
+            bool previous = legacy || lines[0] == "OpennessDesk/5";
+            var actions = previous ? Actions.Where(a => a.Key != "trial-download").ToArray() : Actions;
             int perPlc = legacy ? 7 : 10;
-            int offset = header + Actions.Length;
-            if ((!legacy && lines[0] != Format) || lines.Length <= offset || (lines.Length - offset) % perPlc != 0)
+            int offset = header + actions.Length;
+            if ((!previous && lines[0] != Format) || lines.Length <= offset || (lines.Length - offset) % perPlc != 0)
                 throw new InvalidDataException("权限文件格式不匹配。");
             var p = new Policy { Project = lines[1], SourceRoot = lines[2],
                 Until = long.Parse(lines[4], CultureInfo.InvariantCulture) };
-            for (int i = 0; i < Actions.Length; i++)
+            for (int i = 0; i < actions.Length; i++)
             {
                 var entry = lines[i + header].Split('=');
-                if (entry.Length != 2 || entry[0] != Actions[i].Key) throw new InvalidDataException("权限项不匹配。");
+                if (entry.Length != 2 || entry[0] != actions[i].Key) throw new InvalidDataException("权限项不匹配。");
                 p.Modes[entry[0]] = (Mode)Enum.Parse(typeof(Mode), entry[1]);
             }
             // v4 had neither a binding kind nor a credential scoped to that kind.
@@ -341,6 +373,7 @@ namespace OpennessDesk
         internal readonly bool Field, Download;
         private readonly NetworkCard selectedCard;
         internal bool Discovery => Command == "adapters" || Command == "search";
+        internal bool TrialDownload => Command == "trial-download";
         internal bool VerifyTarget => Download || Command == "probe";
         internal bool Includes(string name) => Required.Any(op => op.Key == name);
 
@@ -354,7 +387,7 @@ namespace OpennessDesk
             selectedCard = card;
             // Network reads still require the open TIA UI session, even without a permission entry.
             Field = Command == "search" || Command == "probe" || task?.Field == true;
-            Download = Command.StartsWith("download-", StringComparison.Ordinal);
+            Download = TrialDownload || Command.StartsWith("download-", StringComparison.Ordinal);
             var keys = new List<string>();
             if (task != null) keys.Add(Command);
             var rest = args.Skip(1).ToArray();
@@ -367,6 +400,8 @@ namespace OpennessDesk
                 rest = rest.Skip(2).ToArray();
             }
             if (rest.Contains("--plc")) throw new ArgumentException("--plc 只能在命令之后指定一次。");
+            if (TrialDownload && PlcName == null)
+                throw new ArgumentException("副本仿真下载必须用 --plc 明确指定已绑定的 Softbus PLC。");
             Sources = new string[0];
             if (Command == "trial" || Command == "apply")
             {
@@ -375,11 +410,21 @@ namespace OpennessDesk
             }
             else if (Download)
             {
-                foreach (string option in rest)
+                int options = TrialDownload
+                    ? rest.TakeWhile(s => s.StartsWith("--", StringComparison.Ordinal)).Count() : rest.Length;
+                foreach (string option in rest.Take(options))
                 {
                     if ((option != "--stop" && option != "--start") || keys.Contains(option.Substring(2)))
                         throw new ArgumentException("仅支持可选的 --stop 和 --start，各限一次。");
                     keys.Add(option.Substring(2));
+                }
+                if (TrialDownload)
+                {
+                    keys.AddRange(new[] { "trial", "download-software" });
+                    Sources = rest.Skip(options).ToArray();
+                    if (Sources.Any(s => s.StartsWith("--", StringComparison.Ordinal)))
+                        throw new ArgumentException("启停选项需在试编输入之前指定。");
+                    foreach (var source in Sources) ImportSyntax.Parse(source);
                 }
             }
             else if (rest.Length != 0) throw new ArgumentException("该命令不接受附加参数。");
@@ -413,6 +458,8 @@ namespace OpennessDesk
                 if (Command == "search") SearchCard(policy);
                 return false;
             }
+            if (TrialDownload && (policy.Kind != BindingKind.Softbus || !policy.HasTarget))
+                throw new UnauthorizedAccessException("副本仿真下载仅限已完整绑定的本机 Softbus 实例。");
             if (VerifyTarget && (policy.Project.Length == 0 || !policy.HasTarget))
                 throw new UnauthorizedAccessException("请先为 " + policy.PlcName + " 绑定网络目标或 Softbus 实例。");
             bool confirm = false;

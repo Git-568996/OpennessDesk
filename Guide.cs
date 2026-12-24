@@ -51,18 +51,22 @@ namespace OpennessDesk
             b.AppendLine("遇到 Ask，等待我本人在桌面确认。遇到拒绝、超时或授权过期，停止对应任务并报告原因，不替我点击、不换工具。若需要首次授权，请我打开面板，点击“连接博图并请求授权”。");
             b.AppendLine();
             b.AppendLine("命令说明");
-            b.AppendLine("每条工程命令只选一台 PLC。省略 --plc 时使用默认项。可在命令名后加 --plc <名称> 临时指定已保存的目标，例如 status --plc Sub。名称区分大小写。请按本次任务核对目标，不能因共享权限就操作其他 PLC。");
+            b.AppendLine("每条工程命令只选一台 PLC。在命令名后加 --plc <名称> 临时指定已保存的目标，例如 status --plc Sub。名称区分大小写。trial-download 必须指定名称，其他工程命令省略时使用默认项。不能因共享权限就操作其他 PLC。");
             b.AppendLine("status 读取工程状态和本机网卡。export 导出块、类型、变量表、I/O 和 UA 接口，按 manifest.tsv 区分成功和缺失。archive 创建新归档。");
             b.AppendLine("instances、adapters、search 和 probe 无需 OpennessDesk 授权或逐次确认，仍受 Windows 和博图的访问限制。instances 只列出本机已上电的 Softbus 实例。adapters 只列出工程 CPU 型号和博图 PN/IE 网卡。");
             b.AppendLine("仅在用户明确交办搜索时运行 search。请保持已保存工程在博图界面中打开且离线。每台 PLC 单独保存网卡名称和序号，search --plc Sub 只搜索 Sub 已保存的网卡。结果可能包括其他设备，不能直接当作下载目标。");
             b.AppendLine("PLC 访问密码只能由操作者在本机面板中设置。不要在对话、命令行或日志中索取、输出或传递密码。");
-            b.AppendLine("inspect 检查输入清单，不连接博图。输入用 kind:相对路径[:已有组名]，支持 scl、udt、block、type、tags，UA 接口用 ua:相对路径.xml:接口名。示例仅检查文件。");
+            b.AppendLine("需要导入文件时，先用 permissions 核对已保存的源文件根目录及可用状态。未配置、不可用或范围不符时，请操作者在“项目设置”检查目录并保存设置。不要猜测或替换根目录。");
+            b.AppendLine("用 inspect 预检本次输入，不连接博图。路径相对于已保存的源文件根目录。输入用 kind:相对路径[:已有组名]，支持 scl、udt、block、type、tags，UA 接口用 ua:相对路径.xml:接口名。示例仅检查文件。");
             b.AppendLine("& \"" + Paths.Installed + "\" inspect scl:examples/Echo.scl");
             b.AppendLine("trial 可不带输入或带相同格式的清单，只对归档副本导入和复编。compile 编译并保存原工程。apply 必须有清单，会自动先试编副本，再写回原工程。按依赖顺序列出文件，检查名称和哈希。");
             b.AppendLine("trial、compile 和下载依赖 archive，apply 同时依赖 trial、compile 和 archive。probe 和下载要求打开已保存的正确工程并保持离线。真实 PLC 和 TCP/IP 仿真通过已绑定的网卡核对 IP 和 MAC。Softbus 仅通过本机 PLCSIM 核对实例、订货号、接口和 IP。仿真目标不可用时停止，不得切换到真实设备。");
-            b.AppendLine("只有我的任务明确涉及现场时才可执行相应动作。download-changes 为软件增量，download-software 为全部软件，download-all 为硬件及软件。每次提交下载前都会自动核对现场目标，无需预先运行 search 或 probe。核对失败时不会提交下载。");
+            b.AppendLine("只有我明确要求下载时才可执行相应动作。download-changes 为软件增量，download-software 为全部软件，download-all 为硬件及软件。每次提交下载前都会自动核对目标，无需预先运行 search 或 probe。核对失败时不会提交下载。");
+            b.AppendLine("trial-download --plc <名称> [--stop] [--start] [输入...] 仅用于已绑定的本机 Softbus。工具从本次归档还原新副本，按 trial 的输入清单导入，编译并重开复编通过后只下载副本的全部软件。不接受已有工程或副本路径，不得改用原工程下载或改绑目标。");
+            b.AppendLine("trial-download 默认禁止，另需 trial、archive、download-software 及所选启停权限。完整软件下载和启停权限也适用于同一列表中已绑定的真实设备。");
             b.AppendLine("--stop 和 --start 仅是下载参数，须在任务范围内分别获准。没有独立启停命令，不使用 Web API。不要自动扩大下载范围，不自动处理清空数据、未知证书等额外要求。");
-            b.AppendLine("报告退出码、归档及导出路径、编译错误和警告。下载结果、回调选择和实际 CPU 状态要分开描述。结果不确定时停止，核实现场后再决定是否重试。");
+            b.AppendLine("原工程出现 Modified=True 时停止后续操作，报告首次观察到变化的阶段，请操作者在博图中检查并自行决定如何处理。不得代为保存或丢弃改动，不自动重试。");
+            b.AppendLine("报告退出码、归档、副本及导出路径、编译错误和警告。分别报告下载结果、启停回调选择和 CPUActual 状态快照。若实际状态未核实，请明确说明，不能从回调推断 CPU 已启停。结果不确定时停止，等待人工核实。");
             return b.ToString();
         }
 

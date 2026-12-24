@@ -64,15 +64,17 @@ namespace OpennessDesk
     internal sealed class Field
     {
         private readonly Request request;
-        private readonly Action check;
+        private readonly CallbackTrace audit;
         private readonly PlcPassword password;
         private readonly BindingKind kind;
-        private bool selectedStop, selectedStart, rejected;
+        private bool stopCallback, startCallback, selectedStop, selectedStart;
+        private string Selections => $" StopCallback={stopCallback} StartCallback={startCallback}" +
+            $" StopSelected={selectedStop} StartSelected={selectedStart} Rejected={audit.Rejected}" + audit.Summary;
 
-        private Field(Request request, Action check, PlcPassword password, BindingKind kind)
+        private Field(Request request, CallbackTrace audit, PlcPassword password, BindingKind kind)
         {
             this.request = request;
-            this.check = check;
+            this.audit = audit;
             this.password = password;
             this.kind = kind;
         }
@@ -126,6 +128,7 @@ namespace OpennessDesk
             switch (request.Command)
             {
                 case "download-changes": return DownloadOptions.SoftwareOnlyChanges;
+                case "trial-download":
                 case "download-software": return DownloadOptions.Software;
                 case "download-all": return DownloadOptions.Software | DownloadOptions.Hardware;
                 default: throw new InvalidOperationException("未授权的下载类型。");
@@ -154,9 +157,21 @@ namespace OpennessDesk
                 Regex.IsMatch(target ?? "", @"^(?:[0-9]+\s+)?" + label + @"\z");
         }
 
-        internal static void Run(DeviceItem cpu, Request request, Policy policy, Action check)
+        internal static void RequireRoute(Request request, Policy policy, int? trialInstance)
         {
             if (!request.VerifyTarget) throw new UnauthorizedAccessException("仅设备核对和下载命令可访问指定目标。");
+            if (trialInstance.HasValue != request.TrialDownload ||
+                (request.TrialDownload && (policy.Kind != BindingKind.Softbus || !policy.HasTarget ||
+                    request.PlcName != policy.PlcName)))
+                throw new UnauthorizedAccessException("副本下载只能使用本次验证的副本和已绑定的本机 Softbus 实例。");
+        }
+
+        internal static void Run(DeviceItem cpu, Request request, Policy policy, Action check, ProjectTrace trace,
+            Action ready, int? trialInstance = null)
+        {
+            RequireRoute(request, policy, trialInstance);
+            check();
+            trace.RequireClean("BeforeTarget");
             var provider = cpu.GetService<DownloadProvider>() ?? throw new InvalidOperationException("无下载服务。");
             var config = provider.Configuration;
             var mode = config.Modes.Find("PN/IE") ?? throw new InvalidOperationException("缺少 PN/IE。");
@@ -168,9 +183,10 @@ namespace OpennessDesk
             bool local = policy.Kind == BindingKind.Softbus;
             ConfigurationPcInterface nic;
             Action guard = check;
+            SimEndpoint endpoint = null;
             if (local)
             {
-                var endpoint = Softbus.Verify(policy, Softbus.List());
+                endpoint = Softbus.Verify(policy, Softbus.List(), trialInstance);
                 var interfaces = mode.PcInterfaces.Where(n => n.Name == NetworkCard.LocalSimulator).ToArray();
                 if (interfaces.Length != 1)
                     throw new InvalidOperationException("博图未提供唯一的 PN/IE → PLCSIM 接口，请确认已启动 Softbus 实例。");
@@ -197,48 +213,69 @@ namespace OpennessDesk
                 throw new InvalidOperationException("无法唯一匹配工程 IP 对应的 CPU 接口，请核对 X 接口和目标。");
             var target = targets[0];
             Console.WriteLine("PN/IE match " + policy.Target + "    " + target.Name);
-            if (!request.Download) { guard(); return; }
+            trace.RequireClean("TargetMatched");
+            if (!request.Download)
+            {
+                guard();
+                ready();
+                trace.RequireClean("ProbeComplete");
+                return;
+            }
 
             ConfigurationAddress address = null;
-            if (local)
-            {
-                // PLCSIM resolves the configured project interface on the local Softbus.
-                if (!config.ApplyConfiguration(target) || !config.IsConfigured)
-                    throw new InvalidOperationException("未能固定 PLCSIM 的目标接口。");
-            }
-            else
+            // The local overload takes the matched target explicitly. Do not additionally
+            // apply a project connection configuration or retry with a configured default.
+            if (!local)
             {
                 address = target.Addresses.SingleOrDefault(a => a.Address == policy.IP)
                     ?? target.Addresses.Create(policy.IP);
                 if (address.Address != policy.IP) throw new InvalidOperationException("未能固定下载地址。");
             }
+            trace.RequireClean(local ? "ExplicitSoftbusTarget" : "AddressSelected");
             using (var password = new PlcPassword(policy, policy.PasswordBlob))
             {
-                var callbacks = new Field(request, guard, password, policy.Kind);
                 var options = Options(request);
+                void Output(string message)
+                {
+                    Console.WriteLine(message);
+                    Paths.Log(request.Command, message);
+                }
+                var audit = new CallbackTrace(guard, Output);
+                var callbacks = new Field(request, audit, password, policy.Kind);
                 config.OnlineLegitimation += callbacks.Authenticate;
                 try
                 {
-                    guard();
-                    Paths.Log(request.Command, "submitting " + policy.Target);
-                    var result = local
-                        ? provider.Download(target, callbacks.Prepare, callbacks.Finish, options)
-                        : provider.Download(target, address, callbacks.Prepare, callbacks.Finish, options);
-                    string outcome = $"TIA={result.State} errors={result.ErrorCount} warnings={result.WarningCount}" +
-                        $" StopSelected={callbacks.selectedStop} StartSelected={callbacks.selectedStart}";
-                    Paths.Log(request.Command, outcome);
-                    Console.WriteLine(outcome);
+                    DownloadResult result = null;
+                    var actual = DownloadAttempt.Submit(trace, () => {
+                        ready();
+                        guard();
+                        Paths.Log(request.Command, "submitting " + policy.Target);
+                    }, () => {
+                        try
+                        {
+                            result = local
+                                ? provider.Download(target, callbacks.Prepare, callbacks.Finish, options)
+                                : provider.Download(target, address, callbacks.Prepare, callbacks.Finish, options);
+                            return $"TIA={result.State} errors={result.ErrorCount} warnings={result.WarningCount}";
+                        }
+                        catch (Exception ex) { throw audit.Error(ex); }
+                    }, () => callbacks.Selections, () => local
+                        ? Softbus.Verify(policy, Softbus.List(), endpoint.Id).State : null, Output);
+                    if (audit.Rejected) throw audit.Error();
                     Report(result.Messages);
-                    if (callbacks.rejected || result.State == DownloadResultState.Error || result.ErrorCount > 0)
-                        throw new InvalidOperationException("下载未成功或有被拒绝的回调。");
-                    Console.WriteLine("仅记录 TIA 下载结果及回调选择，CPU 实际运行状态未核实。");
+                    if (result.State == DownloadResultState.Error || result.ErrorCount > 0)
+                        throw new InvalidOperationException("下载未成功或有被拒绝的回调。可能已部分执行，请核实设备，勿自动重试。");
+                    if (local && actual == null)
+                        throw new InvalidOperationException("下载已提交，无法确认同一虚拟 CPU 的实际状态。请人工核实，勿自动重试。");
+                    if (callbacks.selectedStart && local && actual != "Run")
+                        Console.Error.WriteLine("已选择启动，但采样时虚拟 CPU 尚未处于 Run。请人工核实，勿自动重试。");
+                    if (!local) Console.WriteLine("网卡模式下未核实 CPU 实际运行状态。");
                 }
-                catch
+                finally
                 {
-                    Console.Error.WriteLine("下载有可能已经部分执行。请核实模块和 CPU 状态，禁止盲目重试。");
-                    throw;
+                    config.OnlineLegitimation -= callbacks.Authenticate;
+                    trace.Observe("AfterUnsubscribe");
                 }
-                finally { config.OnlineLegitimation -= callbacks.Authenticate; }
             }
         }
 
@@ -251,65 +288,73 @@ namespace OpennessDesk
             }
         }
 
-        private void Reject(object challenge)
-        {
-            rejected = true;
-            string type = challenge.GetType().Name;
-            Paths.Log(request.Command, "refused " + type);
-            throw new UnauthorizedAccessException("此下载要求额外处理，未自动接受。" + type);
-        }
-
         private void Authenticate(OnlineConfiguration challenge)
         {
-            check();
-            if (rejected) throw new UnauthorizedAccessException();
-            if (password.TryOnline(challenge)) return;
             if (challenge is TlsVerificationConfiguration cert)
-                cert.CurrentSelection = TlsVerificationConfigurationSelection.NonTrusted;
-            Reject(challenge);
+                audit.Select("Authenticate", challenge, TlsVerificationConfigurationSelection.NonTrusted,
+                    value => cert.CurrentSelection = value, refuse: true);
+            else if (challenge is OnlineReadAccessPassword || challenge is OnlineAuthenticationConfiguration)
+                audit.Credential("Authenticate", challenge, () => password.TryOnline(challenge));
+            else audit.Refuse("Authenticate", challenge);
+        }
+
+        internal static void PrepareStop(Request request, CallbackTrace audit, object item, Action<StopModulesSelections> set)
+        {
+            // No permission means no setter, including NoAction. Abort the delegate.
+            if (!request.Includes("stop")) audit.Refuse("Prepare", item, "StopNotAuthorized");
+            else audit.Select("Prepare", item, StopModulesSelections.StopAll, set);
         }
 
         private void Prepare(DownloadConfiguration item)
         {
-            check();
-            if (rejected) throw new UnauthorizedAccessException();
-            if (password.TryPrepare(item)) return;
             if (item is StopModules stop)
             {
-                if (!request.Includes("stop")) { stop.CurrentSelection = StopModulesSelections.NoAction; Reject(item); }
-                Paths.Log(request.Command, "select StopAll");
-                stop.CurrentSelection = StopModulesSelections.StopAll;
-                selectedStop = true;
+                stopCallback = true;
+                PrepareStop(request, audit, item, value => {
+                    stop.CurrentSelection = value;
+                    selectedStop = true;
+                });
             }
-            else if (item is TargetForSoftware target) target.CurrentSelection = SoftwareTarget(kind);
-            else if (item is CheckBeforeDownload test) test.Checked = true;
+            else if (item is ModuleReadAccessPassword || item is ModuleWriteAccessPassword)
+                audit.Credential("Prepare", item, () => password.TryPrepare(item));
+            else if (item is TargetForSoftware target)
+                audit.Select("Prepare", item, SoftwareTarget(kind), value => target.CurrentSelection = value);
+            else if (item is CheckBeforeDownload test) audit.CheckBefore(item, value => test.Checked = value);
             else if (item is DataBlockReinitializationOrKeepActualValues db)
-                db.CurrentSelection = DataBlockReinitializationOrKeepActualValuesSelections.KeepActualValues;
+                audit.Select("Prepare", item, DataBlockReinitializationOrKeepActualValuesSelections.KeepActualValues,
+                    value => db.CurrentSelection = value);
             else if (item is AllBlocksDownload all && request.Command != "download-changes")
-                all.CurrentSelection = AllBlocksDownloadSelections.DownloadAllBlocks;
+                audit.Select("Prepare", item, AllBlocksDownloadSelections.DownloadAllBlocks,
+                    value => all.CurrentSelection = value);
             else if (item is ConsistentBlocksDownload blocks)
-                blocks.CurrentSelection = ConsistentBlocksDownloadSelections.ConsistentDownload;
+                audit.Select("Prepare", item, ConsistentBlocksDownloadSelections.ConsistentDownload,
+                    value => blocks.CurrentSelection = value);
             else if (kind != BindingKind.Physical && request.Command != "download-changes" &&
                 item is AlarmTextLibrariesDownload alarms)
-                alarms.CurrentSelection = AlarmTextLibrariesDownloadSelections.ConsistentDownload;
+                audit.Select("Prepare", item, AlarmTextLibrariesDownloadSelections.ConsistentDownload,
+                    value => alarms.CurrentSelection = value);
             else if (item is LoadIdentificationData identification)
-                identification.CurrentSelection = LoadIdentificationDataSelections.LoadNothing;
+                audit.Select("Prepare", item, LoadIdentificationDataSelections.LoadNothing,
+                    value => identification.CurrentSelection = value);
             else if (item is UserManagementDownload users)
-                users.CurrentSelection = UserManagementPreDownloadSelections.KeepOnlineUserManagementData;
-            else Reject(item);
+                audit.Select("Prepare", item, UserManagementPreDownloadSelections.KeepOnlineUserManagementData,
+                    value => users.CurrentSelection = value);
+            else audit.Refuse("Prepare", item);
         }
 
         private void Finish(DownloadConfiguration item)
         {
-            check();
-            if (rejected) throw new UnauthorizedAccessException();
             if (item is StartModules start)
             {
-                selectedStart = request.Includes("start");
-                Paths.Log(request.Command, selectedStart ? "select StartModule" : "no startup");
-                start.CurrentSelection = selectedStart ? StartModulesSelections.StartModule : StartModulesSelections.NoAction;
+                startCallback = true;
+                bool allow = request.Includes("start");
+                audit.Select("Finish", item, allow ? StartModulesSelections.StartModule : StartModulesSelections.NoAction,
+                    value => {
+                        start.CurrentSelection = value;
+                        selectedStart = allow;
+                    });
             }
-            else Reject(item);
+            else audit.Refuse("Finish", item);
         }
     }
 }

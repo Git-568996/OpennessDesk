@@ -2,7 +2,7 @@
 # -RefreshEngine also publishes the tested engine for -Hosted builds without the SDK.
 # Only -Install deploys. It never replaces a different installed executable.
 [CmdletBinding()]
-param([switch] $Install, [switch] $RefreshEngine, [switch] $Hosted)
+param([switch] $Install, [switch] $RefreshEngine, [switch] $Hosted, [switch] $UiTests)
 $ErrorActionPreference = 'Stop'
 if ($Hosted -and $RefreshEngine) { throw '-Hosted cannot refresh the engine. Use a local V21 build.' }
 
@@ -16,7 +16,7 @@ $manifest = Join-Path $eng 'engine.sha256'
 $binary = 'OpennessDesk.exe'
 $exe = Join-Path $build $binary
 $tests = Join-Path $stage 'OfflineTests.exe'
-$engineFiles = 'Paths.cs','Policy.cs','Field.cs','Softbus.cs','PlcPassword.cs','Portal.cs','Imports.cs','Snapshot.cs','EngineAssembly.cs'
+$engineFiles = 'Paths.cs','Policy.cs','Field.cs','DownloadChecks.cs','Softbus.cs','PlcPassword.cs','Portal.cs','Imports.cs','Snapshot.cs','EngineAssembly.cs'
 $engineSources = $engineFiles | ForEach-Object { Join-Path $PSScriptRoot $_ }
 $appSources = 'Bootstrap','Program','Panel','Appearance','ProjectPanel','NetworkPanel','LogView','Guide','Updates','Version' |
     ForEach-Object { Join-Path $PSScriptRoot "$_.cs" }
@@ -98,12 +98,26 @@ if ($LASTEXITCODE -ne 0) { throw 'Icon generation failed' }
 $flags += @('/target:exe',"/win32icon:$icon","/reference:$engine")
 & $csc @flags /main:OpennessDesk.Bootstrap "/resource:$engine,$dll" "/out:$exe" @appSources
 if ($LASTEXITCODE -ne 0) { throw 'Application build failed' }
-& $csc @flags /main:OpennessDesk.Tests "/out:$tests" @testRefs @appSources $testFile (Join-Path $PSScriptRoot 'BindingTests.cs')
+$sharedTests = 'BindingTests.cs','DownloadTests.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
+& $csc @flags /main:OpennessDesk.Tests "/out:$tests" @testRefs @appSources $testFile @sharedTests
 if ($LASTEXITCODE -ne 0) { throw 'Test build failed' }
 $fixtures = Join-Path $build ('tests-' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($fixtures)
 & $tests $fixtures
 if ($LASTEXITCODE -ne 0) { throw 'Offline tests failed' }
+
+if ($UiTests) {
+    # No real CLI, tray activation, Siemens resolver, authorization or project services.
+    $uiExe = Join-Path $stage 'DeskUiTests.exe'
+    $uiSources = 'UiTests','Panel','Appearance','ProjectPanel','NetworkPanel','LogView','Updates','Version' |
+        ForEach-Object { Join-Path $PSScriptRoot "$_.cs" }
+    & $csc @flags /main:OpennessDesk.UiTests "/out:$uiExe" @uiSources
+    if ($LASTEXITCODE -ne 0) { throw 'UI test build failed' }
+    $uiFolder = Join-Path $build ('ui-' + [Guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($uiFolder)
+    & $uiExe $uiFolder
+    if ($LASTEXITCODE -ne 0) { throw 'Isolated UI tests failed' }
+}
 
 if (((Get-EngineSourceHashes) -join "`n") -cne $sourceHashes -or (Get-EngineManifest $engine) -cne $testedManifest) {
     throw 'Engine or sources changed during the build. Rebuild before publishing.'

@@ -59,6 +59,8 @@ namespace OpennessDesk
                 case "submitting": result = "提交下载"; break;
                 case "attached": result = "连接已释放"; break;
                 case "verified": result = "已核对"; break;
+                case "project": result = "工程状态"; break;
+                case "copy": result = "试验副本"; break;
                 case "saved":
                     result = "已保存";
                     // Older settings entries contain a revision token with no user-facing meaning.
@@ -70,6 +72,7 @@ namespace OpennessDesk
                 default:
                     if (key == "saved") result = "已保存";
                     else if (key == "archive" || key == "export") result = "输出文件";
+                    else if (detail.StartsWith("CPUActual=", StringComparison.Ordinal)) result = "CPU 状态";
                     else if (detail.StartsWith("TIA=", StringComparison.Ordinal)) result = "下载结果";
                     else if (detail.StartsWith("select ", StringComparison.Ordinal) || detail == "no startup") result = "下载回调";
                     else result = "记录";
@@ -245,7 +248,7 @@ namespace OpennessDesk
                 box.SelectedIndex = Math.Max(0, box.Items.IndexOf(previous));
             }
 
-            string file = Path.Combine(Paths.Home, "history.tsv");
+            string file = Path.Combine(Desktop.Home, "history.tsv");
             long length = -1;
             DateTime modified = DateTime.MinValue;
             void Load(bool force)

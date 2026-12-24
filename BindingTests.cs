@@ -25,6 +25,11 @@ namespace OpennessDesk
             var p = new Policy { Project = Path.Combine(directory, "Example.ap21") };
             p.SetPlcs(new[] { local, real, tcp }, local.Name);
             p.Validate();
+            CheckTrialRequest(Policy.Decode(p.Encode()));
+            CheckSourceRoot(directory, Policy.Decode(p.Encode()));
+            CheckPortalStatus();
+            CheckTrialFiles(directory);
+            CheckSubmission(Policy.Decode(p.Encode()), endpoint);
             var probe = new Request(new[] { "probe" });
             var search = new Request(new[] { "search" });
             foreach (var row in p.Plcs)
@@ -98,10 +103,131 @@ namespace OpennessDesk
             var lines = Encoding.UTF8.GetString(v4.Encode()).Split('\n');
             int header = 5 + Policy.Actions.Length;
             lines[0] = "OpennessDesk/4";
-            var legacy = string.Join("\n", lines.Where((_, i) => i < header || (i - header) % 10 < 7));
+            var legacy = string.Join("\n", lines.Where((_, i) => i < header || (i - header) % 10 < 7)
+                .Where(line => !line.StartsWith("trial-download=", StringComparison.Ordinal)));
             var migrated = Policy.Decode(Encoding.UTF8.GetBytes(legacy));
             Check(migrated.Kind == BindingKind.TcpIp && migrated.ForPlc("Line").Kind == BindingKind.Physical &&
-                migrated.PasswordBlob == "" && migrated.Modes["download-all"] == Mode.Deny, "safe v4 migration");
+                migrated.PasswordBlob == "" && migrated.Modes["download-all"] == Mode.Deny &&
+                migrated.Modes["trial-download"] == Mode.Deny, "safe v4 migration");
+        }
+
+        private static void CheckSourceRoot(string directory, Policy p)
+        {
+            var fixture = Paths.NewFolder(directory, "source-check");
+            var sources = Paths.NewFolder(fixture.FullName, "allowed");
+            string missing = Path.Combine(fixture.FullName, "missing");
+            string outside = Path.Combine(fixture.FullName, "Example.scl");
+            File.WriteAllText(outside, "Offline placeholder");
+            p.Project = Path.Combine(fixture.FullName, "Example.ap21");
+            p.Modes["trial"] = p.Modes["archive"] = p.Modes["apply"] = p.Modes["compile"] = Mode.Allow;
+            var empty = new Request(new[] { "trial" });
+            Check(Policy.SourceStatus(p.SourceRoot, out bool available).Contains("未配置") && !available &&
+                empty.Sources.Length == 0 && !empty.NeedsConfirmation(p, 0), "trial without inputs needs no source root");
+            foreach (string command in new[] { "trial", "apply" })
+            {
+                var request = new Request(new[] { command, "scl:Example.scl" });
+                Check(!request.NeedsConfirmation(p, 0) && request.Sources.Length == 1,
+                    "input readiness is independent from permission " + command);
+                Reject<InvalidDataException>(() => p.Sources());
+            }
+            Check(p.SourceRoot == "" && Policy.Decode(p.Encode()).SourceRoot == "",
+                "do not infer a source root from the project or inputs");
+
+            foreach (string path in new[] { "relative", Path.GetPathRoot(directory), missing, outside })
+            {
+                p.SourceRoot = path;
+                Check(Policy.SourceStatus(path, out available).Contains("不可用") && !available,
+                    "invalid or unavailable source root");
+                if (path == missing || path == outside)
+                {
+                    Reject<IOException>(() => p.Sources());
+                    Check(Policy.Decode(p.Encode()).SourceRoot == path, "retain inaccessible root when resaving");
+                }
+                else Reject<InvalidDataException>(() => p.Sources());
+            }
+            Check(!Directory.Exists(missing) && !File.Exists(missing) && File.Exists(outside),
+                "preflight does not create or replace paths");
+
+            p.SourceRoot = sources.FullName;
+            var saved = Policy.Decode(p.Encode());
+            Check(Policy.SourceStatus(saved.SourceRoot, out available).Contains("inspect") && available &&
+                saved.Sources().FullName == sources.FullName && saved.ForPlc("Line").SourceRoot == sources.FullName,
+                "configured source root is shared across PLCs");
+            var rows = saved.Plcs.Select(x => x.Copy()).ToArray();
+            rows[1].Adapter = "Replacement";
+            saved.SetPlcs(rows, "Line");
+            var rebound = Policy.Decode(saved.Encode());
+            Check(rebound.PlcName == "Line" && rebound.Adapter == "Replacement" &&
+                rebound.SourceRoot == sources.FullName && rebound.ForPlc("Main").Sources().FullName == sources.FullName,
+                "replacement binding and default PLC preserve the exact source root");
+            rebound.Project = Path.Combine(fixture.FullName, "Other.ap21");
+            Check(Policy.Decode(rebound.Encode()).SourceRoot == sources.FullName && !sources.EnumerateFileSystemInfos().Any(),
+                "changing the project path keeps the chosen directory and never populates it");
+            Reject<ArgumentException>(() => ImportSyntax.Parse("scl:../Example.scl"));
+        }
+
+        private static void CheckTrialRequest(Policy p)
+        {
+            const string command = "trial-download";
+            Request Trial(params string[] tail) =>
+                new Request(new[] { command, "--plc", "Main" }.Concat(tail).ToArray());
+            var plain = Trial();
+            Check(plain.TrialDownload && plain.Download && plain.Field && plain.VerifyTarget && !plain.Discovery &&
+                plain.PlcName == "Main" && plain.Sources.Length == 0 && plain.Required.Length == 4 &&
+                new[] { command, "archive", "trial", "download-software" }.All(plain.Includes),
+                "trial downloads require separate field, software, trial and archive grants");
+            var inputs = new[] { "scl:Blocks/Example.scl:Group", "udt:Types/Pair.udt", "block:F.xml", "type:T.xml",
+                "tags:Table.xml", "ua:Server.xml:Interface" };
+            var full = Trial(new[] { "--stop", "--start" }.Concat(inputs).ToArray());
+            Check(full.Sources.SequenceEqual(inputs) && full.Required.Length == 6 && full.Includes("stop") &&
+                full.Includes("start") && full.Required[0].Key == command, "preserve trial inputs and callback grants");
+            Check(Trial("--start").Includes("start") && !Trial("--start").Includes("stop") &&
+                !Trial("--stop").Includes("start") && Trial("--stop").Includes("stop"), "independent callbacks");
+            Reject<ArgumentException>(() => new Request(new[] { command }));
+            Reject<ArgumentException>(() => new Request(new[] { command, "--start", "--plc", "Main" }));
+            Reject<ArgumentException>(() => new Request(new[] { command, "--plc", "Main" }, new NetworkCard("Card", 1)));
+            Reject<ArgumentException>(() => Trial("--plc", "Line"));
+            Reject<ArgumentException>(() => Trial("--stop", "--stop"));
+            Reject<ArgumentException>(() => Trial("--start", "--start"));
+            Reject<ArgumentException>(() => Trial(inputs[0], "--start"));
+            foreach (var invalid in new[] { "--project", "--force", "--all", "--adapter", "--changes", "Test.ap21",
+                @"C:\Other\Test.ap21", "Before.zap21", "block:Test.ap21", "scl:../Test.scl", @"scl:C:\Test.scl" })
+                Reject<ArgumentException>(() => Trial(invalid));
+
+            p.Modes["apply"] = p.Modes["compile"] = Mode.Deny;
+            p.Modes["archive"] = p.Modes["trial"] = p.Modes["download-software"] = Mode.Allow;
+            p.Until = 100;
+            Check(p.Modes[command] == Mode.Deny, "trial download defaults to deny");
+            Reject<UnauthorizedAccessException>(() => plain.NeedsConfirmation(p, 99));
+            p.Modes[command] = Mode.Allow;
+            Check(!plain.NeedsConfirmation(p, 99), "no original write or callback grants needed");
+            Reject<UnauthorizedAccessException>(() => full.NeedsConfirmation(p, 99));
+            p.Modes["stop"] = p.Modes["start"] = Mode.Allow;
+            foreach (var op in full.Required)
+            {
+                p.Modes[op.Key] = Mode.Ask;
+                Check(full.NeedsConfirmation(p, 99), "trial download dependency asks " + op.Key);
+                p.Modes[op.Key] = Mode.Deny;
+                Reject<UnauthorizedAccessException>(() => full.NeedsConfirmation(p, 99));
+                p.Modes[op.Key] = Mode.Allow;
+            }
+            Check(!full.NeedsConfirmation(Policy.Decode(p.Encode()), 99), "trial grants round trip");
+            Reject<UnauthorizedAccessException>(() => full.NeedsConfirmation(p, 100));
+            Reject<UnauthorizedAccessException>(() => plain.NeedsConfirmation(p.ForPlc("Line"), 99));
+            foreach (var target in new[] { "Line", "Test" })
+                Reject<UnauthorizedAccessException>(() => new Request(new[] { command, "--plc", target })
+                    .NeedsConfirmation(p.ForPlc(target), 99));
+            var unbound = Policy.Decode(p.Encode());
+            unbound.SetPlcs(new[] { new PlcInfo("Main", p.CpuType) { Kind = BindingKind.Softbus },
+                unbound.Plcs[1] }, "Main");
+            Reject<UnauthorizedAccessException>(() => plain.NeedsConfirmation(unbound, 99));
+
+            string v5 = Encoding.UTF8.GetString(p.Encode()).Replace("OpennessDesk/6\n", "OpennessDesk/5\n");
+            Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(v5)));
+            var previous = Policy.Decode(Encoding.UTF8.GetBytes(v5.Replace("trial-download=Allow\n", "")));
+            Check(previous.Modes[command] == Mode.Deny && previous.Modes["download-software"] == Mode.Allow &&
+                previous.Until == p.Until && previous.Target == p.Target, "v5 grants cannot authorize trial downloads");
+            Reject<UnauthorizedAccessException>(() => plain.NeedsConfirmation(previous, 99));
         }
     }
 }
