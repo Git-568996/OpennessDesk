@@ -5,8 +5,13 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace OpennessDesk
@@ -36,7 +41,7 @@ namespace OpennessDesk
         [DllImport("user32.dll")]
         private static extern bool IsWindowVisible(IntPtr window);
 
-        private static void Mount(Form form)
+        internal static void Mount(Form form)
         {
             form.TopLevel = false;
             form.ShowInTaskbar = false;
@@ -374,6 +379,170 @@ namespace OpennessDesk
             Find<Button>(f, "指定地址 Lab").PerformClick();
         }
 
+        // In-memory responses only. This handler has no transport or real credentials.
+        private sealed class ReleaseFixtures : HttpMessageHandler
+        {
+            private const string Web = "https://github.com/Git-568996/OpennessDesk/releases/";
+            private const string Tag = "v65000.1.0";
+            private const string Files = Web + "download/" + Tag + "/";
+            private readonly byte[] bytes = Encoding.ASCII.GetBytes("Offline release fixture");
+            internal readonly string Hash;
+            internal int Requests, Downloads;
+            internal bool Stale, Denied, Closed, Corrupt;
+            internal DateTimeOffset? RateLimitReset;
+
+            internal ReleaseFixtures()
+            {
+                using (var sha = SHA256.Create())
+                    Hash = BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant();
+            }
+
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+            {
+                token.ThrowIfCancellationRequested();
+                ++Requests;
+                string url = request.RequestUri.AbsoluteUri;
+                var response = new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request };
+                if (RateLimitReset.HasValue && request.RequestUri.Host == "api.github.com")
+                {
+                    response.StatusCode = HttpStatusCode.Forbidden;
+                    response.Headers.Add("X-RateLimit-Remaining", "0");
+                    response.Headers.Add("X-RateLimit-Reset", RateLimitReset.Value.ToUnixTimeSeconds()
+                        .ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    response.Content = new StringContent("Rate limit exceeded");
+                }
+                else if (Denied)
+                {
+                    response.StatusCode = HttpStatusCode.Forbidden;
+                    response.Content = new StringContent("Forbidden");
+                }
+                else if (url == "https://api.github.com/repos/Git-568996/OpennessDesk/releases/latest")
+                {
+                    string json = "{\"tag_name\":\"" + Tag + "\",\"draft\":false,\"prerelease\":false," +
+                        "\"assets\":[{\"name\":\"OpennessDesk.exe\",\"state\":\"uploaded\",\"size\":" + bytes.Length +
+                        ",\"digest\":\"sha256:" + Hash + "\",\"browser_download_url\":\"" + Files + "OpennessDesk.exe\"}]}";
+                    response.Content = new StringContent(json, Encoding.UTF8, "application/json");
+                }
+                else if (url == Web + "latest")
+                {
+                    response.StatusCode = HttpStatusCode.Redirect;
+                    response.Headers.Location = new Uri(Web + "tag/" + (Stale ? "v65000.1.1" : Tag));
+                }
+                else if (url == Files + "SHA256SUMS")
+                    response.Content = new StringContent(Hash + "  OpennessDesk.exe\n" + new string('b', 64) + "  LICENSE\n", Encoding.ASCII);
+                else if (url == Files + "OpennessDesk.exe")
+                {
+                    if (request.Method == HttpMethod.Get) ++Downloads;
+                    response.Content = new ByteArrayContent(Corrupt ? new byte[bytes.Length] : bytes);
+                    response.Content.Headers.ContentLength = bytes.Length;
+                }
+                else throw new InvalidOperationException("Unexpected mock update request");
+                return Task.FromResult(response);
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                Closed = true;
+                base.Dispose(disposing);
+            }
+        }
+
+        private static void ExerciseUpdates()
+        {
+            var mock = new ReleaseFixtures();
+            var now = new DateTimeOffset(2026, 1, 1, 12, 0, 0, TimeSpan.Zero);
+            using (var form = new Form { ClientSize = new Size(740, 535), Font = Appearance.Body })
+            {
+                var tabs = new TabControl { Dock = DockStyle.Fill };
+                form.Controls.Add(tabs);
+                tabs.TabPages.Add("状态");
+                Updates.Add(tabs, new Updates.Source(mock, () => now));
+                Desktop.Mount(form);
+                tabs.SelectedIndex = 1;
+                Application.DoEvents();
+                var status = Find<Label>(form, "更新状态");
+                var info = Find<TextBox>(form, "更新详情");
+                var check = Button(form, "检查更新");
+                var download = Button(form, "下载并校验");
+                var install = Button(form, "安装并重启");
+                void RunAction(string text)
+                {
+                    Click(form, text);
+                    Wait(() => check.Enabled, "mock updater " + text);
+                }
+                void SwitchPages()
+                {
+                    tabs.SelectedIndex = 0;
+                    Application.DoEvents();
+                    tabs.SelectedIndex = 1;
+                    Application.DoEvents();
+                }
+                Check(mock.Requests == 0 && !install.Enabled && !download.Enabled && info.Text.Contains(Desktop.Home),
+                    "no requests on opening update page");
+                RunAction("检查更新");
+                Check(mock.Requests == 1 && download.Enabled && !install.Enabled && status.Text.Contains("发现新版") &&
+                    info.Text.ToLowerInvariant().Contains(mock.Hash), "update metadata shown");
+                RunAction("检查更新");
+                Check(mock.Requests == 1 && info.Text.Contains("缓存") && download.Enabled, "repeat check shows cached source");
+                string cached = info.Text;
+                SwitchPages();
+                Check(mock.Requests == 1 && info.Text == cached && !install.Enabled, "switching pages preserves cached offer");
+                Capture(form, "updates-cache");
+                RunAction("下载并校验");
+                Check(mock.Downloads == 1 && install.Enabled && !download.Enabled && status.Text.Contains("校验通过"),
+                    "verified download enables explicit install only");
+                SwitchPages();
+                Check(mock.Downloads == 1 && install.Enabled && !download.Enabled, "navigation preserves verified download");
+                RunAction("检查更新");
+                Check(download.Enabled && !install.Enabled, "new check discards previous verification");
+                mock.Stale = true;
+                RunAction("下载并校验");
+                Check(mock.Downloads == 1 && !install.Enabled && !download.Enabled && !info.Text.Contains("65000") &&
+                    !status.Text.Contains("校验通过"), "changed release invalidates old offer and payload");
+                mock.Stale = false;
+                mock.Denied = true;
+                int before = mock.Requests;
+                RunAction("检查更新");
+                Check(mock.Requests == before + 1 && status.Text.Contains("403") && !install.Enabled && !download.Enabled &&
+                    !info.Text.Contains("缓存"), "permission denial does not reuse invalidated cache");
+                mock.Denied = false;
+                RunAction("检查更新");
+                Check(download.Enabled && !install.Enabled && info.Text.Contains("65000"), "manual check recovers after failure");
+                now = now.AddDays(1);
+                var reset = now.AddMinutes(15).AddSeconds(31);
+                mock.RateLimitReset = reset;
+                RunAction("检查更新");
+                string localTime = reset.ToLocalTime().ToString("HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
+                string fallback = info.Text;
+                Check(fallback.Contains("限流") && fallback.Contains("备用") && fallback.Contains(localTime) &&
+                    download.Enabled && !install.Enabled, "rate limit shows local reset and verified fallback offer");
+                int afterFallback = mock.Requests;
+                SwitchPages();
+                Check(info.Text == fallback && mock.Requests == afterFallback && download.Enabled && !install.Enabled,
+                    "fallback details survive navigation without requests");
+                Capture(form, "updates-limit");
+                RunAction("检查更新");
+                Check(mock.Requests == afterFallback && info.Text.Contains("缓存") && info.Text.Contains("备用") &&
+                    info.Text.Contains("限流") && info.Text.Contains(localTime) && download.Enabled && !install.Enabled,
+                    "fallback cache retains source and rate limit details");
+                mock.Corrupt = true;
+                RunAction("下载并校验");
+                Check(!install.Enabled && !download.Enabled && status.Text.Contains("SHA-256") && !info.Text.Contains("65000"),
+                    "bad fallback bytes disable installation and clear the offer");
+                mock.Corrupt = false;
+                mock.Denied = true;
+                RunAction("检查更新");
+                Check(!install.Enabled && !download.Enabled && status.Text.Contains("限流") && status.Text.Contains(localTime) &&
+                    status.Text.Contains("备用") && status.Text.Contains("403"), "failed fallback retains recovery guidance");
+                mock.Denied = false;
+                RunAction("检查更新");
+                RunAction("下载并校验");
+                Check(install.Enabled && !download.Enabled && status.Text.Contains("校验通过") && info.Text.Contains("备用"),
+                    "recovered fallback allows verified manual install");
+            }
+            Check(mock.Closed, "closing update page disposes source");
+        }
+
         [STAThread]
         public static int Main(string[] args)
         {
@@ -403,6 +572,7 @@ namespace OpennessDesk
                 persisted.Modes["start"] = Mode.Ask;
                 persisted.Until = DateTime.UtcNow.AddMinutes(-5).Ticks;
                 Run(Policy.Decode(persisted.Encode()), Reopen);
+                ExerciseUpdates();
                 Check(!AppDomain.CurrentDomain.GetAssemblies().Any(x => x.GetName().Name.StartsWith("Siemens.")),
                     "No Siemens runtime loaded");
                 Console.WriteLine("UI " + checks + " checks, " + writes + " simulated saves. Fixtures " + folder.Name);

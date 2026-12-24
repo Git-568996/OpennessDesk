@@ -462,6 +462,7 @@ namespace OpennessDesk
             if (!root.Exists || (root.Attributes & FileAttributes.ReparsePoint) != 0 ||
                 root.EnumerateFileSystemInfos().Any()) throw new ArgumentException("Expected a new empty test directory");
             AppDomain.CurrentDomain.AssemblyResolve += Program.Resolve;
+            UpdateChecks();
             CheckPathsAndTrust(root);
             CheckPasswordBinding(root);
             CheckSessionSelection(root);

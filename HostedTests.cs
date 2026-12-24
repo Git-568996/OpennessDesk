@@ -158,6 +158,7 @@ namespace OpennessDesk
         public static int Main(string[] args)
         {
             UpdatesAndLogs();
+            UpdateChecks();
             Devices(args.Single());
             MultiplePlcs(args.Single());
             CheckBindings(args.Single());

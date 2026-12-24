@@ -12,7 +12,11 @@ OpennessDesk 把常用工程操作集中到一个固定的 EXE。你可以在中
 
 从 [GitHub Releases](https://github.com/Git-568996/OpennessDesk/releases/latest) 下载 `OpennessDesk.exe`、`LICENSE` 和 `SHA256SUMS`，使用 `Get-FileHash .\OpennessDesk.exe -Algorithm SHA256` 核对摘要。首次安装将 EXE 放在 `%LOCALAPPDATA%\OpennessDesk\OpennessDesk.exe`。工程功能需要本机的 TIA Portal V21、STEP 7 和 Openness。运行发布版不需要 Visual Studio。
 
-在“版本更新”页手动检查稳定版，点击“下载并校验”，再确认“安装并重启”。程序检查固定仓库、资产名、版本、文件大小和 GitHub 提供的 SHA-256，只安装更高版本。旧版会备份在安装目录。更新后需重新确认博图授权和工具权限，如需密码也须重新输入。旧的开发版没有更新入口，请先退出托盘再备份并替换 EXE。
+在“版本更新”页手动检查稳定版，点击“下载并校验”，再确认“安装并重启”。程序只安装更高版本，旧版会备份在安装目录。更新后需重新确认博图授权和工具权限，如需密码也须重新输入。旧的开发版没有更新入口，请先退出托盘再备份并替换 EXE。
+
+从 1.3.1 起，面板显示查询来源和本地时间。同一面板内成功结果最多缓存 5 分钟，切换页面不会请求网络。下载前仍会重新核对发布版本和摘要，文件大小和 SHA-256 必须匹配。
+
+GitHub 的[匿名 API 额度](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)由同一公网出口共享。限流时面板会提示原因和预计恢复时间，并暂停向该接口发请求。若没有有效的恢复时间，至少等待 1 分钟。限流、API 超时或服务暂时不可用时，程序会从同一仓库的最新正式发布页、`SHA256SUMS` 和文件响应头核对版本。若备用查询也失败，请按提示稍后再检查。普通 HTTP 403 表示访问被拒绝，请核对网络和代理设置。
 
 ## 构建与安装
 
@@ -35,7 +39,7 @@ $desk = Join-Path $env:LOCALAPPDATA 'OpennessDesk\OpennessDesk.exe'
 
 本地默认构建从源码编译全部内容。维护者变更工程组件时，请在已安装 V21 SDK 和 PLCSIM Advanced V8.0 x64 API 的电脑执行 `.\Build.ps1 -RefreshEngine -UiTests`，通过离线检查后，将组件源码、`eng/OpennessDesk.Engine.dll` 和 `eng/engine.sha256` 一同提交。DLL 仅含本项目的代码。清单可检测源码与缓存版本的意外不一致，不能代替对提交的审查。可在本机运行 `.\Build.ps1 -Hosted -UiTests` 复现托管机流程。
 
-`-UiTests` 另行编译独立的 WinForms 测试程序，在隐藏子窗口中操作实际控件。工程、PLC、授权、保存和连接回调均使用模拟数据。测试不启动安装版、不显示托盘图标、不使用安装版唤醒事件。每次运行在 `build\ui-*` 下新建测试目录并保存本机复核用截图，截图可能含本机路径，不随软件分发。
+`-UiTests` 另行编译独立的 WinForms 测试程序，在隐藏子窗口中操作实际控件。工程、PLC、授权、保存和连接回调均使用模拟数据。更新测试使用内存中的 HTTP 响应和模拟时钟，不联网、不执行安装。测试不启动安装版、不显示托盘图标、不使用安装版唤醒事件。每次运行在 `build\ui-*` 下新建测试目录并保存本机复核用截图，截图可能含本机路径，不随软件分发。
 
 [构建工作流](.github/workflows/build.yml) 在 Windows 上核对工程组件与源码摘要，编译桌面程序和 CLI，将工程组件嵌入 EXE，运行不依赖博图的测试及独立启动检查。发布时更新 `Version.cs`，待主分支检查通过后，在同一提交推送匹配的轻量标签（如 `v1.0.0`）。发布任务只上传核验过的 EXE、校验清单和许可文件。
 

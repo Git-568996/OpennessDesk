@@ -4,11 +4,8 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
-using System.Net;
-using System.Net.Http;
 using System.Reflection;
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -18,7 +15,7 @@ using static OpennessDesk.Appearance;
 
 namespace OpennessDesk
 {
-    internal static class Updates
+    internal static partial class Updates
     {
         private const string Repo = "Git-568996/OpennessDesk";
         private const string Latest = "https://api.github.com/repos/" + Repo + "/releases/latest";
@@ -41,7 +38,7 @@ namespace OpennessDesk
             internal readonly Version Version;
             internal readonly string Digest;
             internal readonly int Size;
-            internal string Url => "https://github.com/" + Repo + "/releases/download/v" + Version.ToString(3) + "/" + Asset;
+            internal string Url => AssetUrl(Version, Asset);
             internal Release(Version version, string digest, int size)
             {
                 Version = version;
@@ -55,6 +52,16 @@ namespace OpennessDesk
             if (!ok) throw new InvalidDataException(message);
         }
 
+        private static Version ParseTag(string tag)
+        {
+            if (!Regex.IsMatch(tag, @"\Av[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\z") ||
+                !Version.TryParse(tag.Substring(1) + ".0", out var version) ||
+                version.Major > 65534 || version.Minor > 65534 || version.Build > 65534 ||
+                tag != "v" + version.ToString(3))
+                throw new InvalidDataException("发布标签必须为 v主版本.次版本.修订号。");
+            return version;
+        }
+
         internal static Release Parse(string json)
         {
             object Value(Dictionary<string, object> obj, string key) =>
@@ -62,12 +69,7 @@ namespace OpennessDesk
             var serializer = new JavaScriptSerializer { MaxJsonLength = 1024 * 1024, RecursionLimit = 32 };
             var data = serializer.DeserializeObject(json) as Dictionary<string, object>;
             Require(false.Equals(Value(data, "draft")) && false.Equals(Value(data, "prerelease")), "仅支持已发布的稳定版。");
-            var tag = Value(data, "tag_name") as string ?? "";
-            if (!Regex.IsMatch(tag, @"\Av[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\z") ||
-                !Version.TryParse(tag.Substring(1) + ".0", out var version) ||
-                version.Major > 65534 || version.Minor > 65534 || version.Build > 65534 ||
-                tag != "v" + version.ToString(3))
-                throw new InvalidDataException("发布标签必须为 v主版本.次版本.修订号。");
+            var version = ParseTag(Value(data, "tag_name") as string ?? "");
             var assets = Value(data, "assets") as object[] ?? Array.Empty<object>();
             var matches = assets.OfType<Dictionary<string, object>>()
                 .Where(a => Asset.Equals(Value(a, "name"))).ToArray();
@@ -90,7 +92,8 @@ namespace OpennessDesk
             if (uri.Host != "release-assets.githubusercontent.com" && uri.Host != "objects.githubusercontent.com") return false;
             if (!Regex.IsMatch(uri.AbsolutePath, @"\A/github-production-release-asset/[0-9]+/[0-9a-fA-F-]{36}\z") ||
                 !Guid.TryParseExact(uri.Segments.Last(), "D", out var id) || id == Guid.Empty) return false;
-            return uri.OriginalString.StartsWith("https://" + uri.Host + uri.AbsolutePath, StringComparison.Ordinal);
+            string path = "https://" + uri.Host + uri.AbsolutePath;
+            return uri.OriginalString == path || uri.OriginalString.StartsWith(path + "?", StringComparison.Ordinal);
         }
 
         internal static void Verify(byte[] bytes, Release release)
@@ -101,58 +104,6 @@ namespace OpennessDesk
             using (var sha = SHA256.Create())
                 Require(BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "") == release.Digest,
                     "SHA-256 校验失败，已拒绝安装。");
-        }
-
-        private static async Task<byte[]> Fetch(Release asset, CancellationToken token)
-        {
-            int limit = asset?.Size ?? 1024 * 1024;
-            using (var handler = new HttpClientHandler {
-                AllowAutoRedirect = false, UseCookies = false, UseDefaultCredentials = false,
-                SslProtocols = System.Security.Authentication.SslProtocols.Tls12
-            })
-            using (var client = new HttpClient(handler))
-            {
-                client.DefaultRequestHeaders.UserAgent.ParseAdd("OpennessDesk/" + Current.ToString(3));
-                client.DefaultRequestHeaders.Accept.ParseAdd(asset == null ? "application/vnd.github+json" : "application/octet-stream");
-                client.DefaultRequestHeaders.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true };
-                var url = new Uri(asset?.Url ?? Latest);
-                for (int hop = 0; hop <= 1; hop++)
-                {
-                    using (var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false))
-                    {
-                        if (hop == 0 && asset != null && response.StatusCode == HttpStatusCode.Redirect)
-                        {
-                            url = response.Headers.Location;
-                            Require(ValidRedirect(url), "GitHub 发布文件重定向地址不受信任。");
-                            continue;
-                        }
-                        if (response.StatusCode == HttpStatusCode.NotFound)
-                            throw new InvalidDataException("暂未找到公开稳定版或对应发布文件。");
-                        Require(response.StatusCode == HttpStatusCode.OK, "GitHub 请求失败，HTTP " + (int)response.StatusCode + "。");
-                        Require(!(response.Content.Headers.ContentLength > limit), "发布内容超过允许大小。");
-                        using (token.Register(response.Dispose))
-                        using (var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
-                        using (var output = new MemoryStream())
-                        {
-                            var buffer = new byte[32768];
-                            int n;
-                            while ((n = await stream.ReadAsync(buffer, 0, buffer.Length, token).ConfigureAwait(false)) > 0)
-                            {
-                                Require(output.Length + n <= limit, "下载超过预期大小。");
-                                output.Write(buffer, 0, n);
-                            }
-                            return output.ToArray();
-                        }
-                    }
-                }
-            }
-            throw new InvalidDataException("禁止多次重定向。");
-        }
-
-        private static async Task<Release> Check(CancellationToken token)
-        {
-            byte[] data = await Fetch(null, token).ConfigureAwait(false);
-            return Parse(new UTF8Encoding(false, true).GetString(data));
         }
 
         private static void CheckFile(string file, Release release)
@@ -247,8 +198,9 @@ namespace OpennessDesk
             }
         }
 
-        internal static void Add(TabControl tabs)
+        internal static void Add(TabControl tabs, Source server = null)
         {
+            var releases = server ?? new Source();
             var accent = Accent;
             var warning = Warning;
             var page = new TabPage("版本更新") { BackColor = Canvas, ForeColor = Ink, AutoScroll = true };
@@ -264,7 +216,7 @@ namespace OpennessDesk
             }
             var title = Note("OpennessDesk    ·    当前版本 v" + Current.ToString(3), Ink);
             title.Font = new Font(Body.FontFamily, 12, FontStyle.Bold);
-            Note("手动检查 GitHub 稳定版    ·    " + Repo + "    ·    仅在点击时联网", Muted);
+            Note("GitHub 稳定版    ·    " + Repo + "    ·    手动检查，结果最多缓存 5 分钟", Muted);
             var controls = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0, 10, 0, 12) };
             layout.Controls.Add(controls);
             Button AddButton(string caption, bool enabled)
@@ -279,24 +231,32 @@ namespace OpennessDesk
             var download = AddButton("下载并校验", false);
             var apply = AddButton("安装并重启", false);
             var cancel = AddButton("取消", false);
-            var status = Note("尚未检查。工具只接受带有 GitHub SHA-256 摘要的新版发布文件。", accent);
+            var status = Note("尚未检查。下载前会复核版本，并用 GitHub 摘要或发布清单校验文件。", accent);
+            status.AccessibleName = "更新状态";
+            string initial = "发布文件    " + Asset + "\r\n安装目录    " + Desktop.Home;
             var info = new TextBox {
-                Dock = DockStyle.Top, Multiline = true, ReadOnly = true, WordWrap = true, Height = 74,
+                AccessibleName = "更新详情", Multiline = true, ReadOnly = true, WordWrap = true, Height = 7 * Body.Height,
                 ForeColor = Ink, ScrollBars = ScrollBars.Vertical,
-                Text = "发布文件    " + Asset + "\r\n安装目录    " + Desktop.Home
+                Text = initial
             };
             var infoFrame = Inset(info);
             infoFrame.Margin = new Padding(0, 8, 0, 14);
             layout.Controls.Add(infoFrame);
             layout.Controls.Add(Notice("安装后程序将重启。新版需重新核对博图允许列表和应用权限。更新不会自动授予任何权限。"));
             Note("旧程序将备份到安装目录。需要回退时请退出所有实例，将相应版本的 .bak 文件恢复为 OpennessDesk.exe。", Muted);
+            layout.SizeChanged += (s, e) => {
+                int width = layout.ClientSize.Width - layout.Padding.Horizontal;
+                if (width > 0)
+                    foreach (var label in layout.Controls.OfType<Label>())
+                        label.MaximumSize = new Size(width, 0);
+            };
 
             Release offered = null;
             byte[] verified = null;
             CancellationTokenSource pending = null;
             async Task Run(bool fetchAsset)
             {
-                if (pending != null) return;
+                if (pending != null || (fetchAsset && offered == null)) return;
                 var source = new CancellationTokenSource(TimeSpan.FromSeconds(60));
                 pending = source;
                 cancel.Enabled = true;
@@ -304,25 +264,26 @@ namespace OpennessDesk
                 status.ForeColor = accent;
                 status.Text = fetchAsset ? "正在复核版本并下载发布文件…" : "正在检查 GitHub 稳定版…";
                 verified = null;
-                if (!fetchAsset) { offered = null; info.Clear(); }
+                if (!fetchAsset) { offered = null; info.Text = initial; }
                 try
                 {
-                    var latest = await Check(source.Token);
-                    source.Token.ThrowIfCancellationRequested();
                     if (fetchAsset)
                     {
-                        Require(offered != null && latest.Version == offered.Version && latest.Size == offered.Size &&
-                            latest.Digest == offered.Digest, "发布信息已改变，请重新检查。");
-                        byte[] data = await Fetch(latest, source.Token);
+                        byte[] data = await releases.Download(offered, source.Token);
                         source.Token.ThrowIfCancellationRequested();
-                        Verify(data, latest);
                         verified = data;
-                        status.Text = "SHA-256 校验通过。点击安装后将再次核实文件与版本。";
+                        status.Text = "已复核版本，SHA-256 校验通过。点击安装后将再次核实文件与版本。";
                     }
                     else
                     {
+                        var result = await releases.Check(source.Token);
+                        source.Token.ThrowIfCancellationRequested();
+                        var latest = result.Release;
                         offered = latest;
-                        info.Text = $"最新稳定版    v{latest.Version.ToString(3)}    ·    {latest.Size:N0} 字节\r\nSHA-256    {latest.Digest}\r\n安装目录    {Paths.Home}";
+                        info.Text = result.Detail + $"\r\n最新稳定版    v{latest.Version.ToString(3)}" +
+                            $"    ·    {latest.Size:N0} 字节\r\nSHA-256    {latest.Digest}" +
+                            "\r\n安装目录    " + Desktop.Home;
+                        info.Select(0, 0);
                         status.Text = latest.Version > Current ? "发现新版，可下载并校验。" :
                             latest.Version == Current ? "已是最新稳定版。" : "当前版本较新，不允许降级。";
                     }
@@ -330,9 +291,12 @@ namespace OpennessDesk
                 catch (Exception ex)
                 {
                     if (page.IsDisposed) return;
+                    offered = null;
+                    verified = null;
+                    info.Text = initial;
                     status.ForeColor = warning;
-                    status.Text = source.IsCancellationRequested ? "已取消或请求超时，未安装更新。" :
-                        ex is InvalidDataException ? ex.Message : "未能完成请求，请检查网络和发布信息后重试。";
+                    status.Text = source.IsCancellationRequested ? "已取消或请求超时，未安装更新。请重新检查更新。" :
+                        ex is InvalidDataException ? ex.Message : "未能完成请求，请核对网络后重新检查更新。";
                 }
                 finally
                 {
@@ -350,7 +314,10 @@ namespace OpennessDesk
             check.Click += async (s, e) => await Run(false);
             download.Click += async (s, e) => await Run(true);
             cancel.Click += (s, e) => pending?.Cancel();
-            page.Disposed += (s, e) => pending?.Cancel();
+            page.Disposed += (s, e) => {
+                pending?.Cancel();
+                releases.Dispose();
+            };
             apply.Click += (s, e) => {
                 try
                 {
