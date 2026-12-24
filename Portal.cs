@@ -66,13 +66,39 @@ namespace OpennessDesk
                 throw new InvalidOperationException("工程有未保存的修改。" + ProjectTrace.Review);
         }
 
+        private static IEnumerable<(string Kind, int Number, string Name, bool Consistent)> Structure(
+            IEnumerable<PlcBlock> blocks, IEnumerable<PlcType> types)
+        {
+            foreach (var block in blocks)
+                yield return (block.GetType().Name, block.Number, block.Name, block.IsConsistent);
+            foreach (var type in types)
+                yield return ("UDT", 0, type.Name, type.IsConsistent);
+        }
+
+        private string StructureId() => ImportRun.StructureId(Structure(Blocks(sw.BlockGroup), Types(sw.TypeGroup)));
+
         private void Status()
         {
-            var blocks = Blocks(sw.BlockGroup).ToArray();
             Console.WriteLine($"{sw.Name}   {cpu.TypeIdentifier}   TIA={online.State}   Modified={project.IsModified}");
-            Console.WriteLine($"Blocks={blocks.Length}   Types={Types(sw.TypeGroup).Count()}");
-            foreach (var b in blocks.Where(x => !x.IsConsistent)) Console.WriteLine("Inconsistent " + b.Name);
+            var blocks = Blocks(sw.BlockGroup).ToArray();
+            var types = Types(sw.TypeGroup).ToArray();
+            Console.WriteLine($"Blocks={blocks.Length}   Types={types.Length}");
+            try
+            {
+                var rows = Structure(blocks, types).ToArray();
+                foreach (var row in rows.Where(x => !x.Consistent))
+                    Console.WriteLine("Inconsistent " + (row.Kind == "UDT" ? "UDT " : "") + row.Name);
+                Console.WriteLine("StructureSHA256=" + ImportRun.StructureId(rows) +
+                    "  仅核对块类别、编号、块和类型名称及一致性，不代表内容相同。");
+            }
+            catch
+            {
+                Console.Error.WriteLine("StructureSHA256=Unknown  无法读取完整的对象状态。");
+                throw;
+            }
             Field.ListInterfaces(cpu);
+            Offline();
+            Console.WriteLine("StatusEnd Modified=" + project.IsModified);
         }
 
         private FileInfo Archive(DirectoryInfo folder, string name, out string digest, ProjectTrace trace = null)
@@ -110,33 +136,84 @@ namespace OpennessDesk
                 throw new InvalidOperationException("PLC 有不一致的块或类型。");
         }
 
-        private string Compile(string stage, string audit = null)
+        private void CheckResult(CompilerResult result, string stage, string audit)
         {
-            Offline();
-            var result = sw.GetService<ICompilable>().Compile();
             string summary = $"{stage}  {sw.Name} {result.State}  errors={result.ErrorCount}  warnings={result.WarningCount}";
             Console.WriteLine(summary);
             if (audit != null) Paths.Log(audit, "copy " + summary);
             Messages(result.Messages);
             if (result.State == CompilerResultState.Error || result.ErrorCount != 0 || result.WarningCount != 0)
                 throw new InvalidOperationException("编译出现错误或警告，未继续保存。");
+        }
+
+        private string Compile(string stage, string audit = null)
+        {
+            Offline();
+            CheckResult(sw.GetService<ICompilable>().Compile(), stage, audit);
             Consistent();
             return string.Join("\n", Blocks(sw.BlockGroup).Select(b => $"{b.GetType().Name} {b.Number} {b.Name}")
                 .Concat(Types(sw.TypeGroup).Select(t => "UDT " + t.Name)).OrderBy(n => n, StringComparer.Ordinal));
         }
 
-        private void Import(Imports inputs, ExclusiveAccess access, DirectoryInfo folder, Action check)
+        private ICompilable TypeCompiler() => sw.TypeGroup.GetService<ICompilable>() ??
+            throw new InvalidOperationException("当前 PLC 不提供类型组编译服务，已停止。");
+
+        private string ImportAndCompile(Request req, Imports inputs, ExclusiveAccess access, DirectoryInfo folder,
+            Action check, TrialCopy copy, string expected, Action afterSave = null)
         {
-            if (inputs == null) return;
-            check();
-            Offline();
-            using (var transaction = access.Transaction(project, "OpennessDesk import"))
+            bool original = copy == null;
+            string scope = original ? "ORIGINAL" : "COPY";
+            string audit = req.TrialDownload ? "trial-download" : null;
+            void Guard()
             {
-                inputs.Apply(sw, folder.CreateSubdirectory("inputs"));
                 check();
+                copy?.RequirePath(project.Path);
                 Offline();
-                if (!transaction.CanCommit) throw new InvalidOperationException("博图事务不能提交。");
-                transaction.CommitOnDispose();
+            }
+            var run = new ImportRun(!original, () => { Guard(); return project.IsModified; }, line => {
+                Paths.Log(req.Command, line);
+                Console.WriteLine(line);
+            });
+            try
+            {
+                Guard();
+                if (original) Offline(true);
+                run.Mark("BeforeImport", req.Command == "apply" ? " StructureSHA256=" + StructureId() : "");
+                if (inputs != null)
+                {
+                    if (inputs.TypeCount > 0) TypeCompiler();
+                    var staging = folder.CreateSubdirectory("inputs");
+                    run.Import(inputs, Guard, part => {
+                            // The first write still requires a clean project. The second
+                            // transaction follows our own type changes under the same lock.
+                            if (original && (inputs.TypeCount == 0 || part == "Types")) Offline(true);
+                            return access.Transaction(project, "OpennessDesk import " + part);
+                        },
+                        (start, end) => inputs.Apply(sw, staging, start, end, run),
+                        transaction => transaction.CanCommit, transaction => transaction.CommitOnDispose(), () => {
+                            CheckResult(TypeCompiler().Compile(), scope + "_TYPES", audit);
+                            if (Types(sw.TypeGroup).Any(t => !t.IsConsistent))
+                                throw new InvalidOperationException("编译后仍有不一致的 PLC 类型，已停止后续导入。");
+                        });
+                }
+                string actual = run.Finish(Guard, () => {
+                        if (original && inputs == null) Offline(true);
+                        return Compile(scope, audit);
+                    }, expected,
+                    () => project.Save(), () => Offline(true));
+                RecordSave();
+                if (afterSave != null)
+                {
+                    run.Stage = "FinalArchive";
+                    afterSave();
+                }
+                return actual;
+            }
+            catch (Exception ex)
+            {
+                string Review() { Guard(); return StructureId(); }
+                run.Failed(ex, req.Command == "apply" ? (Func<string>)Review : null);
+                throw;
             }
         }
 
@@ -146,6 +223,11 @@ namespace OpennessDesk
             Offline();
             project.Save();
             Offline(true);
+            RecordSave();
+        }
+
+        private void RecordSave()
+        {
             Console.WriteLine("SAVED " + project.Path.FullName);
             Paths.Log("saved", project.Path.FullName);
         }
@@ -156,7 +238,7 @@ namespace OpennessDesk
                 throw new InvalidOperationException("仿真下载要求工程启用“编译块时支持仿真”，请在博图中核对并重新编译。");
         }
 
-        private static string Trial(Policy policy, FileInfo archive, string digest, DirectoryInfo folder, Imports inputs,
+        private static string Trial(Request req, Policy policy, FileInfo archive, string digest, DirectoryInfo folder, Imports inputs,
             Action check, Action<Portal, TrialCopy> download = null)
         {
             check();
@@ -184,10 +266,7 @@ namespace OpennessDesk
                         trial.RequirePath(p.Path);
                         var copy = new Portal(p, policy);
                         if (download != null) copy.CheckSimulation();
-                        copy.Import(inputs, access, folder, check);
-                        expected = copy.Compile("COPY", audit);
-                        trial.RequirePath(p.Path);
-                        copy.Save(check);
+                        expected = copy.ImportAndCompile(req, inputs, access, folder, check, trial, null);
                     }
                 }
                 finally { p.Close(); }
@@ -234,10 +313,15 @@ namespace OpennessDesk
         private void Run(Request req, Policy policy, Imports inputs, ExclusiveAccess access, Action check,
             Action<string> authorize, ProjectTrace trace)
         {
-            void OriginalReady()
+            void CheckOriginal()
             {
+                check();
                 if (!Paths.Same(project.Path.FullName, policy.Project)) throw new IOException("原工程路径变化。");
                 Paths.RejectLink(policy.Project);
+            }
+            void OriginalReady()
+            {
+                CheckOriginal();
                 Offline(true);
             }
 
@@ -284,7 +368,7 @@ namespace OpennessDesk
                     check();
                     var endpoint = Softbus.Verify(policy, Softbus.List());
                     var trialFolder = Paths.NewFolder(folder.FullName, "trial");
-                    Trial(policy, before, digest, trialFolder, inputs, check,
+                    Trial(req, policy, before, digest, trialFolder, inputs, check,
                         (copy, trial) => {
                             void Ready()
                             {
@@ -315,7 +399,7 @@ namespace OpennessDesk
             string expected = null;
             if (req.Includes("trial"))
             {
-                expected = Trial(policy, before, digest, Paths.NewFolder(folder.FullName, "trial"), inputs, check);
+                expected = Trial(req, policy, before, digest, Paths.NewFolder(folder.FullName, "trial"), inputs, check);
                 Offline(true);
                 if (req.Command == "trial") return;
             }
@@ -324,20 +408,17 @@ namespace OpennessDesk
             Offline(true);
             try
             {
-                Import(inputs, access, folder, check);
-                string actual = Compile("ORIGINAL");
-                if (expected != null && expected != actual)
-                    throw new InvalidOperationException("原工程的块和类型与副本清单不符。");
-                Save(check);
+                ImportAndCompile(req, inputs, access, folder, CheckOriginal, null, expected, () => {
+                    CheckOriginal();
+                    var final = Archive(folder, "Final", out _);
+                    Console.WriteLine("Original saved, final archive: " + final.FullName);
+                });
             }
             catch
             {
-                Console.Error.WriteLine("请检查博图是否有未保存改动。未自动回滚。写入前归档 " + before.FullName);
+                ImportRun.Warn("请检查事务和保存阶段。工具未自动还原归档。写入前归档 " + before.FullName);
                 throw;
             }
-            check();
-            var final = Archive(folder, "Final", out _);
-            Console.WriteLine("Original saved, final archive: " + final.FullName);
         }
 
         // A TiaPortalProcess is a diagnostic snapshot. Its Dispose closes the whole TIA

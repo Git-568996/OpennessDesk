@@ -6,7 +6,7 @@ namespace OpennessDesk
     // IsModified is a snapshot, not an edit history. Only report the observed interval.
     internal sealed class ProjectTrace
     {
-        internal const string Review = "请在博图中核对未保存的修改，确认后由操作者手动保存，再用 status 复核。工具不会保存或丢弃这些修改。";
+        internal const string Review = "请在博图中核对修改来源和范围，由操作者决定是否手动保存，再用 status 复核。请勿为解除拦截直接保存。工具不会保存或丢弃这些修改。";
         private readonly bool copy;
         private readonly Func<bool> modified;
         private readonly Action<string> write;

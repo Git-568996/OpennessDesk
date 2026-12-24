@@ -437,7 +437,7 @@ namespace OpennessDesk
         internal readonly string Command, PlcName;
         internal readonly Operation[] Required;
         internal readonly string[] Sources;
-        internal readonly bool Field, Download;
+        internal readonly bool Field, Download, CompileTypes;
         private readonly NetworkCard selectedCard;
         internal bool Discovery => Command == "adapters" || Command == "search";
         internal bool TrialDownload => Command == "trial-download";
@@ -472,6 +472,10 @@ namespace OpennessDesk
             Sources = new string[0];
             if (Command == "trial" || Command == "apply")
             {
+                CompileTypes = rest.FirstOrDefault() == "--compile-types";
+                if (CompileTypes) rest = rest.Skip(1).ToArray();
+                if (rest.Any(s => s.StartsWith("--", StringComparison.Ordinal)) || (CompileTypes && rest.Length == 0))
+                    throw new ArgumentException("仅可在输入清单前指定一次 --compile-types，且须提供类型和后续输入。");
                 if (Command == "apply" && rest.Length == 0) throw new ArgumentException("写回必须指定输入文件。");
                 Sources = rest;
             }
@@ -529,7 +533,9 @@ namespace OpennessDesk
                 throw new UnauthorizedAccessException("副本仿真下载仅限已完整绑定的本机 Softbus 实例。");
             if (VerifyTarget && (policy.Project.Length == 0 || !policy.HasTarget))
                 throw new UnauthorizedAccessException("请先为 " + policy.PlcName + " 绑定网络目标或 Softbus 实例。");
-            bool confirm = false;
+            // Permission for the original single transaction does not imply acceptance
+            // of an earlier commit that can survive failure of a subsequent import.
+            bool confirm = Command == "apply" && CompileTypes;
             foreach (var action in Required)
             {
                 var mode = policy.Effective(action, now);

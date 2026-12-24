@@ -70,12 +70,14 @@ namespace OpennessDesk
             b.AppendLine("用 inspect 预检本次输入，不连接博图。路径相对于已保存的源文件根目录。输入用 kind:相对路径[:已有组名]，支持 scl、udt、block、type、tags，UA 接口用 ua:相对路径.xml:接口名。示例仅检查文件。");
             b.AppendLine("& \"" + exe + "\" inspect scl:examples/Echo.scl");
             b.AppendLine("trial 可不带输入或带相同格式的清单，只对归档副本导入和复编。compile 编译并保存原工程。apply 必须有清单，会自动先试编副本，再写回原工程。按依赖顺序列出文件，检查名称和哈希。");
+            b.AppendLine("如需先编译 UDT，请先说明风险。经明确同意后可在 inspect、trial、apply 的输入清单前加 --compile-types，先列全部 udt/type，再列其他输入。类型单独提交事务并编译，中途不保存。分段 apply 即使为 Allow 也要本人确认，后段失败可能留下部分修改。禁止自动切换或重试。");
             b.AppendLine("trial、compile 和下载依赖 archive，apply 同时依赖 trial、compile 和 archive。probe 和下载要求打开已保存的正确工程并保持离线。真实 PLC 和 TCP/IP 仿真通过已绑定的网卡核对 IP 和 MAC。Softbus 仅通过本机 PLCSIM 核对实例、订货号、接口和 IP。仿真目标不可用时停止，不得切换到真实设备。");
             b.AppendLine("只有我明确要求下载时才可执行相应动作。download-changes 为软件增量，download-software 为全部软件，download-all 为硬件及软件。每次提交下载前都会自动核对目标，无需预先运行 search 或 probe。核对失败时不会提交下载。");
             b.AppendLine("trial-download --plc <名称> [--stop] [--start] [输入...] 仅用于已绑定的本机 Softbus。工具从本次归档还原新副本，按 trial 的输入清单导入，编译并重开复编通过后只下载副本的全部软件。不接受已有工程或副本路径，不得改用原工程下载或改绑目标。");
             b.AppendLine("trial-download 默认禁止，另需 trial、archive、download-software 及所选启停权限。完整软件下载和启停权限也适用于同一列表中已绑定的真实设备。");
             b.AppendLine("--stop 和 --start 仅是下载参数，须在任务范围内分别获准。没有独立启停命令，不使用 Web API。不要自动扩大下载范围，不自动处理清空数据、未知证书等额外要求。");
-            b.AppendLine("原工程出现 Modified=True 时停止后续操作，报告首次观察到变化的阶段，请操作者在博图中检查并自行决定如何处理。不得代为保存或丢弃改动，不自动重试。");
+            b.AppendLine("导入事务提交后到最终保存前可能暂时出现 Modified=True。原工程在操作前、失败后或结束时出现 Modified=True 请停止后续操作，报告阶段、CommittedParts 和 Save，由操作者在博图中核对。不得代为保存或丢弃改动，不自动重试。");
+            b.AppendLine("在获准的范围内可用 status 核对同一会话及不一致的块和 UDT。StructureSHA256 仅是结构摘要，不能证明内容未变或已回滚。");
             b.AppendLine("报告退出码、归档、副本及导出路径、编译错误和警告。分别报告下载结果、启停回调选择和 CPUActual 状态快照。若实际状态未核实，请明确说明，不能从回调推断 CPU 已启停。结果不确定时停止，等待人工核实。");
             return b.ToString();
         }

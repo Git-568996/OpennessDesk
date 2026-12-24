@@ -68,9 +68,14 @@ namespace OpennessDesk
 
         private readonly List<Item> items = new List<Item>();
         private Imports() { }
-        internal string Summary => string.Join(Environment.NewLine, items.Select(i => i.Description));
+        internal int Count => items.Count;
+        internal int TypeCount { get; private set; }
+        internal string Summary => (TypeCount == 0 ? "" :
+            $"--compile-types  前 {TypeCount} 项类型单独提交事务，编译 PLC 类型组后再导入其余 {Count - TypeCount} 项。\r\n" +
+            "中间不保存。写回原工程时，后续失败可能留下已提交的类型修改，无法整批回滚。\r\n") +
+            string.Join(Environment.NewLine, items.Select(i => i.Description));
 
-        internal static Imports Load(string[] specs, DirectoryInfo sourceRoot)
+        internal static Imports Load(string[] specs, DirectoryInfo sourceRoot, bool compileTypes = false)
         {
             var batch = new Imports();
             var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -96,6 +101,13 @@ namespace OpennessDesk
                     item.Description = $"{item.Kind} {input.RelativePath} → {item.Name}（{target}）\r\n" +
                         "SHA-256 " + BitConverter.ToString(sha.ComputeHash(raw)).Replace("-", "");
                 batch.items.Add(item);
+            }
+            if (compileTypes)
+            {
+                batch.TypeCount = batch.items.TakeWhile(i => i.Category == "type").Count();
+                if (batch.TypeCount == 0 || batch.TypeCount == batch.Count ||
+                    batch.items.Skip(batch.TypeCount).Any(i => i.Category == "type"))
+                    throw new ArgumentException("--compile-types 要求先列全部 udt/type，再列至少一项其他输入。工具不会自动重排清单。");
             }
             return batch;
         }
@@ -159,14 +171,15 @@ namespace OpennessDesk
             throw new InvalidDataException("XML 对象与指定类型不符。");
         }
 
-        internal void Apply(PlcSoftware sw, DirectoryInfo staging)
+        internal void Apply(PlcSoftware sw, DirectoryInfo staging, int start, int end, ImportRun run)
         {
             RejectLink(staging.FullName);
             var before = BlockIdentities(sw.BlockGroup);
-            int index = 0;
-            foreach (var item in items)
+            for (int index = start; index < end; index++)
             {
-                var file = new FileInfo(Path.Combine(staging.FullName, (++index).ToString("D3") + item.Extension));
+                var item = items[index];
+                run.Item(index + 1, Count, item.Kind, item.Name);
+                var file = new FileInfo(Path.Combine(staging.FullName, (index + 1).ToString("D3") + item.Extension));
                 using (var output = file.Open(FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     output.Write(item.Content, 0, item.Content.Length);
                 // Keep a read lease through TIA's import. A write handle would block its read-only open.
@@ -175,13 +188,14 @@ namespace OpennessDesk
                 {
                     if (!File.ReadAllBytes(file.FullName).SequenceEqual(item.Content))
                         throw new IOException("暂存输入发生变化 " + item.Name);
-                    Console.WriteLine("IMPORT " + item.Kind + " " + item.Name);
+                    Console.WriteLine($"IMPORT {item.Kind} {item.Name}  Item={index + 1}/{Count}");
                     if (Import(sw, item, file) != item.Name)
                         throw new InvalidOperationException("导入对象名不符 " + item.Name);
                 }
             }
             // Openness proxies reflect live changes. Compare captured values, including blocks
             // not listed in the request, so a colliding XML number cannot displace another block.
+            run.Stage = "BlockIdentities";
             var after = BlockIdentities(sw.BlockGroup);
             foreach (var original in before)
                 if (!after.TryGetValue(original.Key, out var identity) || identity != original.Value)
@@ -250,15 +264,25 @@ namespace OpennessDesk
             }
             var src = sw.ExternalSourceGroup.ExternalSources.CreateFromFile(
                 "Import_" + Guid.NewGuid().ToString("N") + file.Extension, file.FullName);
+            bool generatedOk = false;
             try
             {
                 var result = destination is PlcBlockUserGroup bg ? src.GenerateBlocksFromSource(bg, GenerateBlockOption.None)
                     : destination is PlcTypeUserGroup tg ? src.GenerateBlocksFromSource(tg, GenerateBlockOption.None)
                     : src.GenerateBlocksFromSource(GenerateBlockOption.None);
                 var generated = result.Single();
-                return item.Kind == "udt" ? ((PlcType)generated).Name : ((PlcBlock)generated).Name;
+                string name = item.Kind == "udt" ? ((PlcType)generated).Name : ((PlcBlock)generated).Name;
+                generatedOk = true;
+                return name;
             }
-            finally { src.Delete(); }
+            finally
+            {
+                try { src.Delete(); }
+                catch (Exception cleanup) when (!generatedOk)
+                {
+                    ImportRun.Warn("外部源清理也失败，请检查事务结果。" + cleanup.GetType().Name);
+                }
+            }
         }
     }
 }

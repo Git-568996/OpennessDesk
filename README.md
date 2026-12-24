@@ -144,6 +144,20 @@ $inputs = @('udt:Types/Example.udt', 'scl:Blocks/Example.scl')
 
 示例文件名需换成自己的文件。先检查 `inspect` 列出的对象和摘要，再检查 `trial` 的编译结果。确认要修改原工程后，才使用 `apply` 和同一组输入。副本试编不能证明现场行为安全。
 
+### 引用的 UDT 需要先编译
+
+默认按清单顺序在一个事务内导入，退出事务后编译整个 PLC 软件。更新嵌套类型和使用者时，若生成块需要先编译类型，可在明确同意分段后，将全部 `udt`、`type` 按依赖顺序放在最前面，后面再放至少一项其他输入。工具不会自动重排、拆分或重试。
+
+```powershell
+$inputs = @('udt:Types/Pair.udt', 'udt:Types/Envelope.udt', 'scl:Blocks/Read.scl')
+& $desk inspect --compile-types @inputs
+& $desk trial --plc Lab --compile-types @inputs
+```
+
+明确授权写回时可用 `apply --plc Lab --compile-types` 加同一清单。此模式先提交类型事务，编译 PLC 类型组，再用第二个事务导入其余项目。中间不保存。即使全部依赖为 Allow，分段写回仍需本人逐次确认。**后段失败可能在原工程中留下第一段已提交的修改。** 不要直接按 Ctrl+S 解除拦截。请核对 `scope=Original` 的阶段、`CommittedParts`、`Save`、`Modified` 和写入前归档。
+
+获准的 `status` 可在工程未保存时读取状态、不一致的块与 UDT 及 `StructureSHA256`。对照时核实原窗口、PID、工程和 PLC，重开磁盘工程无法还原先前的内存状态。结构摘要相同仍可能有内容差异。普通导出继续要求已保存且离线。详见[导入失败诊断与隔离验证](docs/apply-import.md)。
+
 ## 查找设备和配置目标
 
 在“项目设置”中读取工程 PLC，打开“现场 PLC”页，点击对应行的“指定地址”，选择绑定方式。这里的操作不会更改默认 PLC。

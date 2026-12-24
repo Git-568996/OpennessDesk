@@ -263,7 +263,7 @@ namespace OpennessDesk
             if (req.PlcName != null) p = p.ForPlc(req.PlcName);
             bool ask = req.NeedsConfirmation(p, DateTime.UtcNow.Ticks);
             p.RequireProject();
-            var inputs = req.Sources.Length == 0 ? null : Imports.Load(req.Sources, p.Sources());
+            var inputs = req.Sources.Length == 0 ? null : Imports.Load(req.Sources, p.Sources(), req.CompileTypes);
             string verification = p.Kind == BindingKind.Softbus
                 ? "仅通过本机 PLCSIM 核对 Softbus 实例、CPU 订货号、接口和 IP。"
                 : "通过指定网卡核对目标 IP 和 MAC。";
@@ -328,6 +328,8 @@ namespace OpennessDesk
                     Console.WriteLine("trial-download --plc <名称> [--stop] [--start] [输入...]  仅限本机 Softbus，另需 trial 和 download-software。");
                     Console.WriteLine("所有下载均需工程归档权限，提交前自动核对目标，无需预先执行 search 或 probe。");
                     Console.WriteLine("permissions 可检查源文件根目录。导入前可用 inspect <输入...> 只读预检，不连接博图。");
+                    Console.WriteLine("inspect、trial、apply 可在清单前加 --compile-types，先列全部 udt/type，再列其他输入。");
+                    Console.WriteLine("分两次事务导入，中间仅编译类型组，不保存。apply 此模式每次确认，后段失败可能留有已提交的类型修改。");
                     Console.WriteLine(Guide.AskOrder);
                     Console.WriteLine("输入  类型:相对路径[:组名]   支持 scl、udt、block、type、tags 或 ua:相对路径.xml:接口名。");
                     return 0;
@@ -351,7 +353,8 @@ namespace OpennessDesk
                 if (cmd == "inspect" && args.Length > 1)
                 {
                     Paths.CheckInstalled();
-                    Console.WriteLine(Imports.Load(args.Skip(1).ToArray(), Policy.Read().Sources()).Summary);
+                    bool types = args[1] == "--compile-types";
+                    Console.WriteLine(Imports.Load(args.Skip(types ? 2 : 1).ToArray(), Policy.Read().Sources(), types).Summary);
                     return 0;
                 }
                 if (cmd == "permissions" && args.Length == 1)
@@ -373,6 +376,7 @@ namespace OpennessDesk
                     }
                     foreach (var op in Policy.Actions)
                         Console.WriteLine("{0,-21} {1,-6}  {2}", op.Key, p.Effective(op, DateTime.UtcNow.Ticks), op.Title);
+                    Console.WriteLine("apply --compile-types 涉及两次导入事务，须满足全部依赖权限，且每次由本人确认。");
                     if (p.Until != 0) Console.WriteLine("Field expiry " + new DateTime(p.Until, DateTimeKind.Utc).ToLocalTime().ToString("s"));
                     return 0;
                 }
