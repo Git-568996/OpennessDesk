@@ -20,7 +20,7 @@ GitHub 的[匿名 API 额度](https://docs.github.com/en/rest/using-the-rest-api
 
 ### 升级后保留哪些设置
 
-以下说明适用于采用拆分存储的构建。首次打开设置面板（包括更新后自动重启进入面板）时，程序会在原 Windows 账户下自动迁移能解密的旧配置。安装目录为 `%LOCALAPPDATA%\OpennessDesk`。
+从 1.3.2 起，工程配置、密码和权限分开保存。首次打开设置面板（包括更新后自动重启进入面板）时，程序会在原 Windows 账户下自动迁移能解密的旧配置。安装目录为 `%LOCALAPPDATA%\OpennessDesk`。
 
 | 文件 | 内容和升级行为 |
 | --- | --- |
