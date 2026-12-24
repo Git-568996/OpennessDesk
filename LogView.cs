@@ -49,6 +49,8 @@ namespace OpennessDesk
             switch (detail.Split(new[] { ' ' }, 2)[0].ToLowerInvariant())
             {
                 case "requested": result = "已请求"; break;
+                case "ask=opening": result = "准备确认"; break;
+                case "ask=shown": result = "等待确认"; break;
                 case "confirmed": result = "人工确认"; break;
                 case "allowed": result = "直接授权"; break;
                 case "refused":

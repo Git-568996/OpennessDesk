@@ -9,22 +9,27 @@ namespace OpennessDesk
 {
     internal static class Guide
     {
-        internal static string Text()
+        internal const string AskOrder = "遇到 Ask（每次确认），仅在明确交办的范围内，经宿主许可后先启动对应命令，" +
+            "再由操作者在 OpennessDesk 中确认。启动前不要等待工具弹窗。";
+
+        internal static string Text() => Text(() => Policy.Read(), Paths.Installed);
+
+        internal static string Text(Func<Policy> readPolicy, string exe)
         {
             var now = DateTime.UtcNow;
             var b = new StringBuilder();
             b.AppendLine("请在本机使用 OpennessDesk.exe 维护已绑定的 PLC 工程，严格使用 Siemens TIA Portal V21 原生 Openness。");
-            b.AppendLine("工具路径  " + Paths.Installed);
+            b.AppendLine("工具路径  " + exe);
             b.AppendLine();
             b.AppendLine("请在正常 Windows 用户会话中直接执行固定 EXE，每次一条命令。不要重编、移动或覆盖已授权程序，不要修改权限文件或系统允许列表。");
             b.AppendLine("先按顺序执行以下检查。仅在任务涉及工程读取时运行 status。");
             foreach (string cmd in new[] { "doctor", "permissions", "help" })
-                b.AppendLine("& \"" + Paths.Installed + "\" " + cmd);
+                b.AppendLine("& \"" + exe + "\" " + cmd);
             b.AppendLine();
             b.AppendLine("以下是已保存权限的快照，执行前以 permissions 结果为准。生成于本地时间 " + now.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"));
             try
             {
-                var p = Policy.Read();
+                var p = readPolicy();
                 if (p.FieldReview) b.AppendLine("升级后下载和启停已禁止。请操作者核对绑定并重新确认权限，不得自动改绑或重新授权。");
                 if (p.Project.Length == 0)
                     b.AppendLine("尚未绑定工程，先请操作者在面板中选择工程和默认 PLC 并保存。");
@@ -50,7 +55,10 @@ namespace OpennessDesk
             catch (Exception) { b.AppendLine("权限无法核实。暂停工程操作，请操作者打开面板检查。"); }
             b.AppendLine();
             b.AppendLine("权限只规定工具如何放行。操作范围由我本次交办的任务决定，这段说明本身没有下达任何工程或现场指令。");
-            b.AppendLine("遇到 Ask，等待我本人在桌面确认。遇到拒绝、超时或授权过期，停止对应任务并报告原因，不替我点击、不换工具。若需要首次授权，请我打开面板，点击“连接博图并请求授权”。");
+            b.AppendLine(AskOrder);
+            b.AppendLine("若宿主拦截启动，立即报告命令未启动及拦截原因。Ask=Shown 仅表示工具已显示确认窗口，不代表获准。");
+            b.AppendLine("AI 使用说明不是确认窗口。不得代替操作者点击确认。遇到拒绝、超时或授权过期，停止对应任务并报告原因，不重试、不放宽权限、不换工具绕过限制。");
+            b.AppendLine("若需要首次博图授权，请我打开面板，点击“连接博图并请求授权”。");
             b.AppendLine();
             b.AppendLine("命令说明");
             b.AppendLine("每条工程命令只选一台 PLC。在命令名后加 --plc <名称> 临时指定已保存的目标，例如 status --plc Sub。名称区分大小写。trial-download 必须指定名称，其他工程命令省略时使用默认项。不能因共享权限就操作其他 PLC。");
@@ -60,7 +68,7 @@ namespace OpennessDesk
             b.AppendLine("PLC 访问密码只能由操作者在本机面板中设置。不要在对话、命令行或日志中索取、输出或传递密码。");
             b.AppendLine("需要导入文件时，先用 permissions 核对已保存的源文件根目录及可用状态。未配置、不可用或范围不符时，请操作者在“项目设置”检查目录并保存设置。不要猜测或替换根目录。");
             b.AppendLine("用 inspect 预检本次输入，不连接博图。路径相对于已保存的源文件根目录。输入用 kind:相对路径[:已有组名]，支持 scl、udt、block、type、tags，UA 接口用 ua:相对路径.xml:接口名。示例仅检查文件。");
-            b.AppendLine("& \"" + Paths.Installed + "\" inspect scl:examples/Echo.scl");
+            b.AppendLine("& \"" + exe + "\" inspect scl:examples/Echo.scl");
             b.AppendLine("trial 可不带输入或带相同格式的清单，只对归档副本导入和复编。compile 编译并保存原工程。apply 必须有清单，会自动先试编副本，再写回原工程。按依赖顺序列出文件，检查名称和哈希。");
             b.AppendLine("trial、compile 和下载依赖 archive，apply 同时依赖 trial、compile 和 archive。probe 和下载要求打开已保存的正确工程并保持离线。真实 PLC 和 TCP/IP 仿真通过已绑定的网卡核对 IP 和 MAC。Softbus 仅通过本机 PLCSIM 核对实例、订货号、接口和 IP。仿真目标不可用时停止，不得切换到真实设备。");
             b.AppendLine("只有我明确要求下载时才可执行相应动作。download-changes 为软件增量，download-software 为全部软件，download-all 为硬件及软件。每次提交下载前都会自动核对目标，无需预先运行 search 或 probe。核对失败时不会提交下载。");
@@ -72,43 +80,53 @@ namespace OpennessDesk
             return b.ToString();
         }
 
-        internal static void Show(Form owner)
+        internal static Form Create(Form owner, Func<string> readText)
         {
-            using (var form = new Form {
-                Text = "OpennessDesk  ·  AI 使用说明", Icon = owner.Icon, Font = owner.Font,
+            string initial = readText();
+            var form = new Form {
+                Text = "OpennessDesk  ·  AI 使用说明  ·  仅供查看和复制", Icon = owner?.Icon, Font = owner?.Font ?? Body,
                 StartPosition = FormStartPosition.CenterParent, ClientSize = new Size(800, 605),
                 MinimumSize = new Size(540, 365), BackColor = Canvas, ForeColor = Ink, Padding = new Padding(22, 18, 22, 16)
-            })
+            };
+            var box = new TextBox {
+                AccessibleName = "AI 引导词", Dock = DockStyle.Fill, Multiline = true, ReadOnly = true,
+                ScrollBars = ScrollBars.Vertical, ForeColor = Ink, Text = initial, WordWrap = true
+            };
+            var title = new Label { Text = "AI 使用说明", Font = Heading, Dock = DockStyle.Top,
+                AutoSize = true, Padding = new Padding(0, 0, 0, 6) };
+            var role = new Label {
+                AccessibleName = "说明窗口提示", Text = "此处不能确认授权。请在命令启动后单独弹出的确认窗口中核对请求。",
+                Font = Strong, ForeColor = Caution, Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, 4)
+            };
+            var note = new Label { Text = "发送给 AI 前请核对内容。引导词包含本机路径、PLC 名称和已保存权限，不含访问密码。",
+                ForeColor = Muted, Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, 14) };
+            void FitNotes()
             {
-                var box = new TextBox {
-                    Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
-                    ForeColor = Ink, Text = Text(), WordWrap = true
-                };
-                var title = new Label { Text = "AI 使用说明", Font = Heading, Dock = DockStyle.Top,
-                    AutoSize = true, Padding = new Padding(0, 0, 0, 6) };
-                var note = new Label { Text = "可粘贴到 AI 对话。内容包含本机路径、PLC 名称和已保存权限，不含设备地址和登录凭据。",
-                    ForeColor = Muted, Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, 14) };
-                var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true,
-                    FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 10, 0, 0) };
-                var copy = Command("复制 AI 引导词", Accent);
-                var close = Command("关闭");
-                close.DialogResult = DialogResult.Cancel;
-                var feedback = new Label { AutoSize = true, ForeColor = Muted, Padding = new Padding(0, 9, 12, 0) };
-                copy.Click += (s, e) => {
-                    try
-                    {
-                        box.Text = Text();
-                        Clipboard.SetText(box.Text);
-                        feedback.Text = "已按当前权限刷新并复制";
-                    }
-                    catch (Exception) { feedback.Text = "剪贴板正忙，请稍后重试"; }
-                };
-                footer.Controls.AddRange(new Control[] { copy, close, feedback });
-                form.Controls.AddRange(new Control[] { Inset(box, true), note, title, footer });
-                form.CancelButton = close;
-                form.Shown += (s, e) => { box.Select(0, 0); copy.Focus(); };
-                form.ShowDialog(owner);
+                int width = form.ClientSize.Width - form.Padding.Horizontal;
+                if (width > 0) role.MaximumSize = note.MaximumSize = new Size(width, 0);
             }
+            FitNotes();
+            form.ClientSizeChanged += (s, e) => FitNotes();
+            var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true,
+                FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 10, 0, 0) };
+            var copy = Command("复制 AI 引导词", Accent);
+            var close = Command("关闭");
+            close.DialogResult = DialogResult.Cancel;
+            var feedback = new Label { AutoSize = true, ForeColor = Muted, Padding = new Padding(0, 9, 12, 0) };
+            copy.Click += (s, e) => {
+                try
+                {
+                    box.Text = readText();
+                    Clipboard.SetText(box.Text);
+                    feedback.Text = "已按当前权限刷新并复制";
+                }
+                catch (Exception) { feedback.Text = "剪贴板正忙，请稍后重试"; }
+            };
+            footer.Controls.AddRange(new Control[] { copy, close, feedback });
+            form.Controls.AddRange(new Control[] { Inset(box, true), note, role, title, footer });
+            form.CancelButton = close;
+            form.Shown += (s, e) => { box.Select(0, 0); copy.Focus(); };
+            return form;
         }
     }
 }

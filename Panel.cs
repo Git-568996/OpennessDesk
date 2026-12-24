@@ -671,7 +671,7 @@ namespace OpennessDesk
 
                 menu.Items.Add("打开权限面板", null, (s, e) => Show());
                 var request = menu.Items.Add(connect.Text, null, (s, e) => { Show(); if (form.Enabled) { tabs.SelectedIndex = 0; connect.PerformClick(); } });
-                menu.Items.Add(guide.Text, null, (s, e) => { Show(); if (form.Enabled) Guide.Show(form); });
+                menu.Items.Add(guide.Text, null, (s, e) => { Show(); if (form.Enabled) Desktop.ShowGuide(form); });
                 Updates.Bind(unsaved, Exit);
                 var historyPage = tabs.TabPages.Cast<TabPage>().Single(tab => tab.Text == "操作日志");
                 menu.Items.Add("操作日志", null, (s, e) => { Show(); if (form.Enabled) tabs.SelectedTab = historyPage; });
@@ -679,7 +679,7 @@ namespace OpennessDesk
                 menu.Items.Add("退出", null, (s, e) => Exit());
                 foreach (ToolStripMenuItem item in menu.Items.OfType<ToolStripMenuItem>())
                     item.Padding = new Padding(10, 5, 10, 5);
-                guide.Click += (s, e) => Guide.Show(form);
+                guide.Click += (s, e) => Desktop.ShowGuide(form);
                 connect.Click += (s, e) => {
                     if (!connect.Enabled) return;
                     RefreshProject();
@@ -757,51 +757,76 @@ namespace OpennessDesk
         [DllImport("user32.dll")]
         private static extern bool FlashWindowEx(ref FlashInfo info);
 
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr window);
+
         internal static bool Confirm(string title, string details, bool field, Form owner = null, bool trialDownload = false,
-            string acceptText = "确认允许")
+            string acceptText = "确认允许", Action<bool> shown = null)
         {
             if (!Environment.UserInteractive) return false;
-            using (var icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath))
-            using (var form = Window("OpennessDesk  ·  " + title, 730, 510))
-            using (var guard = new System.Windows.Forms.Timer { Interval = 500 })
+            Exception failure = null;
+            void Report(Form window, bool foreground)
             {
-                // A CLI request has no owner in the tray process. Keep only the prompt
-                // above normal windows, even when Windows declines keyboard activation.
-                form.ShowInTaskbar = true;
-                form.ShowIcon = true;
+                // Close the modal loop before propagating a failed audit write to the caller.
+                try { shown?.Invoke(foreground); }
+                catch (Exception ex) { failure = ex; window.DialogResult = DialogResult.Cancel; }
+            }
+            using (var icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath))
+            using (var form = ConfirmationWindow(title, details, field, trialDownload, acceptText, Report))
+            {
                 form.Icon = icon ?? SystemIcons.Application;
-                form.MaximizeBox = false;
-                form.TopMost = true;
-                var text = new TextBox {
-                    Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
-                    WordWrap = true, ForeColor = Ink,
-                    Text = (details ?? "").Replace("\r\n", "\n").Replace('\r', '\n').Replace("\n", "\r\n")
-                };
-                form.Controls.Add(Inset(text, true));
-                var accept = Button(acceptText, field ? Warning : Accent);
-                accept.DialogResult = DialogResult.OK;
-                accept.Enabled = false;
-                AddFrame(form, title, accept, field, trialDownload);
-                var cancel = (Button)form.CancelButton;
-                form.AcceptButton = cancel;
-                form.ActiveControl = cancel;
-                guard.Tick += (s, e) => { guard.Stop(); accept.Enabled = true; };
-                form.Shown += (s, e) => {
-                    form.BringToFront();
-                    form.Activate();
-                    cancel.Focus();
-                    guard.Start();
-                    if (GetForegroundWindow() != form.Handle)
-                    {
-                        const uint flashTray = 2;
-                        var flash = new FlashInfo { Size = (uint)Marshal.SizeOf(typeof(FlashInfo)),
-                            Handle = form.Handle, Flags = flashTray, Count = 5 };
-                        FlashWindowEx(ref flash);
-                    }
-                };
                 var answer = owner == null ? form.ShowDialog() : form.ShowDialog(owner);
+                if (failure != null) throw failure;
                 return answer == DialogResult.OK;
             }
+        }
+
+        internal static Form ConfirmationWindow(string title, string details, bool field, bool trialDownload, string acceptText,
+            Action<Form, bool> report)
+        {
+            // CLI prompts are independent of the tray process and its guide window.
+            var form = Window("OpennessDesk  ·  " + title, 730, 510);
+            form.ShowInTaskbar = true;
+            form.ShowIcon = true;
+            form.MaximizeBox = false;
+            form.TopMost = true;
+            var text = new TextBox {
+                Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
+                WordWrap = true, ForeColor = Ink,
+                Text = (details ?? "").Replace("\r\n", "\n").Replace('\r', '\n').Replace("\n", "\r\n")
+            };
+            form.Controls.Add(Inset(text, true));
+            var accept = Button(acceptText, field ? Warning : Accent);
+            accept.DialogResult = DialogResult.OK;
+            accept.Enabled = false;
+            AddFrame(form, title, accept, field, trialDownload);
+            var cancel = (Button)form.CancelButton;
+            form.AcceptButton = cancel;
+            form.ActiveControl = cancel;
+            var guard = new System.Windows.Forms.Timer { Interval = 500 };
+            form.Disposed += (s, e) => guard.Dispose();
+            guard.Tick += (s, e) => { guard.Stop(); accept.Enabled = true; };
+            form.Shown += (s, e) => {
+                if (!IsWindowVisible(form.Handle) || form.WindowState == FormWindowState.Minimized)
+                {
+                    form.DialogResult = DialogResult.Cancel;
+                    return;
+                }
+                form.BringToFront();
+                form.Activate();
+                cancel.Focus();
+                bool foreground = GetForegroundWindow() == form.Handle;
+                if (!foreground)
+                {
+                    const uint flashTray = 2;
+                    var flash = new FlashInfo { Size = (uint)Marshal.SizeOf(typeof(FlashInfo)),
+                        Handle = form.Handle, Flags = flashTray, Count = 5 };
+                    FlashWindowEx(ref flash);
+                }
+                report(form, foreground);
+                if (form.DialogResult == DialogResult.None) guard.Start();
+            };
+            return form;
         }
 
         private static string Deadline(long ticks) => ticks == 0 ? "长期有效" :

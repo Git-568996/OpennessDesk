@@ -98,7 +98,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Icon generation failed' }
 $flags += @('/target:exe',"/win32icon:$icon","/reference:$engine")
 & $csc @flags /main:OpennessDesk.Bootstrap "/resource:$engine,$dll" "/out:$exe" @appSources
 if ($LASTEXITCODE -ne 0) { throw 'Application build failed' }
-$sharedTests = 'BindingTests.cs','DownloadTests.cs','UpdateTests.cs','UpgradeTests.cs','SplitTests.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
+$sharedTests = 'BindingTests.cs','DownloadTests.cs','UpdateTests.cs','UpgradeTests.cs','SplitTests.cs','ConfirmationTests.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
 & $csc @flags /main:OpennessDesk.Tests "/out:$tests" @testRefs @appSources $testFile @sharedTests
 if ($LASTEXITCODE -ne 0) { throw 'Test build failed' }
 $fixtures = Join-Path $build ('tests-' + [Guid]::NewGuid().ToString('N'))
@@ -109,7 +109,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Offline tests failed' }
 if ($UiTests) {
     # No real CLI, tray activation, Siemens resolver, authorization or project services.
     $uiExe = Join-Path $stage 'DeskUiTests.exe'
-    $uiSources = 'UiTests','Panel','Appearance','ProjectPanel','NetworkPanel','LogView','Updates','UpdateSource','Version' |
+    $uiSources = 'UiTests','Panel','Appearance','ProjectPanel','NetworkPanel','LogView','Guide','Updates','UpdateSource','Version' |
         ForEach-Object { Join-Path $PSScriptRoot "$_.cs" }
     & $csc @flags /main:OpennessDesk.UiTests "/out:$uiExe" @uiSources
     if ($LASTEXITCODE -ne 0) { throw 'UI test build failed' }

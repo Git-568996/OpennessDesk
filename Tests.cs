@@ -483,6 +483,7 @@ namespace OpennessDesk
             CheckBindings(root.FullName);
             CheckUpgrade(root.FullName);
             CheckSplit(root.FullName);
+            CheckConfirmations();
             CheckPermissions(root);
             foreach (var cmd in new[] { "start", "stop", "unknown", "apply", "compile --force",
                 "adapters --yes", "adapters TEST", "search --stop", "search TEST",

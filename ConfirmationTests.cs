@@ -1,0 +1,87 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+
+namespace OpennessDesk
+{
+    internal static partial class Tests
+    {
+        // No actual dialog, installed policy, console redirection or application log.
+        private static void CheckConfirmations()
+        {
+            var policy = new Policy();
+            var status = new Request(new[] { "status" });
+            var export = new Request(new[] { "export" });
+            var trial = new Request(new[] { "trial" });
+            Check(status.NeedsConfirmation(policy, 0) && export.NeedsConfirmation(policy, 0) &&
+                trial.NeedsConfirmation(policy, 0), "default reads and trial request confirmation");
+            string instructions = Guide.Text(() => policy, "mock.exe");
+            Check(Program.PermissionStatus(policy).Contains(Guide.AskOrder) && instructions.Contains(Guide.AskOrder) &&
+                Guide.AskOrder.Contains("经宿主许可后先启动对应命令") && Guide.AskOrder.Contains("启动前不要等待工具弹窗") &&
+                !instructions.Contains("遇到 Ask，等待"), "host permission then launch then desktop confirmation");
+            Check(instructions.Contains("宿主拦截启动") && instructions.Contains("不代表获准") &&
+                instructions.Contains("不重试、不放宽权限") && instructions.Contains("不得代替操作者点击") &&
+                instructions.Contains("Modified=True") && instructions.Contains("不得代为保存或丢弃改动"),
+                "host block, desktop decision and unsaved changes are separate");
+
+            var phases = new List<string>();
+            void Denied(bool interactive, Func<Action<bool>, bool> prompt, string reason)
+            {
+                phases.Clear();
+                try { Program.ConfirmOnce(interactive, prompt, phases.Add); }
+                catch (UnauthorizedAccessException ex)
+                {
+                    Check(ex.Message.StartsWith("Ask=" + reason + " "), "reason " + reason);
+                    return;
+                }
+                throw new Exception("Unexpected approval " + reason);
+            }
+            Denied(false, shown => { throw new Exception("unexpected dialog"); }, "NonInteractive");
+            Check(phases.Count == 0, "no prompt in noninteractive session");
+            Denied(true, shown => false, "NotVisible");
+            Denied(true, shown => true, "NotVisible");
+            Check(phases.Count == 1 && phases[0].StartsWith("Ask=Opening "), "no waiting signal without visible prompt");
+            Denied(true, shown => { shown(false); return false; }, "Cancelled");
+            Check(phases.Count == 2 && phases[1].StartsWith("Ask=Shown Foreground=False "),
+                "background prompt can still be cancelled");
+            const string time = "2026-01-01T00:00:00Z\tstatus\t";
+            Check(LogView.Parse(time + phases[0]).Result == "准备确认" &&
+                LogView.Parse(time + phases[1]).Result == "等待确认" &&
+                LogView.Parse(time + "confirmed").Result == "人工确认", "pending and confirmed history are distinct");
+
+            phases.Clear();
+            Program.ConfirmOnce(true, shown => {
+                Check(phases.Single().StartsWith("Ask=Opening "), "opening precedes dialog");
+                shown(true);
+                return true;
+            }, phases.Add);
+            Check(phases.Count == 2 && phases.Last().StartsWith("Ask=Shown Foreground=True ") &&
+                status.NeedsConfirmation(policy, 0), "one confirmation confers no persistent grant");
+            bool opened = false;
+            Reject<InvalidOperationException>(() => Program.ConfirmOnce(true, shown => {
+                opened = true;
+                return false;
+            }, phase => { throw new IOException(); }));
+            Check(!opened, "failure to log the opening prevents prompting");
+            Reject<InvalidOperationException>(() => Program.ConfirmOnce(true, shown => {
+                shown(true);
+                return true;
+            }, phase => { if (phase.StartsWith("Ask=Shown ")) throw new IOException(); }));
+            try
+            {
+                Program.ConfirmOnce(true, shown => { throw new InvalidOperationException("private details"); }, phases.Add);
+                throw new Exception("missing prompt failure");
+            }
+            catch (InvalidOperationException ex)
+            {
+                Check(ex.Message.StartsWith("Ask=Failed ") && !ex.Message.Contains("private details"),
+                    "dialog failure is not a user decision and does not echo private data");
+            }
+            policy.Modes["status"] = policy.Modes["trial"] = Mode.Allow;
+            Check(!status.NeedsConfirmation(policy, 0) && trial.NeedsConfirmation(policy, 0), "Ask dependency remains in force");
+            policy.Modes["archive"] = Mode.Deny;
+            Reject<UnauthorizedAccessException>(() => trial.NeedsConfirmation(policy, 0));
+        }
+    }
+}

@@ -30,6 +30,10 @@ namespace OpennessDesk
             MessageBox.Show(owner, error.Message, error is PolicyReadException e && e.Phase == PolicyPhase.AfterSave
                 ? "设置已写入，尚未核实" : "无法保存设置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         internal static DialogResult EditAddress(Form dialog, Form owner) => dialog.ShowDialog(owner);
+        internal static void ShowGuide(Form owner)
+        {
+            using (var form = Guide.Create(owner, Guide.Text)) form.ShowDialog(owner);
+        }
     }
 
     internal static class Program
@@ -176,7 +180,8 @@ namespace OpennessDesk
                 "Policy=Readable  已读取工具配置。请核对工程、PLC 绑定及有效权限。") +
             (p.Generation == null ? "" : "\nProjectConfig=project-" + p.Generation + ".xml") +
             (p.NeedsUpgrade ? "\n请打开 settings 完成配置迁移，工程和 PLC 绑定将明文保存。" : "") +
-            (p.FieldReview ? "\nFieldReview=Required  所有下载和启停均已禁止，请核对绑定并在现场权限页重新确认。离线直接授权已改为逐次确认。" : "");
+            (p.FieldReview ? "\nFieldReview=Required  所有下载和启停均已禁止，请核对绑定并在现场权限页重新确认。离线直接授权已改为逐次确认。" : "") +
+            "\n" + Guide.AskOrder;
 
         // Invoked only by an explicit project selection or refresh in the settings panel.
         // The draft path has no CLI grants. Never use it for status, network access or writes.
@@ -224,6 +229,32 @@ namespace OpennessDesk
             }
         }
 
+        // A host can refuse to launch the command. Only a running command can reach
+        // this point, and only a visible prompt can signal that it awaits a decision.
+        internal static void ConfirmOnce(bool interactive, Func<Action<bool>, bool> prompt, Action<string> report)
+        {
+            if (!interactive)
+                throw new UnauthorizedAccessException("Ask=NonInteractive  当前会话没有交互桌面，无法请求本人确认。");
+            bool shown = false, approved;
+            try
+            {
+                report("Ask=Opening  正在打开每次确认窗口。");
+                approved = prompt(foreground => {
+                    report("Ask=Shown Foreground=" + foreground +
+                        "  请本人在 OpennessDesk 的“每次确认”窗口核对本次请求。可从任务栏切换到该窗口。");
+                    shown = true;
+                });
+            }
+            catch (Exception e)
+            {
+                throw new InvalidOperationException("Ask=Failed  确认窗口或确认记录失败，本次请求未获准。" + e.GetType().Name, e);
+            }
+            if (!shown)
+                throw new UnauthorizedAccessException("Ask=NotVisible  未能显示每次确认窗口，请核对当前 Windows 桌面。");
+            if (!approved)
+                throw new UnauthorizedAccessException("Ask=Cancelled  已取消或关闭本次确认。");
+        }
+
         private static NetworkResult Execute(Request req, string revision)
         {
             Policy p = Policy.Read();
@@ -250,8 +281,16 @@ namespace OpennessDesk
             void Authorize(string context)
             {
                 string details = summary + context;
-                if (ask && !Panel.Confirm(req.Required[0].Title, details, req.Field, trialDownload: req.TrialDownload))
-                    throw new UnauthorizedAccessException("已取消本次请求。");
+                if (ask)
+                {
+                    string title = "每次确认  ·  " + req.Required[0].Title + " (" + req.Command + ")";
+                    ConfirmOnce(Environment.UserInteractive,
+                        shown => Panel.Confirm(title, details, req.Field, trialDownload: req.TrialDownload, shown: shown),
+                        phase => {
+                            Paths.Log(req.Command, phase);
+                            Console.WriteLine(req.Command + " " + phase);
+                        });
+                }
                 check();
                 Paths.Log(req.Command, (ask ? "confirmed " : "allowed ") + details);
             }
@@ -289,6 +328,7 @@ namespace OpennessDesk
                     Console.WriteLine("trial-download --plc <名称> [--stop] [--start] [输入...]  仅限本机 Softbus，另需 trial 和 download-software。");
                     Console.WriteLine("所有下载均需工程归档权限，提交前自动核对目标，无需预先执行 search 或 probe。");
                     Console.WriteLine("permissions 可检查源文件根目录。导入前可用 inspect <输入...> 只读预检，不连接博图。");
+                    Console.WriteLine(Guide.AskOrder);
                     Console.WriteLine("输入  类型:相对路径[:组名]   支持 scl、udt、block、type、tags 或 ua:相对路径.xml:接口名。");
                     return 0;
                 }

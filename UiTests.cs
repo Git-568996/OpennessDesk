@@ -23,13 +23,9 @@ namespace OpennessDesk
         internal static string Version => typeof(Program).Assembly.GetName().Version.ToString(3);
     }
 
-    internal static class Guide
-    {
-        internal static void Show(Form form) => throw new InvalidOperationException("Unexpected guide");
-    }
-
     internal static class Desktop
     {
+        internal static void ShowGuide(Form form) => throw new InvalidOperationException("Unexpected guide");
         internal const string RestoreEvent = null;
         internal static string Home;
         internal static Action<Form> Scenario, Editor;
@@ -704,6 +700,51 @@ namespace OpennessDesk
             Check(mock.Closed, "closing update page disposes source");
         }
 
+        private static void ExerciseConfirmations()
+        {
+            var policy = new Policy { Project = a };
+            policy.SetPlcs(new[] { new PlcInfo("Lab", Model) { PasswordBlob = "mock-private-value" } }, "Lab");
+            string exe = Path.Combine(Desktop.Home, "mock.exe");
+            using (var guide = Guide.Create(null, () => Guide.Text(() => policy, exe)))
+            {
+                Desktop.Mount(guide);
+                var text = Find<TextBox>(guide, "AI 引导词");
+                Check(guide.Text.Contains("仅供查看和复制") && !guide.TopMost && text.ReadOnly &&
+                    text.Text.Contains(Guide.AskOrder) && text.Text.Contains(exe) && !text.Text.Contains(policy.PasswordBlob),
+                    "read-only guide with mock policy and no credential");
+                Check(Button(guide, "复制 AI 引导词").Enabled && Button(guide, "关闭") == guide.CancelButton &&
+                    guide.AcceptButton == null && All(guide).OfType<Button>().Count() == 2, "no grant button on guide");
+                guide.Size = guide.MinimumSize;
+                Application.DoEvents();
+                var note = Find<Label>(guide, "说明窗口提示");
+                Check(note.Text.Contains("不能确认授权") && note.Visible &&
+                    note.Right <= guide.ClientSize.Width && note.Height >= note.GetPreferredSize(new Size(note.Width, 0)).Height &&
+                    text.Height > text.Font.Height, "guide at minimum size distinguishes the separate prompt");
+
+                int visibleSignals = 0;
+                void Signal(Form window, bool foreground) { visibleSignals++; }
+                using (var prompt = Panel.ConfirmationWindow("每次确认  ·  读取工程 (status)", "Mock\nLab", false, false, "确认允许", Signal))
+                {
+                    Check(prompt.Owner == null && prompt.TopMost && prompt.ShowInTaskbar && prompt.Text.Contains("每次确认") &&
+                        prompt.Text.Contains("status"), "independent taskbar prompt while guide is open");
+                    Check(prompt.AcceptButton == prompt.CancelButton && prompt.ActiveControl == prompt.CancelButton &&
+                        ((Button)prompt.CancelButton).DialogResult == DialogResult.Cancel, "Enter and Escape default to cancellation");
+                    Desktop.Mount(prompt);
+                    Check(!Button(prompt, "确认允许").Enabled && prompt.DialogResult == DialogResult.Cancel,
+                        "hidden child cannot start the approval timer or wait for a person");
+                    Check(All(prompt).OfType<TextBox>().Single().ReadOnly && !Shows(prompt, "现场操作"),
+                        "read-only confirmation details, no field warning for status");
+                }
+                using (var prompt = Panel.ConfirmationWindow("每次确认", "Mock", true, true, "确认允许", Signal))
+                {
+                    Desktop.Mount(prompt);
+                    Check(Shows(prompt, "仅下载到本机 Softbus") && prompt.DialogResult == DialogResult.Cancel,
+                        "hidden trial download retains isolation warning and cannot approve");
+                }
+                Check(visibleSignals == 0, "hidden prompts never claim to await confirmation");
+            }
+        }
+
         [STAThread]
         public static int Main(string[] args)
         {
@@ -724,6 +765,7 @@ namespace OpennessDesk
                 trust = "NOT_FOUND";
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
                 Application.EnableVisualStyles();
+                ExerciseConfirmations();
                 Run(new Policy(), Exercise);
                 persisted.SourceRoot = Path.Combine(Desktop.Home, "Restored");
                 persisted.Adapter = "Demo";
