@@ -139,7 +139,7 @@ namespace OpennessDesk
                 }
                 Policy p;
                 PolicyReadException reset = null;
-                try { p = Policy.Read(); }
+                try { p = Policy.OpenForEdit(); }
                 catch (PolicyReadException e) when (e.CanReset)
                 {
                     if (!Panel.Confirm("无法读取旧配置", ResetPrompt(e), false, acceptText: "从默认值开始"))
@@ -169,11 +169,14 @@ namespace OpennessDesk
         internal static string ResetPrompt(PolicyReadException error) =>
             error.Message + "\r\n\r\n建议先取消。取消或只打开草稿都不会覆盖旧文件。" +
             "\r\n\r\n从默认值开始后，请重新选择工程和源目录，核对 PLC 绑定、访问密码及各项权限。" +
-            "保存新设置将替换旧配置，程序的 .bak 备份不包含这些设置。";
+            "保存新设置将替换旧配置，程序的 .bak 备份不包含这些设置。请先保留原配置和升级前的程序备份。";
 
         internal static string PermissionStatus(Policy p) => "OpennessDesk " + Version + "\n" +
             (p.Revision == Policy.NoFile ? "Policy=Missing  未找到配置文件。下列为默认值，尚未授予工程权限。" :
-                "Policy=Readable  已读取工具配置。请核对工程、PLC 绑定及有效权限。");
+                "Policy=Readable  已读取工具配置。请核对工程、PLC 绑定及有效权限。") +
+            (p.Generation == null ? "" : "\nProjectConfig=project-" + p.Generation + ".xml") +
+            (p.NeedsUpgrade ? "\n请打开 settings 完成配置迁移，工程和 PLC 绑定将明文保存。" : "") +
+            (p.FieldReview ? "\nFieldReview=Required  所有下载和启停均已禁止，请核对绑定并在现场权限页重新确认。离线直接授权已改为逐次确认。" : "");
 
         // Invoked only by an explicit project selection or refresh in the settings panel.
         // The draft path has no CLI grants. Never use it for status, network access or writes.

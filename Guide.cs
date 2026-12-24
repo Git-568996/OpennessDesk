@@ -25,6 +25,7 @@ namespace OpennessDesk
             try
             {
                 var p = Policy.Read();
+                if (p.FieldReview) b.AppendLine("升级后下载和启停已禁止。请操作者核对绑定并重新确认权限，不得自动改绑或重新授权。");
                 if (p.Project.Length == 0)
                     b.AppendLine("尚未绑定工程，先请操作者在面板中选择工程和默认 PLC 并保存。");
                 else

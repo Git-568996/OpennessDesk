@@ -4,7 +4,6 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -14,7 +13,7 @@ namespace OpennessDesk
     internal enum BindingKind { Physical, TcpIp, Softbus }
 
     internal enum PolicyPhase { Initial, Recheck, BeforeSave, AfterSave }
-    internal enum PolicyStep { Read, Identity, Unprotect, Decode, Missing, Changed }
+    internal enum PolicyStep { Read, Identity, Unprotect, Decode, Missing, Changed, Integrity, Write }
 
     // Only fixed descriptions go to the terminal, callback audit and panel. Do not
     // forward parser inputs, file paths, encrypted data or underlying exception text.
@@ -47,7 +46,9 @@ namespace OpennessDesk
             {
                 case PolicyStep.Read: why = "无法读取配置文件，请检查文件占用和访问权限。"; break;
                 case PolicyStep.Identity: why = "无法核对当前 EXE 的文件信息。"; break;
-                case PolicyStep.Unprotect: why = "无法解密配置。可能与程序更新、Windows 账户变化或文件损坏有关。"; break;
+                case PolicyStep.Unprotect: why = "无法解密旧配置。请核对 Windows 账户，保留内置更新生成的原程序 .bak，并打开设置面板迁移。"; break;
+                case PolicyStep.Integrity: why = "无法核验工程、密码或权限文件。请核对 Windows 账户和同一次保存的三份文件。"; break;
+                case PolicyStep.Write: why = "无法写入或核验配置，请检查文件占用、磁盘空间和目录权限。"; break;
                 case PolicyStep.Decode: why = "配置已解密，但格式或内容校验失败。"; break;
                 case PolicyStep.Missing: why = "未找到配置文件。"; break;
                 default: why = "配置已变化，请重新打开面板核对。"; break;
@@ -131,6 +132,19 @@ namespace OpennessDesk
         internal long Until;
         internal const string NoFile = "default";
         internal string Revision = NoFile;
+        internal string Generation;
+        internal bool FieldReview, NeedsUpgrade;
+
+        internal void RequireReview()
+        {
+            FieldReview = true;
+            Until = 0;
+            foreach (var action in Actions)
+            {
+                if (action.Field) Modes[action.Key] = Mode.Deny;
+                else if (Modes[action.Key] == Mode.Allow) Modes[action.Key] = Mode.Ask;
+            }
+        }
         internal string Target => selected?.Target ?? "未绑定";
         internal bool HasTarget => selected?.HasTarget == true;
 
@@ -316,14 +330,12 @@ namespace OpennessDesk
         internal Mode Effective(Operation action, long now)
         {
             Mode mode = Modes[action.Key];
+            if (FieldReview && action.Field) return Mode.Deny;
             return action.Field && mode == Mode.Allow && Until != 0 && now >= Until ? Mode.Deny : mode;
         }
 
-        // No command line policy setter. A changed binary or relocated installation cannot inherit grants.
+        // Legacy layout for importing existing protected settings and round-trip tests only.
         private const string Format = "OpennessDesk/6";
-        private static string Settings => Path.Combine(Paths.Home, "permissions.bin");
-        private static byte[] Entropy(string exe) => Encoding.UTF8.GetBytes("OpennessDesk/v1\n" + exe + "\n" +
-            Paths.Hash(exe) + "\n" + File.GetLastWriteTimeUtc(exe).Ticks);
 
         internal byte[] Encode()
         {
@@ -350,14 +362,7 @@ namespace OpennessDesk
                 throw new InvalidDataException("权限文件格式不匹配。");
             var p = new Policy { Project = lines[1], SourceRoot = lines[2],
                 Until = long.Parse(lines[4], CultureInfo.InvariantCulture) };
-            for (int i = 0; i < actions.Length; i++)
-            {
-                var entry = lines[i + header].Split('=');
-                if (entry.Length != 2 || entry[0] != actions[i].Key) throw new InvalidDataException("权限项不匹配。");
-                if (!Enum.TryParse(entry[1], out Mode mode) || mode.ToString() != entry[1])
-                    throw new InvalidDataException("权限值无效。");
-                p.Modes[entry[0]] = mode;
-            }
+            p.LoadModes(lines, header, actions);
             // v4 had neither a binding kind nor a credential scoped to that kind.
             if (legacy)
             {
@@ -391,69 +396,39 @@ namespace OpennessDesk
             return p;
         }
 
-        internal static Policy Read(PolicyPhase phase = PolicyPhase.Initial) => ReadFile(Settings, Paths.Exe, phase);
-
-        internal static Policy ReadFile(string file, string exe, PolicyPhase phase = PolicyPhase.Initial)
+        internal void LoadModes(string[] lines, int offset, Operation[] actions)
         {
-            var step = PolicyStep.Read;
-            string revision = null;
-            try
+            foreach (var action in actions)
             {
-                var blob = File.ReadAllBytes(file);
-                using (var sha = SHA256.Create()) revision = Convert.ToBase64String(sha.ComputeHash(blob));
-                step = PolicyStep.Identity;
-                var entropy = Entropy(exe);
-                step = PolicyStep.Unprotect;
-                var data = ProtectedData.Unprotect(blob, entropy, DataProtectionScope.CurrentUser);
-                step = PolicyStep.Decode;
-                var p = Decode(data);
-                p.Revision = revision;
-                return p;
-            }
-            catch (Exception ex) when (step == PolicyStep.Read &&
-                (ex is FileNotFoundException || ex is DirectoryNotFoundException))
-            {
-                if (phase == PolicyPhase.Initial || phase == PolicyPhase.BeforeSave) return new Policy();
-                throw new PolicyReadException(phase, PolicyStep.Missing);
-            }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
-                ex is System.Security.SecurityException || ex is CryptographicException || ex is InvalidDataException ||
-                ex is ArgumentException || ex is OverflowException || ex is FormatException || ex is NotSupportedException)
-            {
-                throw new PolicyReadException(phase, step, revision);
+                var entry = lines[offset++].Split('=');
+                if (entry.Length != 2 || entry[0] != action.Key || !Enum.TryParse(entry[1], out Mode mode) ||
+                    mode.ToString() != entry[1]) throw new InvalidDataException("权限项或值无效。");
+                Modes[action.Key] = mode;
             }
         }
 
-        // A reset decision applies only to the unreadable file that prompted it.
-        // Refuse to replace it if the error clears or another panel has saved since.
-        internal static void CheckSaveBase(string file, string exe, string expected, PolicyReadException reset)
+        private static PolicyStore InstalledStore => new PolicyStore(Path.Combine(Paths.Home, "permissions.bin"), Paths.Exe);
+        internal static Policy Read(PolicyPhase phase = PolicyPhase.Initial) => InstalledStore.Read(phase);
+
+        internal static Policy OpenForEdit()
         {
-            try
+            Paths.CheckInstalled();
+            var store = InstalledStore;
+            var p = store.ReadForEdit();
+            if (!p.NeedsUpgrade) return p;
+            using (var job = new System.Threading.Mutex(true, @"Local\OpennessDesk.Job", out bool created))
             {
-                var active = ReadFile(file, exe, PolicyPhase.BeforeSave);
-                if (reset == null && active.Revision == expected) return;
+                if (!created) throw new InvalidOperationException("工具正在处理工程操作，请等操作结束后再打开面板迁移设置。");
+                return store.Migrate(p);
             }
-            catch (PolicyReadException ex) when (reset != null && reset.SameFailure(ex)) { return; }
-            throw new PolicyReadException(PolicyPhase.BeforeSave, PolicyStep.Changed);
         }
 
         internal void Save(string expected, PolicyReadException reset)
         {
             Paths.CheckInstalled();
-            if (Project.Length == 0) throw new InvalidDataException("请先在项目设置中选择工程。");
-            // Revocation must work even when the bound project or source volume has gone missing.
-            // Validate changed paths on the panel. Always re-check them on actual use.
-            var blob = ProtectedData.Protect(Encode(), Entropy(Paths.Exe), DataProtectionScope.CurrentUser);
-            CheckSaveBase(Settings, Paths.Exe, expected, reset);
-            string tmp = Settings + "." + Guid.NewGuid().ToString("N");
-            File.WriteAllBytes(tmp, blob);
-            if (reset != null || expected != NoFile) File.Replace(tmp, Settings, null);
-            else File.Move(tmp, Settings);
-            var saved = Read(PolicyPhase.AfterSave);
-            using (var sha = SHA256.Create())
-                if (saved.Revision != Convert.ToBase64String(sha.ComputeHash(blob)))
-                    throw new PolicyReadException(PolicyPhase.AfterSave, PolicyStep.Changed);
+            var saved = InstalledStore.Save(this, expected, reset);
             Revision = saved.Revision;
+            Generation = saved.Generation;
         }
     }
 

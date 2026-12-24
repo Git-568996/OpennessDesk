@@ -90,6 +90,19 @@ namespace OpennessDesk
                 using (var pwd = new PlcPassword(target, target.PasswordBlob))
                     Check(Send(pwd, true), "restored credential opens on its own PLC");
             Check(sent == 3, "one callback for each restored PLC");
+
+            var folder = Paths.NewFolder(directory.FullName, "credential-upgrade").FullName;
+            string image = Path.Combine(folder, "fixture.exe");
+            File.WriteAllText(image, "before");
+            var store = new PolicyStore(Path.Combine(folder, "permissions.bin"), image);
+            store.Save(pair, Policy.NoFile);
+            File.WriteAllText(image, "after");
+            var upgraded = store.Migrate(store.ReadForEdit());
+            foreach (var target in new[] { upgraded, upgraded.ForPlc("Sub") })
+                using (var credential = new PlcPassword(target, target.PasswordBlob))
+                    Check(Send(credential, true), "password still usable for its original target after review");
+            RejectReuse(upgraded.ForPlc("Sub"));
+            Check(sent == 5 && upgraded.FieldReview, "cross-target use remains blocked after upgrade");
         }
 
         private static void CheckPathsAndTrust(DirectoryInfo root)
@@ -469,6 +482,7 @@ namespace OpennessDesk
             CheckTargets();
             CheckBindings(root.FullName);
             CheckUpgrade(root.FullName);
+            CheckSplit(root.FullName);
             CheckPermissions(root);
             foreach (var cmd in new[] { "start", "stop", "unknown", "apply", "compile --force",
                 "adapters --yes", "adapters TEST", "search --stop", "search TEST",

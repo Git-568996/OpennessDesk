@@ -9,6 +9,8 @@
 *.pdb
 *.log
 *.bin
+project-*.xml
+permissions.bin.*.tmp
 *.ap*
 *.zap*
 *.bak

@@ -198,15 +198,17 @@ namespace OpennessDesk
             }
         }
 
-        private const string UpgradeScope = "更新期间请暂停命令。更换 EXE 后，旧设置可能无法读取，授权不会自动继承。" +
-            "工程、源目录、PLC 绑定、密码和权限可能需要重设。";
-        private const string UpgradeReview = "重启后先运行 doctor 和 permissions，单独核对博图允许列表，再决定是否保存设置。";
-        private const string UpgradeBackup = "安装目录的 .bak 仅备份旧程序。更新不会迁移 permissions.bin。";
+        internal const string StorageNotice = "工程路径、源目录和 PLC 绑定保留在本机明文 XML 中。请限制配置目录的读取权限。" +
+            "密码按当前用户和目标单独加密，操作权限独立保护。";
+        private const string UpgradeScope = "更新期间请暂停命令。升级后下载（含副本）和启停一律禁止。核对 PLC 绑定后，请在“现场权限”重新选择并保存。" +
+            "离线直接授权改为每次确认，禁止项保持禁止。";
+        private const string UpgradeReview = "重启后先运行 doctor 和 permissions，单独核对博图允许列表。";
+        private const string UpgradeBackup = "请保留旧程序的 OpennessDesk-v*.bak。首次打开设置时由原 Windows 用户自动迁移可解密的旧包，并保留加密备份。失败时请勿覆盖。";
 
         internal static string InstallPrompt(Release release, string target) =>
             $"安装 v{release.Version.ToString(3)} 并重启 OpennessDesk？\r\n\r\n" +
             $"来源    GitHub / {Repo}\r\n文件    {target}\r\nSHA-256    {release.Digest}\r\n\r\n" +
-            UpgradeScope + "\r\n" + UpgradeReview + "\r\n" + UpgradeBackup;
+            UpgradeScope + "\r\n" + UpgradeReview + "\r\n" + StorageNotice + "\r\n" + UpgradeBackup;
 
         internal static void Add(TabControl tabs, Source server = null)
         {
@@ -256,7 +258,8 @@ namespace OpennessDesk
             scope.AccessibleName = "更新影响";
             layout.Controls.Add(scope);
             Note(UpgradeReview, Ink).AccessibleName = "更新后核对";
-            Note(UpgradeBackup + " 如需回退，请退出所有实例，将对应备份恢复为 OpennessDesk.exe。", Muted).AccessibleName = "更新备份";
+            Note(StorageNotice, Muted).AccessibleName = "更新后配置";
+            Note(UpgradeBackup, Ink).AccessibleName = "更新备份";
             layout.SizeChanged += (s, e) => {
                 int width = layout.ClientSize.Width - layout.Padding.Horizontal;
                 if (width > 0)

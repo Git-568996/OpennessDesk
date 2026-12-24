@@ -163,6 +163,7 @@ namespace OpennessDesk
             MultiplePlcs(args.Single());
             CheckBindings(args.Single());
             CheckUpgrade(args.Single());
+            CheckSplit(args.Single());
             Console.WriteLine("PASS " + count + " hosted checks");
             return 0;
         }

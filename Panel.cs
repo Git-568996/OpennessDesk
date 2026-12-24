@@ -121,6 +121,7 @@ namespace OpennessDesk
                 const string scope = "列表中所有 PLC 共用权限和有效期。每台 PLC 单独指定真实设备或仿真实例及访问密码。";
                 var scopeNotice = Notice(scope);
                 Row(settings, scopeNotice);
+                Row(settings, Note(Updates.StorageNotice, Muted));
                 pickRoot.Click += (s, e) => {
                     using (var dialog = new FolderBrowserDialog { Description = "选择允许导入源文件的根目录", ShowNewFolderButton = false })
                     {
@@ -138,6 +139,17 @@ namespace OpennessDesk
                 var denyAll = Button("禁止下载和启停");
                 denyAll.ForeColor = Warning;
                 Row(Group(offline), Note("所有 PLC 共用权限。直接授权后，当前用户下的其他程序也可调用。", Muted), allowReads);
+                Label ReviewNotice(TableLayoutPanel page, string name)
+                {
+                    var note = Notice("升级后已禁止下载（含副本）和启停。请核对 PLC 绑定，在“现场权限”重新选择并保存。博图允许列表需单独核对。");
+                    note.AccessibleName = name;
+                    note.Visible = policy.FieldReview;
+                    Row(page, note);
+                    page.SizeChanged += (s, e) => note.MaximumSize = new Size(page.ClientSize.Width, 0);
+                    return note;
+                }
+                var overviewReview = ReviewNotice(overview, "状态页升级提示");
+                var fieldReview = ReviewNotice(field, "现场权限升级提示");
                 var limits = Group(field);
                 Row(limits, Note("工程中已保存的 PLC 共用以下权限。", Ink, true), denyAll);
                 Rule(limits);
@@ -218,7 +230,9 @@ namespace OpennessDesk
                     if (expired) status += "   ·   现场直接授权已过期";
                     bool configured = !string.IsNullOrWhiteSpace(policy.Project);
                     offlineSummary.Text = configured ? $"直接授权 {reads} 项" : "尚未绑定工程";
-                    fieldSummary.Text = configured ? status : "全部禁止";
+                    overviewReview.Visible = fieldReview.Visible = policy.FieldReview;
+                    fieldSummary.ForeColor = policy.FieldReview ? Warning : Ink;
+                    fieldSummary.Text = policy.FieldReview ? "全部禁止   ·   升级后待核对" : configured ? status : "全部禁止";
                     string deadline = Deadline(project.Project == policy.Project ? policy.Until : 0);
                     if (priorExpiry != deadline && !expiry.DroppedDown)
                     {
@@ -305,20 +319,28 @@ namespace OpennessDesk
                         draft.Validate();
                         if (policy.Project != draft.Project) draft.RequireProject();
                         if (policy.SourceRoot != draft.SourceRoot && draft.SourceRoot.Length > 0) draft.Sources();
-                        if (policy.Project != draft.Project || policy.PlcName != draft.PlcName ||
-                            policy.SourceRoot != draft.SourceRoot || !SamePlcs(policy.Plcs, draft.Plcs))
+                        bool bindingChanged = policy.Project != draft.Project || policy.PlcName != draft.PlcName ||
+                            policy.SourceRoot != draft.SourceRoot || !SamePlcs(policy.Plcs, draft.Plcs);
+                        if (bindingChanged || policy.FieldReview)
                         {
                             var allowed = Policy.Actions.Where(op => draft.Modes[op.Key] == Mode.Allow).Select(op => op.Title).ToArray();
-                            var before = string.IsNullOrWhiteSpace(policy.Project) ? "" : "\r\n\r\n原设置\r\n" + Binding(policy);
+                            var before = !bindingChanged || string.IsNullOrWhiteSpace(policy.Project) ? "" : "\r\n\r\n原设置\r\n" + Binding(policy);
                             var details = "保存后，以下所有 PLC 共用一套权限和有效期。\r\n" + Binding(draft) +
                                 "\r\n绑定方式或目标改变时将清除对应的旧密码。\r\n\r\n直接授权的操作    " +
-                                (allowed.Length == 0 ? "无" : string.Join("、", allowed)) +
-                                "\r\n\r\n如需调整授权，请取消并检查离线或现场权限。" + before;
+                                (allowed.Length == 0 ? "无" : string.Join("、", allowed));
+                            if (policy.FieldReview)
+                            {
+                                var ask = live.Where(op => draft.Modes[op.Key] == Mode.Ask).Select(op => op.Title).ToArray();
+                                details = "升级后下载（含副本）和启停已全部禁止。请核对每台 PLC 的绑定及本次选择。\r\n\r\n" +
+                                    details + "\r\n每次确认的现场操作    " + (ask.Length == 0 ? "无" : string.Join("、", ask)) +
+                                    "\r\n未列出的现场操作保持禁止。";
+                            }
+                            details += "\r\n\r\n如需调整授权，请取消并检查离线或现场权限。" + before;
                             if (replacing)
-                                details = "旧配置无法读取。本次保存将覆盖原文件，无法用程序的 .bak 恢复旧设置。" +
-                                    "若更新尚未完成，请取消。\r\n\r\n" + details;
-                            if (!Desktop.ConfirmSettings(replacing ? "确认覆盖旧配置" : "确认项目与权限范围",
-                                details, false, form)) return;
+                                details = "旧配置无法读取。本次保存将覆盖原文件，程序的 .bak 不含旧设置。" +
+                                    "若更新尚未完成或迁移失败，请取消并保留原文件及 .bak。\r\n\r\n" + details;
+                            string title = replacing ? "确认覆盖旧配置" : policy.FieldReview ? "核对升级后的现场权限" : "确认项目与权限范围";
+                            if (!Desktop.ConfirmSettings(title, details, false, form)) return;
                         }
                         if (direct.Length > 0)
                         {
@@ -334,6 +356,9 @@ namespace OpennessDesk
                         }
                         savePolicy(draft);
                         replacing = false;
+                        policy.FieldReview = draft.FieldReview;
+                        policy.NeedsUpgrade = draft.NeedsUpgrade;
+                        policy.Generation = draft.Generation;
                         policy.Revision = draft.Revision;
                         policy.Project = draft.Project;
                         policy.SourceRoot = draft.SourceRoot;

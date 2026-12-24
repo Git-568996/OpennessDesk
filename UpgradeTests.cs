@@ -42,7 +42,7 @@ namespace OpennessDesk
                     File.GetLastWriteTimeUtc(exe).Ticks), DataProtectionScope.CurrentUser);
             PolicyReadException Failure(PolicyPhase phase, PolicyStep step, string path, string image)
             {
-                try { Policy.ReadFile(path, image, phase); }
+                try { new PolicyStore(path, image).Read(phase); }
                 catch (PolicyReadException ex)
                 {
                     Check(ex.Phase == phase && ex.Step == step, "policy failure " + phase + " / " + step);
@@ -57,46 +57,52 @@ namespace OpennessDesk
                 throw new Exception("Expected policy failure " + phase + " / " + step);
             }
 
-            var empty = Policy.ReadFile(file, exe);
+            var empty = new PolicyStore(file, exe).Read();
             Check(empty.Project == "" && empty.Plcs.Length == 0 && !File.Exists(file), "first read has no side effects");
             Check(Program.PermissionStatus(empty).Contains("Policy=Missing"), "no permissions file explicitly reported");
-            Policy.CheckSaveBase(file, exe, empty.Revision, null);
+            new PolicyStore(file, exe).CheckSaveBase(empty.Revision, null);
             Failure(PolicyPhase.Recheck, PolicyStep.Missing, file, exe);
             Failure(PolicyPhase.AfterSave, PolicyStep.Missing, file, exe);
             var blob = Protect(v5);
             File.WriteAllBytes(file, blob);
-            var read = Policy.ReadFile(file, exe);
-            Policy.CheckSaveBase(file, exe, read.Revision, null);
-            Reject<PolicyReadException>(() => Policy.CheckSaveBase(file, exe, empty.Revision, null));
+            var read = new PolicyStore(file, exe).Read();
+            new PolicyStore(file, exe).CheckSaveBase(read.Revision, null);
+            Reject<PolicyReadException>(() => new PolicyStore(file, exe).CheckSaveBase(empty.Revision, null));
             Check(Program.PermissionStatus(read).Contains("Policy=Readable"), "readable policy distinct from allow list");
             Check(read.Project == original.Project && read.SourceRoot == original.SourceRoot &&
                 read.PlcName == original.PlcName && Panel.SamePlcs(original.Plcs, read.Plcs),
                 "legacy project, default, three target bindings and encrypted credentials");
             string v6 = v5.Replace("OpennessDesk/5", "OpennessDesk/6").Replace("\nstop=", "\ntrial-download=Deny\nstop=");
-            Check(Encoding.UTF8.GetString(read.Encode()) == v6, "only new grant added, denied by default");
+            var decoded = Policy.Decode(Encoding.UTF8.GetBytes(v5));
+            Check(Encoding.UTF8.GetString(decoded.Encode()) == v6, "legacy decoder recognizes old grants before review");
             var software = Policy.Actions.Single(a => a.Key == "download-software");
-            Check(read.Until == original.Until && read.Effective(software, read.Until - 1) == Mode.Allow &&
-                read.Effective(software, read.Until) == Mode.Deny, "original expiry remains enforced");
+            Check(decoded.Until == original.Until && decoded.Effective(software, decoded.Until - 1) == Mode.Allow &&
+                decoded.Effective(software, decoded.Until) == Mode.Deny, "original expiry remains enforced");
+            Check(read.FieldReview && read.NeedsUpgrade && read.Until == 0 &&
+                Policy.Actions.Where(a => a.Field).All(a => read.Modes[a.Key] == Mode.Deny) &&
+                read.Modes["status"] == Mode.Ask && read.Modes["compile"] == Mode.Deny, "legacy grants held for review");
             string current = Path.Combine(root, "current.dat");
             File.WriteAllBytes(current, Protect(v6));
-            Check(Policy.ReadFile(current, exe, PolicyPhase.AfterSave).Encode().SequenceEqual(read.Encode()),
+            Check(new PolicyStore(current, exe).Read(PolicyPhase.AfterSave).Encode().SequenceEqual(read.Encode()),
                 "current protected layout preserves migrated settings");
-            Reject<PolicyReadException>(() => Policy.CheckSaveBase(current, exe, read.Revision, null));
-            Reject<PolicyReadException>(() => Policy.CheckSaveBase(bad, exe, read.Revision, null));
+            Reject<PolicyReadException>(() => new PolicyStore(current, exe).CheckSaveBase(read.Revision, null));
+            Reject<PolicyReadException>(() => new PolicyStore(bad, exe).CheckSaveBase(read.Revision, null));
 
             using (File.Open(file, FileMode.Open, FileAccess.Read, FileShare.None))
                 Failure(PolicyPhase.Initial, PolicyStep.Read, file, exe);
             Failure(PolicyPhase.Initial, PolicyStep.Identity, file, moved);
             File.WriteAllBytes(bad, new byte[] { 1, 2, 3 });
+            Failure(PolicyPhase.Initial, PolicyStep.Integrity, bad, exe);
+            File.WriteAllBytes(bad, Protect(v5).Take(48).ToArray());
             Failure(PolicyPhase.Initial, PolicyStep.Unprotect, bad, exe);
             File.WriteAllBytes(bad, Protect(v6.Replace("export=Ask", "export=SensitiveInvalidMode")));
             var afterSave = Failure(PolicyPhase.AfterSave, PolicyStep.Decode, bad, exe);
             Check(afterSave.Message.Contains("已写入") && afterSave.Message.Contains("勿重复保存"),
                 "post-save failure does not suggest a failed write");
             var invalid = Failure(PolicyPhase.Initial, PolicyStep.Decode, bad, exe);
-            Policy.CheckSaveBase(bad, exe, empty.Revision, invalid);
+            new PolicyStore(bad, exe).CheckSaveBase(empty.Revision, invalid);
             File.WriteAllBytes(bad, Protect(v6.Replace("export=Ask", "export=2")));
-            Reject<PolicyReadException>(() => Policy.CheckSaveBase(bad, exe, empty.Revision, invalid));
+            Reject<PolicyReadException>(() => new PolicyStore(bad, exe).CheckSaveBase(empty.Revision, invalid));
             Failure(PolicyPhase.Initial, PolicyStep.Decode, bad, exe);
 
             File.Copy(exe, moved);
@@ -110,8 +116,8 @@ namespace OpennessDesk
             var prompt = Program.ResetPrompt(unreadable);
             Check(prompt.Contains("取消") && prompt.Contains("覆盖") && prompt.Contains(".bak") &&
                 !prompt.Contains(read.Revision) && !prompt.Contains(original.InstanceName), "default draft warning");
-            Policy.CheckSaveBase(file, exe, empty.Revision, unreadable);
-            Reject<PolicyReadException>(() => Policy.CheckSaveBase(current, exe, empty.Revision, unreadable));
+            new PolicyStore(file, exe).CheckSaveBase(empty.Revision, unreadable);
+            Reject<PolicyReadException>(() => new PolicyStore(current, exe).CheckSaveBase(empty.Revision, unreadable));
             var reset = new Policy { Project = original.Project };
             reset.SetPlcs(original.Plcs.Select(x => new PlcInfo(x.Name, x.CpuType)).ToArray(), original.PlcName);
             Check(reset.Plcs.All(p => !p.HasTarget && p.PasswordBlob == "") && reset.Until == 0 &&
@@ -119,10 +125,79 @@ namespace OpennessDesk
                 "reselecting the same names does not restore grants or credentials");
             File.WriteAllText(exe, "version A");
             File.SetLastWriteTimeUtc(exe, stamp);
-            Reject<PolicyReadException>(() => Policy.CheckSaveBase(file, exe, empty.Revision, unreadable));
-            var restored = Policy.ReadFile(file, exe, PolicyPhase.Recheck);
+            Reject<PolicyReadException>(() => new PolicyStore(file, exe).CheckSaveBase(empty.Revision, unreadable));
+            var restored = new PolicyStore(file, exe).Read(PolicyPhase.Recheck);
             Check(restored.Revision == read.Revision && restored.Encode().SequenceEqual(read.Encode()) &&
                 File.ReadAllBytes(file).SequenceEqual(blob), "original identity reads untouched old package");
+
+            // An ordinary CLI read must never convert a legacy package, even when readable.
+            var store = new PolicyStore(file, exe);
+            Check(!Directory.EnumerateFiles(root, "*.xml").Any(), "legacy inspection is read only");
+            using (File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+                Reject<PolicyReadException>(() => store.Migrate(store.ReadForEdit()));
+            Check(File.ReadAllBytes(file).SequenceEqual(blob) && !Directory.EnumerateFiles(root, "*.xml").Any() &&
+                !Directory.EnumerateFiles(root, "*.tmp").Any() && !Directory.EnumerateFiles(root, "passwords-*.bin").Any(),
+                "blocked migration retains legacy data without plaintext leftovers");
+            var migrated = store.Migrate(store.ReadForEdit());
+            Check(migrated.FieldReview && !migrated.NeedsUpgrade && migrated.Generation != null &&
+                migrated.Encode().SequenceEqual(read.Encode()) && store.Read().Revision == migrated.Revision &&
+                File.ReadAllBytes(Path.Combine(root, "legacy-" + migrated.Generation + ".bak")).SequenceEqual(blob),
+                "v5 migration splits storage and retains an encrypted rollback copy");
+            Reject<PolicyReadException>(() => store.Migrate(read));
+            Reject<InvalidOperationException>(() => store.Migrate(migrated));
+            Reject<UnauthorizedAccessException>(() => new Request(new[] { "download-software", "--start" })
+                .NeedsConfirmation(store.Read(), 1));
+
+            var v4File = Path.Combine(root, "earlier.dat");
+            var v4 = v5.Split('\n').Take(5 + 11).ToArray();
+            v4[0] = "OpennessDesk/4";
+            v4[3] = "Virtual";
+            var targets = original.Plcs.Take(2).SelectMany(x => new[] {
+                x.Name, x.CpuType, x.Adapter, x.Number.ToString(), x.IP, x.Mac, "unsupported-old-password"
+            });
+            File.WriteAllBytes(v4File, Protect(string.Join("\n", v4.Concat(targets))));
+            var earlier = new PolicyStore(v4File, exe);
+            var imported = earlier.Migrate(earlier.ReadForEdit());
+            Check(imported.Project == original.Project && imported.SourceRoot == original.SourceRoot &&
+                imported.PlcName == "Virtual" && imported.Kind == BindingKind.TcpIp &&
+                imported.ForPlc("Wired").Kind == BindingKind.Physical && imported.Plcs.All(x => x.PasswordBlob.Length == 0) &&
+                imported.FieldReview && imported.Until == 0, "v4 retains legacy network bindings, drops unscoped credentials");
+
+            // Imitate the previous updater's backup with the build output (metadata only).
+            // Never launch the fixture, or inspect any installed application.
+            var old = Path.Combine(Directory.GetParent(root).Parent.FullName, "OpennessDesk.exe");
+            File.Copy(old, exe, true);
+            var packed = Protect(v6);
+            File.WriteAllBytes(current, packed);
+            string backup = Path.Combine(root, "OpennessDesk-v" + Program.Version + "-" + Guid.NewGuid().ToString("N") + ".bak");
+            string wrong = Path.Combine(root, "OpennessDesk-v0.0.1-" + Guid.NewGuid().ToString("N") + ".bak");
+            var nextImage = Path.Combine(root, "replacement.tmp");
+            File.WriteAllText(nextImage, "version C");
+            File.Replace(nextImage, exe, wrong);
+            DateTime versionC = File.GetLastWriteTimeUtc(exe);
+            var upgrade = new PolicyStore(current, exe);
+            Reject<PolicyReadException>(() => upgrade.ReadForEdit());
+            Check(File.ReadAllBytes(current).SequenceEqual(packed), "wrong backup version cannot migrate or overwrite");
+            File.Move(wrong, backup);
+            Failure(PolicyPhase.Initial, PolicyStep.Unprotect, current, exe);
+            var pending = upgrade.ReadForEdit();
+            Check(pending.NeedsUpgrade && pending.FieldReview && File.ReadAllBytes(current).SequenceEqual(packed),
+                "backup assists validated settings import only");
+            var converted = upgrade.Migrate(pending);
+            Check(converted.FieldReview && converted.Project == original.Project && converted.SourceRoot == original.SourceRoot &&
+                converted.PlcName == original.PlcName && Panel.SamePlcs(converted.Plcs, original.Plcs) &&
+                converted.Until == 0 && Policy.Actions.Where(a => a.Field).All(a => converted.Modes[a.Key] == Mode.Deny),
+                "v6 backup migration retains all targets and encrypted credentials without field grants");
+            var approved = Policy.Decode(converted.Encode());
+            approved.Modes["download-software"] = approved.Modes["start"] = Mode.Allow;
+            var allowed = upgrade.Save(approved, converted.Revision);
+            File.WriteAllText(exe, "version D");
+            var reviewed = upgrade.Migrate(upgrade.ReadForEdit());
+            Check(reviewed.FieldReview && reviewed.Generation == allowed.Generation &&
+                Panel.SamePlcs(reviewed.Plcs, original.Plcs), "subsequent upgrade reuses verified project and vault");
+            File.WriteAllText(exe, "version C");
+            File.SetLastWriteTimeUtc(exe, versionC);
+            Check(upgrade.Read().Modes["start"] == Mode.Deny, "prior grants cannot reappear on rollback");
         }
     }
 }

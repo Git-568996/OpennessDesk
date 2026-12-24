@@ -33,12 +33,12 @@ namespace OpennessDesk
         internal const string RestoreEvent = null;
         internal static string Home;
         internal static Action<Form> Scenario, Editor;
-        internal static bool Approve = true;
+        internal static bool Approve = true, ApproveField = true;
         internal static string Error, Prompt;
         internal static bool ConfirmSettings(string title, string details, bool field, Form owner)
         {
             Prompt = title + "\n" + details;
-            return Approve;
+            return Approve && (!field || ApproveField);
         }
         internal static void SaveError(Form owner, Exception error) => Error = error.Message;
 
@@ -430,6 +430,92 @@ namespace OpennessDesk
             Desktop.Error = Desktop.Prompt = null;
         }
 
+        private static void ExerciseUpgradeReview()
+        {
+            // Model an in-memory legacy import. The UI must treat the saved credential as opaque.
+            string blob = Convert.ToBase64String(Encoding.ASCII.GetBytes("mock ciphertext"));
+            var lab = new PlcInfo("Lab", Model) { PasswordBlob = blob };
+            Instance().Assign(lab);
+            var prior = new Policy { Project = a, SourceRoot = sources, Until = DateTime.UtcNow.AddHours(2).Ticks };
+            prior.SetPlcs(new[] { lab }, lab.Name);
+            prior.Modes["apply"] = Mode.Deny;
+            prior.Modes["status"] = prior.Modes["download-software"] = prior.Modes["trial-download"] = Mode.Allow;
+            prior.Modes["start"] = Mode.Ask;
+            var policy = Policy.Decode(prior.Encode());
+            policy.RequireReview();
+            int before = writes;
+            trust = "MATCH";
+            Run(policy, f => {
+                var overview = Find<Label>(f, "状态页升级提示");
+                var review = Find<Label>(f, "现场权限升级提示");
+                var summary = Find<Label>(f, "已保存的现场权限");
+                var expiry = Find<ComboBox>(f, "现场直接授权期限");
+                var download = Find<ComboBox>(f, "完整软件下载");
+                bool AllDenied() => Policy.Actions.Where(op => op.Field).All(op =>
+                    Find<ComboBox>(f, op.Title).SelectedIndex == (int)Mode.Deny);
+                Check(overview.Visible && overview.Text.Contains("核对 PLC 绑定") && summary.Text.Contains("全部禁止") &&
+                    summary.Text.Contains("待核对") && Find<Label>(f, "博图长期授权").Text == "已长期授权",
+                    "upgrade blocks field operations independently of portal trust");
+                Check(Find<TextBox>(f, "已保存的工程文件").Text == a && Find<TextBox>(f, "已保存的源文件根目录").Text == sources &&
+                    Find<TextBox>(f, "已保存的网卡或仿真实例").Text.Contains("LabSim") &&
+                    Find<TextBox>(f, "已保存的默认 PLC IP").Text == Instance().IP, "upgrade retains project and Softbus target");
+                Capture(f, "upgrade-status");
+                Click(f, "项目设置");
+                Check(Shows(f, "本机明文 XML") && Shows(f, "配置目录的读取权限"), "local storage disclosure in settings");
+                Click(f, "离线工程");
+                Check(Find<ComboBox>(f, "读取工程").SelectedIndex == (int)Mode.Ask &&
+                    Find<ComboBox>(f, "写回原工程").SelectedIndex == (int)Mode.Deny, "offline grants downgraded, denials preserved");
+                Click(f, "现场 PLC");
+                Desktop.Editor = d => {
+                    var instances = Find<ListView>(d, "本机 Softbus 实例");
+                    Wait(() => instances.Items.Count == 1, "retained mock Softbus instance");
+                    Check(Shows(d, "已加密") && Find<TextBox>(d, "PLC 访问密码").TextLength == 0, "retained password is masked");
+                    Click(d, "清除密码");
+                    Check(Shows(d, "保存后清除"), "removal is a draft");
+                    Click(d, "取消");
+                };
+                Find<Button>(f, "指定地址 Lab").PerformClick();
+                Check(!Button(f, "撤销修改").Enabled && policy.PasswordBlob == blob, "cancelled password removal retains binding");
+                Click(f, "现场权限");
+                Check(review.Visible && review.Text.Contains("下载（含副本）和启停") && AllDenied() && !expiry.Enabled &&
+                    expiry.SelectedIndex == 1, "upgrade requires new field selections and lifetime");
+                Capture(f, "upgrade-field");
+                Desktop.Approve = false;
+                Click(f, "保存设置");
+                Check(writes == before && policy.FieldReview && review.Visible && Desktop.Prompt.Contains("核对升级后的现场权限") &&
+                    Desktop.Prompt.Contains("LabSim") && Desktop.Prompt.Contains("已设密码") && !Desktop.Prompt.Contains(blob),
+                    "cancelled review shows binding without exposing credentials");
+                Desktop.Approve = true;
+                download.SelectedIndex = (int)Mode.Allow;
+                Click(f, "状态");
+                Check(overview.Visible && summary.Text.Contains("全部禁止"), "draft permission never changes the saved summary");
+                Click(f, "现场权限");
+                Check(review.Visible && download.SelectedIndex == (int)Mode.Allow && expiry.Enabled,
+                    "review navigation preserves explicit draft");
+                Desktop.ApproveField = false;
+                Click(f, "保存设置");
+                Check(writes == before && policy.FieldReview && Desktop.Prompt.Contains("确认现场直接授权"),
+                    "review cannot bypass direct authorization confirmation");
+                Desktop.ApproveField = true;
+                Click(f, "撤销修改");
+                Check(AllDenied() && !expiry.Enabled && review.Visible, "undo retains upgrade block");
+                download.SelectedIndex = (int)Mode.Ask;
+                Click(f, "保存设置");
+                Check(writes == before + 1 && !policy.FieldReview && !review.Visible && !persisted.FieldReview &&
+                    Desktop.Prompt.Contains("完整软件下载") && persisted.PasswordBlob == blob && persisted.Kind == BindingKind.Softbus &&
+                    persisted.Project == a && persisted.SourceRoot == sources, "explicit review retains the unchanged credential and target");
+                Check(persisted.Modes["apply"] == Mode.Deny && persisted.Modes["status"] == Mode.Ask &&
+                    persisted.Modes["download-software"] == Mode.Ask &&
+                    Policy.Actions.Where(op => op.Field && op.Key != "download-software").All(op => persisted.Modes[op.Key] == Mode.Deny),
+                    "review grants only the selected permission");
+                Click(f, "状态");
+                Check(!overview.Visible && summary.Text == "每次确认 1 项", "successful review clears overview notice");
+                Click(f, "现场权限");
+                Check(!review.Visible && !expiry.Enabled && download.SelectedIndex == (int)Mode.Ask,
+                    "saved review stays cleared across pages");
+            });
+        }
+
         // In-memory responses only. This handler has no transport or real credentials.
         private sealed class ReleaseFixtures : HttpMessageHandler
         {
@@ -600,11 +686,12 @@ namespace OpennessDesk
                 int beforeResize = mock.Requests;
                 form.ClientSize = new Size(510, 680);
                 SwitchPages();
-                var notices = new[] { "更新影响", "更新后核对", "更新备份" }.Select(name => Find<Label>(form, name)).ToArray();
+                var notices = new[] { "更新影响", "更新后核对", "更新后配置", "更新备份" }.Select(name => Find<Label>(form, name)).ToArray();
                 string pageText = string.Join("\n", notices.Select(label => label.Text));
-                foreach (var phrase in new[] { "暂停命令", "更换 EXE", "旧设置可能无法读取", "授权不会自动继承",
-                    "工程、源目录、PLC 绑定、密码和权限可能需要重设", "先运行 doctor 和 permissions",
-                    "单独核对博图允许列表", "再决定是否保存", ".bak 仅备份旧程序", "不会迁移 permissions.bin" })
+                foreach (var phrase in new[] { "暂停命令", "下载（含副本）和启停一律禁止", "核对 PLC 绑定", "“现场权限”重新选择并保存",
+                    "离线直接授权改为每次确认", "禁止项保持禁止", "工程路径、源目录和 PLC 绑定", "本机明文 XML", "配置目录的读取权限",
+                    "密码按当前用户和目标单独加密", "操作权限独立保护", "先运行 doctor 和 permissions", "单独核对博图允许列表",
+                    "OpennessDesk-v*.bak", "原 Windows 用户自动迁移", "保留加密备份", "失败时请勿覆盖" })
                     Check(pageText.Contains(phrase) && prompt.Contains(phrase), "upgrade guidance on page and confirmation " + phrase);
                 Check(notices.All(label => label.Visible && label.Right <= tabs.SelectedTab.ClientSize.Width &&
                     label.Height >= label.GetPreferredSize(new Size(label.Width, 0)).Height) &&
@@ -647,6 +734,7 @@ namespace OpennessDesk
                 persisted.Until = DateTime.UtcNow.AddMinutes(-5).Ticks;
                 Run(Policy.Decode(persisted.Encode()), Reopen);
                 ExerciseRecovery();
+                ExerciseUpgradeReview();
                 ExerciseUpdates();
                 Check(!AppDomain.CurrentDomain.GetAssemblies().Any(x => x.GetName().Name.StartsWith("Siemens.")),
                     "No Siemens runtime loaded");
