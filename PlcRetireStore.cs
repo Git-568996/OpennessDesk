@@ -6,6 +6,7 @@ using Siemens.Engineering.CrossReference;
 using Siemens.Engineering.SW;
 using Siemens.Engineering.SW.Blocks;
 using Siemens.Engineering.SW.Types;
+using Relation = OpennessDesk.RetireEdge.Relation;
 
 namespace OpennessDesk
 {
@@ -18,7 +19,10 @@ namespace OpennessDesk
         private readonly RetirePlan plan;
         private readonly Action guard;
         private readonly Dictionary<string, PlcBlock> blocks = new Dictionary<string, PlcBlock>(StringComparer.Ordinal);
+        private readonly Dictionary<string, RetireBlock> inventory = new Dictionary<string, RetireBlock>(StringComparer.Ordinal);
         private ILookup<string, PlcType> types;
+        private ILookup<string, PlcType> Types => types ??
+            (types = Portal.Types(software.TypeGroup).ToLookup(t => t.Name, StringComparer.Ordinal));
         public string Plc => software.Name;
 
         internal PlcRetireStore(string original, string cpu, PlcSoftware software, RetirePlan plan, Action guard)
@@ -41,6 +45,7 @@ namespace OpennessDesk
             string plc = Plc;
             var result = new List<RetireBlock>();
             blocks.Clear();
+            inventory.Clear();
             types = null; // Never carry type proxies across an import or a deletion.
             void Walk(PlcBlockGroup group, string path)
             {
@@ -63,18 +68,40 @@ namespace OpennessDesk
                             b.ProgrammingLanguage.ToString(), instance,
                             service.GetFingerprints().Select(f => (f.Id.ToString(), f.Value)));
                     }
-                    result.Add(new RetireBlock(name, kind, number, path, instance, identity));
+                    var entry = new RetireBlock(name, kind, number, path, instance, identity);
+                    inventory.Add(name, entry);
+                    result.Add(entry);
                 }
                 foreach (var child in group.Groups) Walk(child, path + "/" + Uri.EscapeDataString(child.Name));
             }
             Walk(software.BlockGroup, "");
+            // InstanceOfName can also designate a UDT. Do not decide ownership
+            // from a display name, or when the type namespace is ambiguous.
+            var selected = new HashSet<string>(plan.Rows.Select(r => r.Name), StringComparer.Ordinal);
+            foreach (var db in result.Where(b => b.InstanceOf != null))
+            {
+                if (!selected.Contains(db.Name) && !selected.Contains(db.InstanceOf)) continue;
+                inventory.TryGetValue(db.InstanceOf, out var owner);
+                var candidates = Types.Where(g => string.Equals(g.Key, db.InstanceOf, StringComparison.OrdinalIgnoreCase))
+                    .SelectMany(g => g).ToArray();
+                if (candidates.Length > 1 || (candidates.Length == 1 && !candidates[0].IsConsistent) ||
+                    result.Any(b => b.Name != db.InstanceOf && string.Equals(b.Name, db.InstanceOf, StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidDataException($"实例类型不唯一或不一致 {db.Name} InstanceOfName={db.InstanceOf}");
+                db.RequireOwner(owner, candidates.SingleOrDefault()?.Name);
+                if (owner != null && (!(blocks[owner.Name] is FB) || !blocks[owner.Name].IsConsistent ||
+                    result.Count(b => b.Slot == owner.Slot) != 1))
+                    throw new InvalidDataException($"所属 FB 不唯一或不一致 {db.Name} InstanceOfName={db.InstanceOf} Owner={owner.Key}");
+            }
             return result.ToArray();
         }
 
-        private static IEnumerable<SourceObject> Descendants(SourceObject root)
+        private static IEnumerable<(SourceObject Source, int Depth, string Path)> Descendants(
+            SourceObject source, int depth = 0, string parent = null)
         {
-            yield return root;
-            foreach (var child in root.Children.SelectMany(Descendants)) yield return child;
+            string path = parent == null ? source.Name : parent + "/" + source.Name;
+            yield return (source, depth, path);
+            foreach (var child in source.Children)
+                foreach (var item in Descendants(child, depth + 1, path)) yield return item;
         }
 
         internal enum Peer { Missing, Other, LocalBlock, ExternalBlock, LocalUdt, UnverifiedUdt }
@@ -93,8 +120,7 @@ namespace OpennessDesk
                     ? Peer.LocalBlock : Peer.ExternalBlock;
             if (underlying is PlcType type)
             {
-                if (types == null) types = Portal.Types(software.TypeGroup).ToLookup(t => t.Name, StringComparer.Ordinal);
-                return MatchesType(types, type.Name, type) && type.IsConsistent
+                return MatchesType(Types, type.Name, type) && type.IsConsistent
                     ? Peer.LocalUdt : Peer.UnverifiedUdt;
             }
             return underlying == null ? Peer.Missing : Peer.Other;
@@ -102,30 +128,38 @@ namespace OpennessDesk
 
         // The same peer can occur at several locations with different directions.
         // Only a verified type dependency is exempt from the block-instance check.
-        internal static IEnumerable<(string From, string To)> BlockEdges(string target, string blockName, Peer peer,
-            IEnumerable<(ReferenceType Type, Access Access)> locations, Func<string> context)
+        internal static IEnumerable<RetireEdge> BlockEdges(RetireBlock target, RetireBlock other, Peer peer,
+            bool root, IEnumerable<(ReferenceType Type, Access Access, string Location, bool Direct)> locations, string context)
         {
             bool any = false;
             foreach (var location in locations)
             {
                 any = true;
                 var type = location.Type;
-                bool outgoing = type == ReferenceType.Uses || type == ReferenceType.InstanceType;
-                bool incoming = type == ReferenceType.UsedBy || type == ReferenceType.TypeInstance;
-                if (outgoing && peer == Peer.LocalUdt) continue;
+                if ((type == ReferenceType.Uses || type == ReferenceType.InstanceType) && peer == Peer.LocalUdt) continue;
                 // Preserve the existing handling of outgoing tags and text-only member uses.
                 if (type == ReferenceType.Uses && (peer == Peer.Other || peer == Peer.Missing)) continue;
-                if ((!incoming && !outgoing) || peer != Peer.LocalBlock || string.IsNullOrWhiteSpace(blockName))
+                string detail = $"Query={target.Key} {target.Name} ReferenceType={type} Access={location.Access} " +
+                    $"Peer={peer} {context} Direct={location.Direct} {location.Location}";
+                Relation relation;
+                switch (type)
                 {
-                    string reason = incoming || outgoing ? "外部或无法定位的交叉引用" : "无法判定引用方向";
-                    throw new InvalidDataException($"{reason} {target} ReferenceType={type} Access={location.Access} Peer={peer} {context()}");
+                    case ReferenceType.Uses: relation = Relation.Uses; break;
+                    case ReferenceType.UsedBy: relation = Relation.UsedBy; break;
+                    case ReferenceType.TypeInstance: relation = Relation.TypeInstance; break;
+                    case ReferenceType.InstanceType: relation = Relation.InstanceType; break;
+                    default: throw new InvalidDataException("无法判定引用方向 " + detail);
                 }
-                yield return incoming ? (blockName, target) : (target, blockName);
+                if (peer != Peer.LocalBlock || other == null)
+                    throw new InvalidDataException("外部或无法定位的交叉引用 " + detail);
+                yield return RetireEdge.Location(target, other, relation, root && location.Direct,
+                    location.Access == Access.Declaration,
+                    $"{detail} Other={other.Key} {other.Name} InstanceOfName={target.InstanceOf ?? other.InstanceOf ?? "-"}");
             }
-            if (!any) throw new InvalidDataException($"交叉引用缺少位置 {target} Peer={peer} {context()}");
+            if (!any) throw new InvalidDataException($"交叉引用缺少位置 {target.Name} Peer={peer} {context}");
         }
 
-        public IEnumerable<(string From, string To)> References(string name)
+        public IEnumerable<RetireEdge> References(string name)
         {
             guard();
             var target = blocks[name];
@@ -136,17 +170,23 @@ namespace OpennessDesk
                 throw new InvalidDataException("交叉引用根对象缺失或不符 " + name);
             // Children (e.g. members of a DB) can be text-only. Still inspect every
             // location. A name alone can never grant membership of this PLC.
-            var root = result.Sources[0];
-            foreach (var source in Descendants(root))
+            foreach (var (source, depth, path) in Descendants(result.Sources[0]))
                 foreach (var reference in source.References)
                 {
                     var underlying = reference.UnderlyingObject;
                     var peer = Resolve(underlying);
-                    string Context() => $"Scope={(ReferenceEquals(root, source) ? "Root" : "Member")} Source={source.Name} " +
+                    var other = peer == Peer.LocalBlock ? inventory[((PlcBlock)underlying).Name] : null;
+                    bool root = depth == 0 && source.Name == name && other != null && reference.Name == other.Name;
+                    string context = $"Scope={(depth == 0 ? "Root" : "Member")} Depth={depth} Source={path} " +
                         $"Device={reference.Device} Name={reference.Name} TypeName={reference.TypeName} " +
-                        $"Underlying={underlying?.GetType().Name ?? "null"}";
-                    foreach (var edge in BlockEdges(name, (underlying as PlcBlock)?.Name, peer,
-                        reference.Locations.Select(l => (l.ReferenceType, l.Access)), Context))
+                        $"Underlying={underlying?.GetType().Name ?? "null"} BlockRoots={root}";
+                    foreach (var edge in BlockEdges(inventory[name], other, peer, root,
+                        reference.Locations.Select(l => {
+                            var alias = l.ReferencedAs;
+                            return (l.ReferenceType, l.Access,
+                                $"Location={l.Name} ReferenceLocation={l.ReferenceLocation} ReferencedAs={alias?.GetType().Name ?? "-"}",
+                                alias == null || target.Equals(alias) || (underlying != null && underlying.Equals(alias)));
+                        }), context))
                         yield return edge;
                 }
         }

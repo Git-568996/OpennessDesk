@@ -36,9 +36,12 @@ namespace OpennessDesk
         private static void CheckReferenceTypes()
         {
             const string context = "Scope=Member Source=Options Device=Lab Name=SharedOptions TypeName=UDT";
+            var db = new RetireBlock("State", "InstanceDB", 22, "", "Control", null);
+            var fb = new RetireBlock("Control", "FB", 10, "", null, null);
             (string From, string To)[] Edges(Peer peer, params ReferenceType[] types) =>
-                PlcRetireStore.BlockEdges("State", peer == Peer.LocalBlock || peer == Peer.ExternalBlock ? "Control" : null,
-                    peer, types.Select(t => (t, Access.Declaration)), () => context).ToArray();
+                PlcRetireStore.BlockEdges(db, peer == Peer.LocalBlock || peer == Peer.ExternalBlock ? fb : null,
+                    peer, false, types.Select(t => (t, Access.Declaration, "Location=Options", true)), context)
+                    .Select(e => (e.From, e.To)).ToArray();
             foreach (ReferenceType type in Enum.GetValues(typeof(ReferenceType)))
             {
                 if (type == ReferenceType.UsedBy || type == ReferenceType.TypeInstance)
@@ -63,8 +66,9 @@ namespace OpennessDesk
             // A DB field and its owning FB may both consume the same UDT. Keep
             // the real DB -> FB edge, without adding the shared type to the graph.
             var graph = Edges(Peer.LocalUdt, ReferenceType.Uses, ReferenceType.InstanceType)
-                .Concat(PlcRetireStore.BlockEdges("Control", null, Peer.LocalUdt,
-                    new[] { (ReferenceType.InstanceType, Access.Declaration) }, () => context))
+                .Concat(PlcRetireStore.BlockEdges(fb, null, Peer.LocalUdt, false,
+                    new[] { (ReferenceType.InstanceType, Access.Declaration, "Location=Options", true) }, context)
+                    .Select(e => (e.From, e.To)))
                 .Concat(Edges(Peer.LocalBlock, ReferenceType.InstanceType)).ToArray();
             Check(graph.Length == 1 && graph.Single() == ("State", "Control"), "DB and FB retain shared UDT");
             foreach (var type in new[] { ReferenceType.UsedBy, ReferenceType.TypeInstance, ReferenceType.Unknown,
@@ -92,6 +96,38 @@ namespace OpennessDesk
                 !PlcRetireStore.MatchesType(known, "sharedoptions", udt) &&
                 !PlcRetireStore.MatchesType(new[] { udt, new object() }.ToLookup(t => "SharedOptions"), "SharedOptions", udt),
                 "name-only, missing, foreign and ambiguous UDT proxies cannot establish ownership");
+
+            RetireEdge[] FromRoot(RetireBlock source, RetireBlock other, params ReferenceType[] types) =>
+                PlcRetireStore.BlockEdges(source, other, Peer.LocalBlock, true,
+                    types.Select(t => (t, Access.Declaration, "Location=Interface", true)), "Scope=Root").ToArray();
+            foreach (var type in new[] { ReferenceType.TypeInstance, ReferenceType.InstanceType })
+            {
+                var a = FromRoot(db, fb, type).Single();
+                var b = FromRoot(fb, db, type).Single();
+                Check(a.From == db.Name && a.To == fb.Name && b.From == db.Name && b.To == fb.Name &&
+                    a.Reoriented != b.Reoriented, "verified whole-block ownership from either root " + type);
+                Reject<InvalidDataException>(() => FromRoot(db, new RetireBlock("Other", "FB", 11, "", null, null), type));
+                Reject<InvalidDataException>(() => FromRoot(db, fb, type, ReferenceType.Unknown));
+                Reject<InvalidDataException>(() => PlcRetireStore.BlockEdges(db, fb, Peer.ExternalBlock, true,
+                    new[] { (type, Access.Declaration, "", true) }, "Scope=Root").ToArray());
+            }
+            var indirect = PlcRetireStore.BlockEdges(db, fb, Peer.LocalBlock, true,
+                new[] { (ReferenceType.TypeInstance, Access.Declaration, "Location=Alias", false) }, "Scope=Root").Single();
+            Check(!indirect.Reoriented && indirect.To == db.Name, "indirect reference is not an ownership declaration");
+            foreach (var access in Enum.GetValues(typeof(Access)).Cast<Access>().Concat(new[] { (Access)999 }))
+            {
+                if (access == Access.Declaration) continue;
+                var edge = PlcRetireStore.BlockEdges(db, fb, Peer.LocalBlock, true,
+                    new[] { (ReferenceType.TypeInstance, access, "Location=Use", true) }, "Scope=Root").Single();
+                Check(!edge.Reoriented && edge.From == fb.Name && edge.To == db.Name,
+                    "non-declaration retains reverse direction " + access);
+            }
+            foreach (var pair in new[] {
+                FromRoot(db, fb, ReferenceType.TypeInstance, ReferenceType.UsedBy),
+                FromRoot(fb, db, ReferenceType.Uses, ReferenceType.InstanceType) })
+                Check(pair.Single(e => e.To == db.Name).From == fb.Name &&
+                    pair.Single(e => e.To == fb.Name).From == db.Name,
+                    "a separate access by the owner survives declaration normalization");
         }
 
         private static void CheckPasswordBinding(DirectoryInfo directory)

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using Relation = OpennessDesk.RetireEdge.Relation;
 
 namespace OpennessDesk
 {
@@ -136,12 +137,14 @@ namespace OpennessDesk
             };
             internal readonly List<string> Deleted = new List<string>();
             internal Action<string> After;
+            internal Func<string, IEnumerable<RetireEdge>> Locations = name => Array.Empty<RetireEdge>();
             internal bool Unknown;
             public RetireBlock[] Read(bool fingerprints, string target = null) => Blocks.ToArray();
-            public IEnumerable<(string From, string To)> References(string name)
+            public IEnumerable<RetireEdge> References(string name)
             {
                 if (Unknown) throw new InvalidDataException("unavailable cross references");
-                return Edges.Where(e => e.From == name || e.To == name);
+                return Edges.Where(e => e.From == name || e.To == name)
+                    .Select(e => new RetireEdge(e.From, e.To, "Query=" + name)).Concat(Locations(name));
             }
             public void Delete(RetirePlan.Row row)
             {
@@ -185,6 +188,7 @@ namespace OpennessDesk
             var incompatible = new Request(new[] { "apply", "--plc", "Lab", "block:input.xml" });
             Reject<UnauthorizedAccessException>(() => plan.RequireScope(incompatible, copy, "Lab"));
             RetireRun Start() => new RetireRun(plan, execute, copy, "Lab", log.Add);
+            CheckOwnership(Start, log, copy);
             foreach (var change in new Action<SimulatedBlocks>[] {
                 s => s.Plc = "Other",
                 s => s.Blocks.RemoveAt(1),
@@ -196,6 +200,7 @@ namespace OpennessDesk
                 s => s.Edges.Add(("External", "State")),
                 s => s.Edges.Add(("Control", "Control")),
                 s => s.Edges.Add(("Control", "Cycle")),
+                s => s.Edges.Add(("Control", "State")),
                 s => s.Edges.RemoveAll(e => e.To == "State"),
                 s => s.Blocks.Add(new RetireBlock("Extra", "InstanceDB", 11, "", "Control", new string('5', 64))),
                 s => s.Blocks.Add(new RetireBlock("Another", "GlobalDB", 10, "", null, new string('6', 64))),
@@ -301,6 +306,99 @@ namespace OpennessDesk
             Reject<InvalidDataException>(() => Identity(""));
             Reject<InvalidDataException>(() => Identity("", ("Comments", "1")));
             Reject<InvalidDataException>(() => Identity("", ("Code", "1"), ("Code", "2")));
+        }
+
+        private static void CheckOwnership(Func<RetireRun> start, List<string> log, TrialCopy copy)
+        {
+            var model = new SimulatedBlocks();
+            var db = model.Blocks[1];
+            var fb = model.Blocks[2];
+            var different = new RetireBlock("Other", "FB", 20, "", null, null);
+            var wrongCase = new RetireBlock("control", "FB", 10, "", null, null);
+            var wrongKind = new RetireBlock("Control", "FC", 10, "", null, null);
+            foreach (var invalid in new[] { different, wrongCase, wrongKind })
+            {
+                Reject<InvalidDataException>(() => RetireEdge.Instance(db, invalid));
+                Reject<InvalidDataException>(() => db.RequireOwner(invalid, null));
+            }
+            db.RequireOwner(fb, null);
+            db.RequireOwner(null, db.InstanceOf);
+            Reject<InvalidDataException>(() => db.RequireOwner(null, null));
+            Reject<InvalidDataException>(() => db.RequireOwner(null, "Other"));
+            Reject<InvalidDataException>(() => db.RequireOwner(fb, db.InstanceOf));
+            Reject<InvalidDataException>(() => RetireEdge.Location(db, different, Relation.TypeInstance, true, true, "root"));
+            Reject<InvalidDataException>(() => RetireEdge.Location(wrongCase, db, Relation.InstanceType, true, true, "root"));
+            Reject<InvalidDataException>(() => RetireEdge.Location(db, fb, (Relation)999, true, true, "unknown"));
+            var member = RetireEdge.Location(db, different, Relation.InstanceType, false, true, "nested");
+            Check(member.From == db.Name && member.To == different.Name, "member type can differ from the DB owner");
+
+            const string declaration = "Scope=Root Access=Declaration";
+            var dbSide = RetireEdge.Location(db, fb, Relation.TypeInstance, true, true, declaration);
+            var fbSide = RetireEdge.Location(fb, db, Relation.InstanceType, true, true, declaration);
+            var ordinary = RetireEdge.Location(fb, db, Relation.TypeInstance, true, true, declaration);
+            Check(!ordinary.Reoriented && dbSide.Reoriented && fbSide.Reoriented &&
+                new[] { dbSide, fbSide, ordinary }.All(e => e.From == db.Name && e.To == fb.Name),
+                "instance ownership is independent of query side");
+            model.Locations = name => !model.Blocks.Contains(db) ? Array.Empty<RetireEdge>() :
+                name == db.Name ? new[] { dbSide } : name == fb.Name ? new[] { fbSide } : Array.Empty<RetireEdge>();
+            log.Clear();
+            var run = start();
+            run.Inspect(model, false);
+            run.Inspect(model, true);
+            run.Delete(model, () => { });
+            Check(model.Deleted.SequenceEqual(new[] { "Cycle", "State", "Control" }) &&
+                log.Any(s => s.Contains("Rule=InstanceDeclaration") && s.Contains("Raw=Control→State")),
+                "both declaration views, ownership scan and immediate checks agree");
+
+            const string details = "Scope=Member Depth=2 Source=State/Options/Flag Location=Contact";
+            foreach (var reverse in new[] {
+                RetireEdge.Location(db, fb, Relation.TypeInstance, false, true, details),
+                RetireEdge.Location(fb, db, Relation.InstanceType, false, true, details),
+                RetireEdge.Location(db, fb, Relation.UsedBy, true, true, "ReferenceType=UsedBy"),
+                RetireEdge.Location(fb, db, Relation.Uses, true, true, "ReferenceType=Uses"),
+                RetireEdge.Location(db, fb, Relation.TypeInstance, true, false, "Access=Read"),
+                RetireEdge.Location(fb, db, Relation.Uses, false, false, "Access=Write") })
+            {
+                Check(!reverse.Reoriented && reverse.From == fb.Name && reverse.To == db.Name,
+                    "uncertain or real reverse edge is never normalized");
+                foreach (bool reverseFirst in new[] { true, false })
+                {
+                    var store = new SimulatedBlocks();
+                    store.Locations = name => name != fb.Name ? Array.Empty<RetireEdge>() :
+                        reverseFirst ? new[] { reverse, fbSide } : new[] { fbSide, reverse };
+                    log.Clear();
+                    Reject<InvalidDataException>(() => start().Inspect(store, false));
+                    Check(store.Deleted.Count == 0 && log.Last().Contains(reverse.Evidence) &&
+                        log.Last().Contains("Opposite=State→Control"), "diagnose both directions regardless of location order");
+                }
+            }
+
+            // Only the FB side reports a new read, after the previous delete.
+            var ownerRead = new RetireEdge(fb.Name, db.Name, "ReferenceType=Uses Access=Read");
+            var changed = new SimulatedBlocks();
+            changed.Locations = name => name == fb.Name && changed.Deleted.Count != 0 ?
+                new[] { ownerRead } : Array.Empty<RetireEdge>();
+            var pending = start();
+            pending.Inspect(changed, false);
+            pending.Inspect(changed, true);
+            Reject<InvalidDataException>(() => pending.Delete(changed, () => { }));
+            Check(changed.Deleted.SequenceEqual(new[] { "Cycle" }), "recheck owner immediately before deleting DB");
+
+            var request = new Request(new[] { "trial", "--plc", "Lab", "--review-retire", "pick.tsv" });
+            var pick = RetirePlan.Parse(request, Encoding.UTF8.GetBytes(RetirePlan.Selection +
+                "\nLab\tOB\t30\tCycle\nLab\tInstanceDB\t10\tState"), Array.Empty<string>());
+            var retained = new SimulatedBlocks();
+            retained.Locations = name => name == fb.Name ? new[] { ownerRead } : Array.Empty<RetireEdge>();
+            var review = new RetireRun(pick, request, copy, "Lab", log.Add);
+            Reject<InvalidDataException>(() => review.Inspect(retained, false));
+            Check(log.Last().Contains("清单外引用") && log.Last().Contains(ownerRead.Evidence),
+                "a retained FB can report a one-sided access to the retiring DB");
+            retained.Locations = name => name == fb.Name ? new[] { fbSide } : Array.Empty<RetireEdge>();
+            log.Clear();
+            review = new RetireRun(pick, request, copy, "Lab", log.Add);
+            review.Inspect(retained, false);
+            Check(log.Any(s => s.Contains(fbSide.Evidence)) && retained.Deleted.Count == 0,
+                "a declaration reported only by the retained owner is audited");
         }
     }
 }

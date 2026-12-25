@@ -42,7 +42,24 @@ Lab	FB	12	OldLogic
 
 从 1.3.6 起，实例 DB 和 FB 的成员可以共用同一个 PLC 数据类型（UDT）。工具仅在当前 PLC 中找到唯一同名、对象相符且状态一致的 `PlcType` 时，才将指向它的 `Uses` 或 `InstanceType` 识别为正向类型依赖。共享类型不进入退役清单，实例 DB 对所属 FB 的依赖仍保留。即使同一对象已有明确的正向引用，其他位置的反向或未知类型引用仍会阻止退役。
 
-若交叉引用检查拒绝操作，可从日志的 `ReferenceType`、`Access`、`Peer` 和 `Scope` 判断被拒绝的方向、访问方式、对象分类及所在层级。`Source`、`Device`、`Name` 和 `TypeName` 可能含有工程标识，分享日志前请先脱敏。
+### 实例 DB 与所属 FB 的方向
+
+按 [V21 实例 DB 说明](https://docs.tia.siemens.cloud/r/en-us/v21/programming-basics/blocks-in-the-user-program/instance-data-blocks?contentId=qlit1RUsR5c7B9PaQ90WPg)，FB 的声明决定实例 DB 结构。清单按依赖方向写作 `实例 DB → 所属 FB`，先退役实例 DB。即使没有调用点，也会按 `InstanceOfName` 独立检查实例。检查覆盖保留的所属 FB，删除实例 DB 前会再次查询两侧。
+
+| 相对当前查询对象的关系 | 常规依赖方向 |
+| --- | --- |
+| `Uses`、`InstanceType` | 当前对象 → 关联对象 |
+| `UsedBy`、`TypeInstance` | 关联对象 → 当前对象 |
+
+从 1.3.7 起，只有同时符合以下条件，工具才把表面反向的类型声明按 `实例 DB → 所属 FB` 归并，并在日志中记录 `Rule=InstanceDeclaration` 和原始方向 `Raw`。
+
+- 双方是本 PLC 内已核实的实例 DB 和 FB，实例归属逐字匹配。归属缺失、块与 UDT 同名导致歧义或根类型关系与归属不符时中止。
+- 两端是块根对象，显示名称与工程对象名称一致，该位置没有指向第三方的别名。
+- 该位置为 `TypeInstance` 或 `InstanceType`，访问方式明确为 `Declaration`。
+
+[Openness V21 交叉引用接口](https://docs.tia.siemens.cloud/r/zh-cn/v21/tia-portal-openness-用于工程组态工作流自动化的-api/tia-portal-openness-api/plc-设备的数据访问函数/用于访问-plc-服务的函数/获取-step7-的交叉引用)对成员可能只提供文本。程序逐层扫描，不将成员位置合并成块根声明。普通 `Uses`、`UsedBy`、读写或调用仍按各自方向处理，未知关系会中止。如果 FB 确实访问自己的实例 DB，就同时存在两个相反方向的依赖，交换行序也无法通过。
+
+若预审被拒绝，请核对 `Query`、`ReferenceType`、`Access`、`Peer`、`Scope`、`Depth` 和 `ReferenceLocation`。双向依赖还会列出 `Opposite`。实际工程中的枚举值和层级仍需在 V21 预审日志中核实。对象名、成员路径、位置和设备名可能含有工程标识，分享前请先脱敏。
 
 **人工核对必须覆盖工具看不到的关系。** [西门子说明](https://docs.tia.siemens.cloud/r/en-us/v21/editing-project-data/using-cross-references/using-cross-references)指出可显示的对象与所安装产品有关。交叉引用无法证明没有运行时动态寻址、工程外部访问或未建模的订阅。删除 OB 还可能导致[对应事件不再被处理](https://docs.tia.siemens.cloud/r/en-us/v21/creating-and-managing-blocks/managing-blocks/deleting-blocks-offline)。核对替代逻辑、事件分配、实例数据和依赖后，再将审阅通过的文件原样复制到已授权的源目录中。清单摘要用于比对字节，审批由操作者在本次确认窗口完成。
 
