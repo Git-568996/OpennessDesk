@@ -5,6 +5,7 @@ using System.Linq;
 using Siemens.Engineering.CrossReference;
 using Siemens.Engineering.SW;
 using Siemens.Engineering.SW.Blocks;
+using Siemens.Engineering.SW.Types;
 
 namespace OpennessDesk
 {
@@ -17,6 +18,7 @@ namespace OpennessDesk
         private readonly RetirePlan plan;
         private readonly Action guard;
         private readonly Dictionary<string, PlcBlock> blocks = new Dictionary<string, PlcBlock>(StringComparer.Ordinal);
+        private ILookup<string, PlcType> types;
         public string Plc => software.Name;
 
         internal PlcRetireStore(string original, string cpu, PlcSoftware software, RetirePlan plan, Action guard)
@@ -39,6 +41,7 @@ namespace OpennessDesk
             string plc = Plc;
             var result = new List<RetireBlock>();
             blocks.Clear();
+            types = null; // Never carry type proxies across an import or a deletion.
             void Walk(PlcBlockGroup group, string path)
             {
                 foreach (var b in group.Blocks)
@@ -74,20 +77,52 @@ namespace OpennessDesk
             foreach (var child in root.Children.SelectMany(Descendants)) yield return child;
         }
 
-        // Ordinary outgoing uses can point to tags or text-only members. Never
-        // infer an inbound caller, a block or an instance owner from text alone.
-        internal static bool Incoming(ReferenceType type, bool isBlock, bool local, string context)
+        internal enum Peer { Missing, Other, LocalBlock, ExternalBlock, LocalUdt, UnverifiedUdt }
+
+        internal static bool MatchesType<T>(ILookup<string, T> types, string name, T type) where T : class
         {
-            if (type == ReferenceType.Uses && !isBlock) return false;
-            if (!isBlock || !local) throw new InvalidDataException("外部或无法定位的交叉引用 " + context);
-            switch (type)
+            if (type == null || string.IsNullOrWhiteSpace(name)) return false;
+            var matches = types[name];
+            return matches.Count() == 1 && matches.First().Equals(type);
+        }
+
+        private Peer Resolve(object underlying)
+        {
+            if (underlying is PlcBlock block)
+                return blocks.TryGetValue(block.Name, out var known) && known.Equals(block)
+                    ? Peer.LocalBlock : Peer.ExternalBlock;
+            if (underlying is PlcType type)
             {
-                case ReferenceType.UsedBy:
-                case ReferenceType.TypeInstance: return true;
-                case ReferenceType.Uses:
-                case ReferenceType.InstanceType: return false;
-                default: throw new InvalidDataException("无法判定引用方向 " + type + " " + context);
+                if (types == null) types = Portal.Types(software.TypeGroup).ToLookup(t => t.Name, StringComparer.Ordinal);
+                return MatchesType(types, type.Name, type) && type.IsConsistent
+                    ? Peer.LocalUdt : Peer.UnverifiedUdt;
             }
+            return underlying == null ? Peer.Missing : Peer.Other;
+        }
+
+        // The same peer can occur at several locations with different directions.
+        // Only a verified type dependency is exempt from the block-instance check.
+        internal static IEnumerable<(string From, string To)> BlockEdges(string target, string blockName, Peer peer,
+            IEnumerable<(ReferenceType Type, Access Access)> locations, Func<string> context)
+        {
+            bool any = false;
+            foreach (var location in locations)
+            {
+                any = true;
+                var type = location.Type;
+                bool outgoing = type == ReferenceType.Uses || type == ReferenceType.InstanceType;
+                bool incoming = type == ReferenceType.UsedBy || type == ReferenceType.TypeInstance;
+                if (outgoing && peer == Peer.LocalUdt) continue;
+                // Preserve the existing handling of outgoing tags and text-only member uses.
+                if (type == ReferenceType.Uses && (peer == Peer.Other || peer == Peer.Missing)) continue;
+                if ((!incoming && !outgoing) || peer != Peer.LocalBlock || string.IsNullOrWhiteSpace(blockName))
+                {
+                    string reason = incoming || outgoing ? "外部或无法定位的交叉引用" : "无法判定引用方向";
+                    throw new InvalidDataException($"{reason} {target} ReferenceType={type} Access={location.Access} Peer={peer} {context()}");
+                }
+                yield return incoming ? (blockName, target) : (target, blockName);
+            }
+            if (!any) throw new InvalidDataException($"交叉引用缺少位置 {target} Peer={peer} {context()}");
         }
 
         public IEnumerable<(string From, string To)> References(string name)
@@ -101,21 +136,18 @@ namespace OpennessDesk
                 throw new InvalidDataException("交叉引用根对象缺失或不符 " + name);
             // Children (e.g. members of a DB) can be text-only. Still inspect every
             // location. A name alone can never grant membership of this PLC.
-            foreach (var source in Descendants(result.Sources[0]))
+            var root = result.Sources[0];
+            foreach (var source in Descendants(root))
                 foreach (var reference in source.References)
                 {
-                    if (reference.Locations.Count == 0)
-                        throw new InvalidDataException("交叉引用缺少位置 " + name);
-                    var other = reference.UnderlyingObject as PlcBlock;
-                    string local = other != null && blocks.TryGetValue(other.Name, out var known) &&
-                        known.Equals(other) ? other.Name : null;
-                    string context = $"{name} / {reference.Device} {reference.Name}";
-                    foreach (var location in reference.Locations)
-                    {
-                        if (Incoming(location.ReferenceType, other != null, local != null, context))
-                            yield return (local, name);
-                        else if (local != null) yield return (name, local);
-                    }
+                    var underlying = reference.UnderlyingObject;
+                    var peer = Resolve(underlying);
+                    string Context() => $"Scope={(ReferenceEquals(root, source) ? "Root" : "Member")} Source={source.Name} " +
+                        $"Device={reference.Device} Name={reference.Name} TypeName={reference.TypeName} " +
+                        $"Underlying={underlying?.GetType().Name ?? "null"}";
+                    foreach (var edge in BlockEdges(name, (underlying as PlcBlock)?.Name, peer,
+                        reference.Locations.Select(l => (l.ReferenceType, l.Access)), Context))
+                        yield return edge;
                 }
         }
 

@@ -40,6 +40,10 @@ Lab	FB	12	OldLogic
 
 工具使用[西门子 V21 块指纹服务](https://docs.tia.siemens.cloud/r/en-us/v21/tia-portal-openness-api-for-automation-of-engineering-workflows/tia-portal-openness-api/functions-for-accessing-the-data-of-a-plc-device/blocks/changing-blocks-using-fingerprints)核对用户程序内容。它查询每个目标的全部交叉引用，递归检查成员和每个引用位置，按[引用方向](https://docs.tia.siemens.cloud/r/en-us/v21/displaying-cross-references/structure-of-the-cross-reference-list)识别 `UsedBy`、`TypeInstance` 和对应的 `Uses`、`InstanceType`，另扫当前 PLC 的实例 DB。相同引用方多次调用只记一个依赖。调用者必须能通过工程对象确认属于本 PLC 的清单，不能仅凭名字判定。普通向外使用的变量或保留块无需删除。无法确认方向、入边、实例关系、指纹、根对象或引用位置时拒绝。
 
+从 1.3.6 起，实例 DB 和 FB 的成员可以共用同一个 PLC 数据类型（UDT）。工具仅在当前 PLC 中找到唯一同名、对象相符且状态一致的 `PlcType` 时，才将指向它的 `Uses` 或 `InstanceType` 识别为正向类型依赖。共享类型不进入退役清单，实例 DB 对所属 FB 的依赖仍保留。即使同一对象已有明确的正向引用，其他位置的反向或未知类型引用仍会阻止退役。
+
+若交叉引用检查拒绝操作，可从日志的 `ReferenceType`、`Access`、`Peer` 和 `Scope` 判断被拒绝的方向、访问方式、对象分类及所在层级。`Source`、`Device`、`Name` 和 `TypeName` 可能含有工程标识，分享日志前请先脱敏。
+
 **人工核对必须覆盖工具看不到的关系。** [西门子说明](https://docs.tia.siemens.cloud/r/en-us/v21/editing-project-data/using-cross-references/using-cross-references)指出可显示的对象与所安装产品有关。交叉引用无法证明没有运行时动态寻址、工程外部访问或未建模的订阅。删除 OB 还可能导致[对应事件不再被处理](https://docs.tia.siemens.cloud/r/en-us/v21/creating-and-managing-blocks/managing-blocks/deleting-blocks-offline)。核对替代逻辑、事件分配、实例数据和依赖后，再将审阅通过的文件原样复制到已授权的源目录中。清单摘要用于比对字节，审批由操作者在本次确认窗口完成。
 
 ## 在副本执行

@@ -6,6 +6,8 @@ using System.Text;
 using Siemens.Engineering.Download;
 using Siemens.Engineering.Download.Configurations;
 using Siemens.Engineering;
+using Access = Siemens.Engineering.CrossReference.Access;
+using Peer = OpennessDesk.PlcRetireStore.Peer;
 using ReferenceType = Siemens.Engineering.CrossReference.ReferenceType;
 using Endpoint = OpennessDesk.Portal.Endpoint;
 
@@ -33,20 +35,63 @@ namespace OpennessDesk
 
         private static void CheckReferenceTypes()
         {
-            bool Incoming(ReferenceType type, bool block = true, bool local = true) =>
-                PlcRetireStore.Incoming(type, block, local, "Lab");
+            const string context = "Scope=Member Source=Options Device=Lab Name=SharedOptions TypeName=UDT";
+            (string From, string To)[] Edges(Peer peer, params ReferenceType[] types) =>
+                PlcRetireStore.BlockEdges("State", peer == Peer.LocalBlock || peer == Peer.ExternalBlock ? "Control" : null,
+                    peer, types.Select(t => (t, Access.Declaration)), () => context).ToArray();
             foreach (ReferenceType type in Enum.GetValues(typeof(ReferenceType)))
             {
                 if (type == ReferenceType.UsedBy || type == ReferenceType.TypeInstance)
-                    Check(Incoming(type), "incoming " + type);
+                    Check(Edges(Peer.LocalBlock, type).Single() == ("Control", "State"), "incoming " + type);
                 else if (type == ReferenceType.Uses || type == ReferenceType.InstanceType)
-                    Check(!Incoming(type), "outgoing " + type);
-                else Reject<InvalidDataException>(() => Incoming(type));
-                Reject<InvalidDataException>(() => Incoming(type, true, false));
-                if (type == ReferenceType.Uses) Check(!Incoming(type, false, false), "outgoing tag");
-                else Reject<InvalidDataException>(() => Incoming(type, false, false));
+                    Check(Edges(Peer.LocalBlock, type).Single() == ("State", "Control"), "outgoing " + type);
+                else Reject<InvalidDataException>(() => Edges(Peer.LocalBlock, type));
+                Reject<InvalidDataException>(() => Edges(Peer.ExternalBlock, type));
+                Reject<InvalidDataException>(() => Edges(Peer.UnverifiedUdt, type));
+                if (type == ReferenceType.Uses || type == ReferenceType.InstanceType)
+                    Check(Edges(Peer.LocalUdt, type).Length == 0, "shared UDT is not a block dependency " + type);
+                else Reject<InvalidDataException>(() => Edges(Peer.LocalUdt, type));
+                foreach (var peer in new[] { Peer.Other, Peer.Missing })
+                    if (type == ReferenceType.Uses) Check(Edges(peer, type).Length == 0, "outgoing tag or member");
+                    else Reject<InvalidDataException>(() => Edges(peer, type));
             }
-            Reject<InvalidDataException>(() => Incoming((ReferenceType)999));
+            foreach (Peer peer in Enum.GetValues(typeof(Peer)))
+            {
+                Reject<InvalidDataException>(() => Edges(peer));
+                Reject<InvalidDataException>(() => Edges(peer, (ReferenceType)999));
+            }
+            // A DB field and its owning FB may both consume the same UDT. Keep
+            // the real DB -> FB edge, without adding the shared type to the graph.
+            var graph = Edges(Peer.LocalUdt, ReferenceType.Uses, ReferenceType.InstanceType)
+                .Concat(PlcRetireStore.BlockEdges("Control", null, Peer.LocalUdt,
+                    new[] { (ReferenceType.InstanceType, Access.Declaration) }, () => context))
+                .Concat(Edges(Peer.LocalBlock, ReferenceType.InstanceType)).ToArray();
+            Check(graph.Length == 1 && graph.Single() == ("State", "Control"), "DB and FB retain shared UDT");
+            foreach (var type in new[] { ReferenceType.UsedBy, ReferenceType.TypeInstance, ReferenceType.Unknown,
+                ReferenceType.Undefined, (ReferenceType)999 })
+            {
+                Reject<InvalidDataException>(() => Edges(Peer.LocalUdt, ReferenceType.InstanceType, type));
+                Reject<InvalidDataException>(() => Edges(Peer.Missing, ReferenceType.Uses, type));
+            }
+            try
+            {
+                Edges(Peer.LocalUdt, ReferenceType.InstanceType, ReferenceType.TypeInstance);
+                throw new Exception("unexpected acceptance of a second, incoming location");
+            }
+            catch (InvalidDataException ex)
+            {
+                Check(ex.Message.Contains("State") && ex.Message.Contains("ReferenceType=TypeInstance") &&
+                    ex.Message.Contains("Access=Declaration") && ex.Message.Contains("Peer=LocalUdt") &&
+                    ex.Message.Contains(context), "diagnostic identifies the rejected location and member");
+            }
+            var udt = new object();
+            var known = new[] { udt }.ToLookup(t => "SharedOptions", StringComparer.Ordinal);
+            Check(PlcRetireStore.MatchesType(known, "SharedOptions", udt) &&
+                !PlcRetireStore.MatchesType(known, "SharedOptions", new object()) &&
+                !PlcRetireStore.MatchesType(known, "SharedOptions", null) &&
+                !PlcRetireStore.MatchesType(known, "sharedoptions", udt) &&
+                !PlcRetireStore.MatchesType(new[] { udt, new object() }.ToLookup(t => "SharedOptions"), "SharedOptions", udt),
+                "name-only, missing, foreign and ambiguous UDT proxies cannot establish ownership");
         }
 
         private static void CheckPasswordBinding(DirectoryInfo directory)

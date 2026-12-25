@@ -42,7 +42,7 @@ namespace OpennessDesk
         private static IEnumerable<PlcBlock> Blocks(PlcBlockGroup group) =>
             group.Blocks.Concat(group.Groups.SelectMany(Blocks));
 
-        private static IEnumerable<PlcType> Types(PlcTypeGroup group) =>
+        internal static IEnumerable<PlcType> Types(PlcTypeGroup group) =>
             group.Types.Concat(group.Groups.SelectMany(Types));
 
         private Portal(Project p, Policy policy)
