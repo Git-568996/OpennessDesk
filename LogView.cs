@@ -62,6 +62,7 @@ namespace OpennessDesk
                 case "attached": result = "连接已释放"; break;
                 case "verified": result = "已核对"; break;
                 case "project": result = "工程状态"; break;
+                case "retire": result = "副本块退役"; break;
                 case "copy": result = "试验副本"; break;
                 case "saved":
                     result = "已保存";

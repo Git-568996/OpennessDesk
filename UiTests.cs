@@ -250,6 +250,10 @@ namespace OpennessDesk
             Check(Label("Lab 实例接口").Contains("LabSim") && reset.Enabled, "draft target shown");
             Page("离线工程");
             Click(f, "直接授权读取、导出、归档和副本试编");
+            var retire = Find<ComboBox>(f, "副本块退役");
+            Check(retire.Items.Count == 2 && retire.SelectedIndex == (int)Mode.Deny,
+                "quick offline grants cannot authorize retirement or remove its confirmation");
+            retire.SelectedIndex = (int)Mode.Ask;
             Page("现场权限");
             Find<ComboBox>(f, "完整软件下载").SelectedIndex = (int)Mode.Allow;
             Find<ComboBox>(f, "下载后启动").SelectedIndex = (int)Mode.Ask;
@@ -257,6 +261,7 @@ namespace OpennessDesk
             trust = "CHECK_ENTRY";
             SaveSettings();
             Check(Label("博图长期授权") == "条目不匹配" && expiry.SelectedIndex == 0, "save updates trust and deadline");
+            Check(persisted.Modes["retire"] == Mode.Ask, "independent retirement approval survives save");
             trust = "MATCH";
             Page("状态");
             Check(Label("工程连接测试") == "测试通过" && Label("博图长期授权") == "已长期授权" &&
@@ -296,6 +301,7 @@ namespace OpennessDesk
             project.Text = b;
             Refresh();
             Check(Label("源目录状态").Contains("工程切换草稿") && Label("Lab IP") == "未指定" &&
+                retire.SelectedIndex == (int)Mode.Deny &&
                 Policy.Actions.Where(op => op.Field).All(op => Find<ComboBox>(f, op.Title).SelectedIndex == (int)Mode.Deny),
                 "cross-project draft drops previous targets and field permissions");
             Page("状态");
@@ -437,6 +443,7 @@ namespace OpennessDesk
             prior.Modes["apply"] = Mode.Deny;
             prior.Modes["status"] = prior.Modes["download-software"] = prior.Modes["trial-download"] = Mode.Allow;
             prior.Modes["start"] = Mode.Ask;
+            prior.Modes["retire"] = Mode.Ask;
             var policy = Policy.Decode(prior.Encode());
             policy.RequireReview();
             int before = writes;
@@ -460,6 +467,7 @@ namespace OpennessDesk
                 Check(Shows(f, "本机明文 XML") && Shows(f, "配置目录的读取权限"), "local storage disclosure in settings");
                 Click(f, "离线工程");
                 Check(Find<ComboBox>(f, "读取工程").SelectedIndex == (int)Mode.Ask &&
+                    Find<ComboBox>(f, "副本块退役").SelectedIndex == (int)Mode.Deny &&
                     Find<ComboBox>(f, "写回原工程").SelectedIndex == (int)Mode.Deny, "offline grants downgraded, denials preserved");
                 Click(f, "现场 PLC");
                 Desktop.Editor = d => {

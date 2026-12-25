@@ -166,6 +166,7 @@ namespace OpennessDesk
             CheckSplit(args.Single());
             CheckConfirmations();
             CheckImportPlan(args.Single());
+            CheckRetirement(args.Single());
             Console.WriteLine("PASS " + count + " hosted checks");
             return 0;
         }

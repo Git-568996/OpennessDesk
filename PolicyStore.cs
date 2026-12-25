@@ -14,7 +14,8 @@ namespace OpennessDesk
     internal sealed class PolicyStore
     {
         private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
-        private static readonly byte[] Header = Utf8.GetBytes("OpennessDesk/7\n");
+        private const string Previous = "OpennessDesk/7\n", Current = "OpennessDesk/8\n";
+        private static readonly byte[] Header = Utf8.GetBytes(Current), PreviousHeader = Utf8.GetBytes(Previous);
         private readonly string file, exe, home;
 
         internal PolicyStore(string file, string exe)
@@ -26,7 +27,8 @@ namespace OpennessDesk
 
         private string Project(string id) => Path.Combine(home, "project-" + id + ".xml");
         private string Passwords(string id) => Path.Combine(home, "passwords-" + id + ".bin");
-        private byte[] Scope(string purpose) => Utf8.GetBytes("OpennessDesk/7\n" + exe.ToUpperInvariant() + "\n" + purpose);
+        // The vault is unchanged. Upgrading grants must not re-encrypt or replace it.
+        private byte[] Scope(string purpose, string format) => Utf8.GetBytes(format + exe.ToUpperInvariant() + "\n" + purpose);
 
         // The old writer bound a package to the installed path, bytes and last write time.
         // A backup retains the image but was originally installed at 'exe'.
@@ -101,16 +103,18 @@ namespace OpennessDesk
                 Policy p;
                 step = PolicyStep.Integrity;
                 Require(bytes.Length > Header.Length);
-                if (bytes.Take(Header.Length).SequenceEqual(Header))
+                bool prior = bytes.Take(PreviousHeader.Length).SequenceEqual(PreviousHeader);
+                if (prior || bytes.Take(Header.Length).SequenceEqual(Header))
                 {
-                    p = ReadSplit(bytes, fingerprint);
+                    p = ReadSplit(bytes, fingerprint, prior);
                 }
                 else
                 {
                     // Reject unsupported or damaged versioned files instead of
                     // offering to reset one as an unreadable legacy DPAPI package.
                     Require(!bytes.Take(Header.Length - 2).SequenceEqual(Header.Take(Header.Length - 2)) &&
-                        !bytes.Skip(1).Take(Header.Length - 1).SequenceEqual(Header.Skip(1)));
+                        !bytes.Skip(1).Take(Header.Length - 1).SequenceEqual(Header.Skip(1)) &&
+                        !bytes.Skip(1).Take(PreviousHeader.Length - 1).SequenceEqual(PreviousHeader.Skip(1)));
                     step = PolicyStep.Unprotect;
                     var data = LegacyData(bytes, identity, allowBackup);
                     step = PolicyStep.Decode;
@@ -133,30 +137,33 @@ namespace OpennessDesk
             }
         }
 
-        private Policy ReadSplit(byte[] bytes, string fingerprint)
+        private Policy ReadSplit(byte[] bytes, string fingerprint, bool prior = false)
         {
-            byte[] grants = ProtectedData.Unprotect(bytes.Skip(Header.Length).ToArray(),
-                Scope("permissions"), DataProtectionScope.CurrentUser);
+            var header = prior ? PreviousHeader : Header;
+            Require(bytes.Take(header.Length).SequenceEqual(header));
+            byte[] grants = ProtectedData.Unprotect(bytes.Skip(header.Length).ToArray(),
+                Scope("permissions", prior ? Previous : Current), DataProtectionScope.CurrentUser);
             var lines = Utf8.GetString(grants).Split('\n');
             const int offset = 6;
-            Require(lines.Length == offset + Policy.Actions.Length && Regex.IsMatch(lines[0], @"\A[0-9a-f]{32}\z"));
+            var actions = prior ? Policy.BeforeRetire : Policy.Actions;
+            Require(lines.Length == offset + actions.Length && Regex.IsMatch(lines[0], @"\A[0-9a-f]{32}\z"));
             string id = lines[0];
             var project = Load(Project(id));
             var passwords = Load(Passwords(id));
             Require(Digest(project) == lines[1] && Digest(passwords) == lines[2]);
             var policy = ProjectXml.Decode(project);
-            var envelopes = ProtectedData.Unprotect(passwords, Scope("passwords\n" + id + "\n" + lines[1]),
+            var envelopes = ProtectedData.Unprotect(passwords, Scope("passwords\n" + id + "\n" + lines[1], Previous),
                 DataProtectionScope.CurrentUser);
             var values = Utf8.GetString(envelopes).Split('\n');
             Require(values.Length == policy.Plcs.Length + 1 && values[0] == "PLC-access/v2");
             for (int i = 0; i < policy.Plcs.Length; ++i) policy.Plcs[i].PasswordBlob = values[i + 1];
 
             policy.Generation = id;
-            policy.NeedsUpgrade = fingerprint != lines[3];
+            policy.NeedsUpgrade = prior || fingerprint != lines[3];
             policy.Until = long.Parse(lines[4], NumberStyles.None, CultureInfo.InvariantCulture);
             Require(lines[5] == "review" || lines[5] == "confirmed");
             policy.FieldReview = lines[5] == "review";
-            policy.LoadModes(lines, offset, Policy.Actions);
+            policy.LoadModes(lines, offset, actions);
             policy.Validate();
             if (policy.FieldReview) policy.RequireReview();
             return policy;
@@ -242,14 +249,14 @@ namespace OpennessDesk
                     // is opened during serialization, migration or permission review.
                     var values = new[] { "PLC-access/v2" }.Concat(draft.Plcs.Select(plc => plc.PasswordBlob));
                     vault = ProtectedData.Protect(Utf8.GetBytes(string.Join("\n", values)),
-                        Scope("passwords\n" + id + "\n" + hash), DataProtectionScope.CurrentUser);
+                        Scope("passwords\n" + id + "\n" + hash, Previous), DataProtectionScope.CurrentUser);
                     Stage(project, xml, ref xmlOwned);
                     Stage(passwords, vault, ref passwordsOwned);
                 }
                 var lines = new[] { id, hash, Digest(vault), fingerprint, draft.Until.ToString(CultureInfo.InvariantCulture),
                     draft.FieldReview ? "review" : "confirmed" }.Concat(Policy.Actions.Select(a => a.Key + "=" + draft.Modes[a.Key]));
                 bytes = Header.Concat(ProtectedData.Protect(Utf8.GetBytes(string.Join("\n", lines)),
-                    Scope("permissions"), DataProtectionScope.CurrentUser)).ToArray();
+                    Scope("permissions", Current), DataProtectionScope.CurrentUser)).ToArray();
                 Stage(temp, bytes, ref tempOwned);
 
                 // Check the staged set before publishing it. Detect a concurrent

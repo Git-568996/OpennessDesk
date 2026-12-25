@@ -6,6 +6,7 @@ using System.Text;
 using Siemens.Engineering.Download;
 using Siemens.Engineering.Download.Configurations;
 using Siemens.Engineering;
+using ReferenceType = Siemens.Engineering.CrossReference.ReferenceType;
 using Endpoint = OpennessDesk.Portal.Endpoint;
 
 namespace OpennessDesk
@@ -29,6 +30,24 @@ namespace OpennessDesk
         }
 
         private static Request Parse(params string[] args) => new Request(args);
+
+        private static void CheckReferenceTypes()
+        {
+            bool Incoming(ReferenceType type, bool block = true, bool local = true) =>
+                PlcRetireStore.Incoming(type, block, local, "Lab");
+            foreach (ReferenceType type in Enum.GetValues(typeof(ReferenceType)))
+            {
+                if (type == ReferenceType.UsedBy || type == ReferenceType.TypeInstance)
+                    Check(Incoming(type), "incoming " + type);
+                else if (type == ReferenceType.Uses || type == ReferenceType.InstanceType)
+                    Check(!Incoming(type), "outgoing " + type);
+                else Reject<InvalidDataException>(() => Incoming(type));
+                Reject<InvalidDataException>(() => Incoming(type, true, false));
+                if (type == ReferenceType.Uses) Check(!Incoming(type, false, false), "outgoing tag");
+                else Reject<InvalidDataException>(() => Incoming(type, false, false));
+            }
+            Reject<InvalidDataException>(() => Incoming((ReferenceType)999));
+        }
 
         private static void CheckPasswordBinding(DirectoryInfo directory)
         {
@@ -366,7 +385,7 @@ namespace OpennessDesk
             Reject<InvalidDataException>(() => new Policy { SourceRoot = @"C:\" }.Validate(), "drive root");
             Reject<InvalidDataException>(() => new Policy { Project = @"C:\test.ap20" }.Validate(), "wrong version");
             foreach (var op in Policy.Actions)
-                Check(p.Modes[op.Key] == (op.Field ? Mode.Deny : Mode.Ask), "default " + op.Key);
+                Check(p.Modes[op.Key] == (op.Field || op.Key == "retire" ? Mode.Deny : Mode.Ask), "default " + op.Key);
             var status = Parse("status");
             Check(status.NeedsConfirmation(p, 0), "ask");
             p.Modes["status"] = Mode.Allow;
@@ -379,11 +398,11 @@ namespace OpennessDesk
             foreach (var op in Policy.Actions) p.Modes[op.Key] = Mode.Allow;
             var encoded = p.Encode();
             var text = Encoding.UTF8.GetString(encoded);
-            Check(text.StartsWith("OpennessDesk/6\n", StringComparison.Ordinal), "trial download permission version");
+            Check(text.StartsWith("OpennessDesk/8\n", StringComparison.Ordinal), "retirement permission version");
             Check(!text.Contains("\nsearch=") && !text.Contains("\nadapters=") && !text.Contains("\nprobe="),
                 "no persisted discovery or verification grants");
             foreach (var prior in new[] { "OpennessDesk/1", "OpennessDesk/2", "OpennessDesk/3" })
-                Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(text.Replace("OpennessDesk/6", prior))),
+                Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(text.Replace("OpennessDesk/8", prior))),
                     "reject old authorization format " + prior);
             var loaded = Policy.Decode(encoded);
             loaded.Plcs[0].CpuType = "";
@@ -485,6 +504,8 @@ namespace OpennessDesk
             CheckSplit(root.FullName);
             CheckConfirmations();
             CheckImportPlan(root.FullName);
+            CheckRetirement(root.FullName);
+            CheckReferenceTypes();
             CheckPermissions(root);
             foreach (var cmd in new[] { "start", "stop", "unknown", "apply", "compile --force",
                 "adapters --yes", "adapters TEST", "search --stop", "search TEST",

@@ -30,7 +30,7 @@ namespace OpennessDesk
             try
             {
                 var p = readPolicy();
-                if (p.FieldReview) b.AppendLine("升级后下载和启停已禁止。请操作者核对绑定并重新确认权限，不得自动改绑或重新授权。");
+                if (p.FieldReview) b.AppendLine("升级后下载和启停已禁止。副本块退役也已禁止。请操作者核对绑定并重新确认权限，不得自动改绑或重新授权。");
                 if (p.Project.Length == 0)
                     b.AppendLine("尚未绑定工程，先请操作者在面板中选择工程和默认 PLC 并保存。");
                 else
@@ -43,7 +43,7 @@ namespace OpennessDesk
                 foreach (var mode in new[] { Mode.Allow, Mode.Ask, Mode.Deny })
                 {
                     var keys = Policy.Actions.Where(a => p.Effective(a, now.Ticks) == mode)
-                        .Select(a => (a.Key == "stop" || a.Key == "start" ? "--" : "") + a.Key).ToArray();
+                        .Select(a => (a.Key == "stop" || a.Key == "start" || a.Key == "retire" ? "--" : "") + a.Key).ToArray();
                     string label = mode == Mode.Allow ? "直接授权" : mode == Mode.Ask ? "每次确认" : "禁止或已到期";
                     b.AppendLine(label + "    " + (keys.Length == 0 ? "无" : string.Join("、", keys)));
                 }
@@ -61,7 +61,7 @@ namespace OpennessDesk
             b.AppendLine("若需要首次博图授权，请我打开面板，点击“连接博图并请求授权”。");
             b.AppendLine();
             b.AppendLine("命令说明");
-            b.AppendLine("每条工程命令只选一台 PLC。在命令名后加 --plc <名称> 临时指定已保存的目标，例如 status --plc Sub。名称区分大小写。trial-download 必须指定名称，其他工程命令省略时使用默认项。不能因共享权限就操作其他 PLC。");
+            b.AppendLine("每条工程命令只选一台 PLC。在命令名后加 --plc <名称> 临时指定已保存的目标，例如 status --plc Sub。名称区分大小写。trial-download、预审和退役必须指定名称，其他工程命令省略时使用默认项。不能因共享权限就操作其他 PLC。");
             b.AppendLine("status 读取工程状态和本机网卡。export 导出块、类型、变量表、I/O 和 UA 接口，按 manifest.tsv 区分成功和缺失。archive 创建新归档。");
             b.AppendLine("instances、adapters、search 和 probe 无需 OpennessDesk 授权或逐次确认，仍受 Windows 和博图的访问限制。instances 只列出本机已上电的 Softbus 实例。adapters 只列出工程 CPU 型号和博图 PN/IE 网卡。");
             b.AppendLine("仅在用户明确交办搜索时运行 search。请保持已保存工程在博图界面中打开且离线。每台 PLC 单独保存网卡名称和序号，search --plc Sub 只搜索 Sub 已保存的网卡。结果可能包括其他设备，不能直接当作下载目标。");
@@ -70,6 +70,8 @@ namespace OpennessDesk
             b.AppendLine("用 inspect 预检本次输入，不连接博图。路径相对于已保存的源文件根目录。输入用 kind:相对路径[:已有组名]，支持 scl、udt、block、type、tags，UA 接口用 ua:相对路径.xml:接口名。示例仅检查文件。");
             b.AppendLine("& \"" + exe + "\" inspect scl:examples/Echo.scl");
             b.AppendLine("trial 可不带输入或带相同格式的清单，只对归档副本导入和复编。compile 编译并保存原工程。apply 必须有清单，会自动先试编副本，再写回原工程。按依赖顺序列出文件，检查名称和哈希。");
+            b.AppendLine("只有明确交办退役时才使用以下功能。inspect --plc <名称> --review-retire 候选.tsv [输入...] 只检查文件。trial 用同样参数在新副本预审，生成 RetireReview.tsv，不删除。请人工核对事件、外部访问、身份摘要、引用关系和顺序。");
+            b.AppendLine("受审清单放在源目录内，用 inspect --plc <名称> --retire 受审.tsv [输入...] 核对文件摘要。--retire 只允许 trial 和本机 Softbus 的 trial-download 在本次副本按顺序删除 OB、InstanceDB、FB，另需独立权限且每次本人确认。不可用于 apply 或常规下载。预审不授予删除或下载权限。");
             b.AppendLine("如需先编译 UDT，请先说明风险。经明确同意后可在 inspect、trial、apply 的输入清单前加 --compile-types，先列全部 udt/type，再列其他输入。类型单独提交事务并编译，中途不保存。分段 apply 即使为 Allow 也要本人确认，后段失败可能留下部分修改。禁止自动切换或重试。");
             b.AppendLine("trial、compile 和下载依赖 archive，apply 同时依赖 trial、compile 和 archive。probe 和下载要求打开已保存的正确工程并保持离线。真实 PLC 和 TCP/IP 仿真通过已绑定的网卡核对 IP 和 MAC。Softbus 仅通过本机 PLCSIM 核对实例、订货号、接口和 IP。仿真目标不可用时停止，不得切换到真实设备。");
             b.AppendLine("只有我明确要求下载时才可执行相应动作。download-changes 为软件增量，download-software 为全部软件，download-all 为硬件及软件。每次提交下载前都会自动核对目标，无需预先运行 search 或 probe。核对失败时不会提交下载。");

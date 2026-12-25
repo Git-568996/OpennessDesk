@@ -26,6 +26,7 @@ namespace OpennessDesk
             p.SetPlcs(new[] { local, real, tcp }, local.Name);
             p.Validate();
             CheckTrialRequest(Policy.Decode(p.Encode()));
+            CheckRetireRequest(Policy.Decode(p.Encode()));
             CheckSourceRoot(directory, Policy.Decode(p.Encode()));
             CheckPortalStatus();
             CheckTrialFiles(directory);
@@ -104,11 +105,12 @@ namespace OpennessDesk
             int header = 5 + Policy.Actions.Length;
             lines[0] = "OpennessDesk/4";
             var legacy = string.Join("\n", lines.Where((_, i) => i < header || (i - header) % 10 < 7)
-                .Where(line => !line.StartsWith("trial-download=", StringComparison.Ordinal)));
+                .Where(line => !line.StartsWith("trial-download=", StringComparison.Ordinal) &&
+                    !line.StartsWith("retire=", StringComparison.Ordinal)));
             var migrated = Policy.Decode(Encoding.UTF8.GetBytes(legacy));
             Check(migrated.Kind == BindingKind.TcpIp && migrated.ForPlc("Line").Kind == BindingKind.Physical &&
                 migrated.PasswordBlob == "" && migrated.Modes["download-all"] == Mode.Deny &&
-                migrated.Modes["trial-download"] == Mode.Deny, "safe v4 migration");
+                migrated.Modes["trial-download"] == Mode.Deny && migrated.Modes["retire"] == Mode.Deny, "safe v4 migration");
         }
 
         private static void CheckSourceRoot(string directory, Policy p)
@@ -164,6 +166,81 @@ namespace OpennessDesk
             Check(Policy.Decode(rebound.Encode()).SourceRoot == sources.FullName && !sources.EnumerateFileSystemInfos().Any(),
                 "changing the project path keeps the chosen directory and never populates it");
             Reject<ArgumentException>(() => ImportSyntax.Parse("scl:../Example.scl"));
+        }
+
+        private static void CheckRetireRequest(Policy p)
+        {
+            const string trial = "trial", download = "trial-download", retire = "--retire", review = "--review-retire";
+            const string plan = "Audit/Approved.tsv", block = "scl:New.scl", type = "udt:Pair.udt", types = "--compile-types";
+            Request ParseFor(string command, params string[] tail) =>
+                new Request(new[] { command, "--plc", "Main" }.Concat(tail).ToArray());
+            var only = ParseFor(trial, retire, plan);
+            var staged = ParseFor(trial, types, retire, plan, type, block);
+            var audit = ParseFor(trial, types, review, plan, type, block);
+            var sim = ParseFor(download, "--stop", "--start", retire, plan, block);
+            Check(only.RetirePath == plan && !only.ReviewRetire && only.Sources.Length == 0 &&
+                !only.Download && !only.Field && only.Required.Select(a => a.Key).SequenceEqual(new[] { trial, "retire", "archive" }),
+                "retirement-only trial cannot request original compilation or writeback");
+            Check(staged.CompileTypes && staged.Sources.SequenceEqual(new[] { type, block }) && staged.RetirePath == plan &&
+                staged.Includes("retire") && !staged.ReviewRetire, "trial can retire alongside staged input");
+            Check(audit.CompileTypes && audit.ReviewRetire && audit.RetirePath == plan &&
+                audit.Sources.SequenceEqual(staged.Sources) && audit.Required.Length == 2 &&
+                audit.Includes(trial) && audit.Includes("archive"), "review cannot request retirement");
+            Check(sim.TrialDownload && !sim.ReviewRetire && sim.Field && sim.VerifyTarget && !sim.CompileTypes &&
+                sim.RetirePath == plan && sim.Sources.Single() == block && sim.Required[0].Key == download &&
+                sim.Required.Length == 7 && new[] { trial, "archive", "download-software", "stop", "start", "retire" }
+                    .All(sim.Includes), "retiring simulation download retains all checks and grants");
+            foreach (var command in new[] { "retire", "review-retire" })
+                Reject<ArgumentException>(() => new Request(new[] { command }));
+            foreach (var flag in new[] { retire, review })
+            {
+                Reject<ArgumentException>(() => new Request(new[] { trial, flag, plan }));
+                foreach (var other in new[] { "apply", "compile", "download-software", "download-all", "download-changes",
+                    "status", "archive", "export", "probe", "search", "adapters" })
+                    Reject<ArgumentException>(() => ParseFor(other, flag, plan, block));
+                foreach (var args in new[] { new[] { flag }, new[] { flag, "" }, new[] { flag, "--other.tsv" },
+                    new[] { flag, "../Bad.tsv" }, new[] { flag, @"C:\Other.tsv" }, new[] { flag, "Wrong.scl" },
+                    new[] { flag, plan, flag, plan }, new[] { block, flag, plan }, new[] { flag, plan, types, type, block },
+                    new[] { types, flag, plan }, new[] { flag, plan, "--plc", "Line" }, new[] { flag, plan, "delete:A" } })
+                    Reject<ArgumentException>(() => ParseFor(trial, args));
+            }
+            Reject<ArgumentException>(() => ParseFor(trial, retire, plan, review, plan));
+            Reject<ArgumentException>(() => ParseFor(trial, review, plan, retire, plan));
+            Reject<ArgumentException>(() => ParseFor(download, review, plan));
+            Reject<ArgumentException>(() => ParseFor(download, retire, plan, "--stop"));
+            Reject<ArgumentException>(() => ParseFor(download, types, retire, plan, type, block));
+            Reject<ArgumentException>(() => ParseFor(download, "--start", retire, plan, retire, plan));
+
+            foreach (var op in Policy.Actions.Where(a => a.Key != "retire")) p.Modes[op.Key] = Mode.Allow;
+            var ordinary = ParseFor(trial, block);
+            Check(p.Modes["retire"] == Mode.Deny && ordinary.RetirePath == null && !ordinary.ReviewRetire &&
+                !ordinary.NeedsConfirmation(p, 0) && !audit.NeedsConfirmation(p, 0),
+                "review and ordinary trial do not inherit a deletion capability");
+            foreach (var req in new[] { only, staged, sim })
+                Reject<UnauthorizedAccessException>(() => req.NeedsConfirmation(p, 0));
+            p.Modes["retire"] = Mode.Ask;
+            Check(only.NeedsConfirmation(p, 0) && sim.NeedsConfirmation(p, 0), "retirement requires consent");
+            p.Modes["retire"] = Mode.Allow;
+            p.Modes["apply"] = p.Modes["compile"] = Mode.Deny;
+            foreach (var req in new[] { only, staged, sim })
+            {
+                Check(req.NeedsConfirmation(p, 0), "no unattended retirement even with direct grants");
+                foreach (var dependency in req.Required)
+                {
+                    p.Modes[dependency.Key] = Mode.Deny;
+                    Reject<UnauthorizedAccessException>(() => req.NeedsConfirmation(p, 0));
+                    p.Modes[dependency.Key] = Mode.Allow;
+                }
+                Reject<UnauthorizedAccessException>(() => req.NeedsConfirmation(p.ForPlc("Line"), 0));
+            }
+            foreach (var other in new[] { "Line", "Test" })
+                Reject<UnauthorizedAccessException>(() => new Request(new[] { download, "--plc", other, retire, plan })
+                    .NeedsConfirmation(p.ForPlc(other), 0));
+            p.Until = 5;
+            Reject<UnauthorizedAccessException>(() => sim.NeedsConfirmation(p, 5));
+            p.RequireReview();
+            Check(p.Modes["retire"] == Mode.Deny, "policy review disables retirement");
+            Reject<UnauthorizedAccessException>(() => staged.NeedsConfirmation(p, 1));
         }
 
         private static void CheckTrialRequest(Policy p)
@@ -222,7 +299,8 @@ namespace OpennessDesk
                 unbound.Plcs[1] }, "Main");
             Reject<UnauthorizedAccessException>(() => plain.NeedsConfirmation(unbound, 99));
 
-            string v5 = Encoding.UTF8.GetString(p.Encode()).Replace("OpennessDesk/6\n", "OpennessDesk/5\n");
+            string v5 = Encoding.UTF8.GetString(p.Encode()).Replace("OpennessDesk/8\n", "OpennessDesk/5\n")
+                .Replace("retire=Deny\n", "");
             Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(v5)));
             var previous = Policy.Decode(Encoding.UTF8.GetBytes(v5.Replace("trial-download=Allow\n", "")));
             Check(previous.Modes[command] == Mode.Deny && previous.Modes["download-software"] == Mode.Allow &&

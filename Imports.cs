@@ -45,6 +45,16 @@ namespace OpennessDesk
         internal static bool UnsafeChar(char c) => char.IsControl(c) ||
             char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format;
 
+        internal static string[] RetireParts(string path)
+        {
+            var parts = Parts(path);
+            if (!string.Equals(Path.GetExtension(parts.Last()), ".tsv", StringComparison.OrdinalIgnoreCase) ||
+                parts.Any(s => Regex.IsMatch(s, @"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)",
+                    RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)))
+                throw new ArgumentException("退役清单须为源文件根目录内的 .tsv 文件。");
+            return parts;
+        }
+
         private static string[] Parts(string path)
         {
             var parts = path.Split('/', '\\');
@@ -60,7 +70,7 @@ namespace OpennessDesk
     {
         private sealed class Item
         {
-            internal string Kind, Group, Name, Description;
+            internal string Kind, Group, Name, Description, BlockSlot;
             internal byte[] Content;
             internal string Extension => ImportSyntax.Extension(Kind);
             internal string Category => Kind == "scl" ? "block" : Kind == "udt" ? "type" : Kind;
@@ -70,10 +80,45 @@ namespace OpennessDesk
         private Imports() { }
         internal int Count => items.Count;
         internal int TypeCount { get; private set; }
-        internal string Summary => (TypeCount == 0 ? "" :
+        internal RetirePlan Retirement { get; private set; }
+        internal string Summary => Retirement?.Summary + (TypeCount == 0 ? "" :
             $"--compile-types  前 {TypeCount} 项类型单独提交事务，编译 PLC 类型组后再导入其余 {Count - TypeCount} 项。\r\n" +
             "中间不保存。写回原工程时，后续失败可能留下已提交的类型修改，无法整批回滚。\r\n") +
             string.Join(Environment.NewLine, items.Select(i => i.Description));
+
+        internal static Imports Load(Request request, DirectoryInfo root)
+        {
+            var batch = Load(request.Sources, root, request.CompileTypes);
+            if (request.RetirePath != null)
+            {
+                var path = InputPath(root, ImportSyntax.RetireParts(request.RetirePath));
+                using (var reader = new BinaryReader(File.OpenRead(path)))
+                {
+                    long length = reader.BaseStream.Length;
+                    if (length > RetirePlan.MaxBytes) throw new InvalidDataException("退役清单超过 1 MiB。");
+                    var raw = reader.ReadBytes((int)length);
+                    if (raw.Length != length) throw new IOException("退役清单读取不完整。");
+                    batch.Retirement = RetirePlan.Parse(request, raw,
+                        batch.items.Where(i => i.Category == "block").Select(i => i.Name));
+                    foreach (var item in batch.items.Where(i => i.BlockSlot != null))
+                        if (batch.Retirement.Rows.Any(r => r.Slot == item.BlockSlot))
+                            throw new InvalidDataException("导入 XML 与退役块编号冲突 " + item.BlockSlot);
+                }
+            }
+            return batch;
+        }
+
+        private static string InputPath(DirectoryInfo root, string[] parts)
+        {
+            string path = root.FullName;
+            Paths.RejectLink(path);
+            foreach (string part in parts)
+            {
+                path = Path.Combine(path, part);
+                RejectLink(path);
+            }
+            return path;
+        }
 
         internal static Imports Load(string[] specs, DirectoryInfo sourceRoot, bool compileTypes = false)
         {
@@ -83,14 +128,7 @@ namespace OpennessDesk
             {
                 var input = ImportSyntax.Parse(spec);
                 var item = new Item { Kind = input.Kind, Group = input.Group, Name = input.Interface };
-                string path = sourceRoot.FullName;
-                RejectLink(path);
-                foreach (string part in input.Parts)
-                {
-                    path = Path.Combine(path, part);
-                    RejectLink(path);
-                }
-                var raw = File.ReadAllBytes(path);
+                var raw = File.ReadAllBytes(InputPath(sourceRoot, input.Parts));
                 item.Content = raw;
                 item.Name = item.Extension == ".xml" ? XmlTarget(item) : SourceTarget(item);
                 if (string.IsNullOrWhiteSpace(item.Name) || item.Name.Any(ImportSyntax.UnsafeChar) ||
@@ -163,6 +201,11 @@ namespace OpennessDesk
             {
                 var element = root.Elements().Single(e => e.Name != "Engineering" && e.Name != "DocumentInfo");
                 string name = element.Name.ToString();
+                if (item.Kind == "block" && name.StartsWith("SW.Blocks.", StringComparison.Ordinal) &&
+                    int.TryParse((string)element.Element("AttributeList")?.Element("Number"),
+                        System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int number))
+                    item.BlockSlot = RetirePlan.NumberSlot(name.Substring("SW.Blocks.".Length),
+                        number.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 if ((item.Kind == "block" && name.StartsWith("SW.Blocks.", StringComparison.Ordinal)) ||
                     (item.Kind == "type" && name == "SW.Types.PlcStruct") ||
                     (item.Kind == "tags" && name == "SW.Tags.PlcTagTable"))

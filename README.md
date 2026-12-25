@@ -92,16 +92,16 @@ $desk = Join-Path $env:LOCALAPPDATA 'OpennessDesk\OpennessDesk.exe'
 
 **同一工程中已保存的所有 PLC 共用一套权限、现场直接授权期限和源文件根目录。** 每台 PLC 分别保存绑定方式、目标和访问密码。为仿真开通常规下载权限时，同一列表中绑定的真实 PLC 也会获得该权限。副本仿真下载另有本机 Softbus 限制。
 
-切换到其他工程时，面板将新工程的现场权限重置为禁止，不继承旧工程的现场直接授权期限。源文件根目录保留当前填写值，请在保存前核对目录范围。状态页显示已保存的配置。保存前可点击“撤销修改”恢复原工程及其设置。
+切换到其他工程时，面板将新工程的现场权限和副本块退役权限重置为禁止，不继承旧工程的现场直接授权期限。源文件根目录保留当前填写值，请在保存前核对目录范围。状态页显示已保存的配置。保存前可点击“撤销修改”恢复原工程及其设置。
 
-用 `permissions` 查看已保存的 PLC 列表和默认项。每条工程命令只选择一台 PLC。在命令名后加 `--plc <名称>` 临时指定目标，不改变已保存的默认项。`trial-download` 必须指定，其他工程命令可省略。名称区分大小写，必须唯一匹配。假设默认 PLC 为 `Main`，另有一台 `Sub`，可分别读取状态。
+用 `permissions` 查看已保存的 PLC 列表和默认项。每条工程命令只选择一台 PLC。在命令名后加 `--plc <名称>` 临时指定目标，不改变已保存的默认项。`trial-download`、退役和预审必须指定，其他工程命令可省略。名称区分大小写，必须唯一匹配。假设默认 PLC 为 `Main`，另有一台 `Sub`，可分别读取状态。
 
 ```powershell
 & $desk status
 & $desk status --plc Sub
 ```
 
-列出实例、刷新网卡、搜索 PLC 和单独核对设备无需 OpennessDesk 授权或逐次确认，仍受 Windows 和所用 Siemens 组件的访问限制。其余权限项可选“禁止”“每次确认”或“直接授权”。组合操作检查所有依赖项，任一项被禁止或已过期都会阻止执行。直接授权适用于同一 Windows 账户下所有能调用此工具的程序。
+列出实例、刷新网卡、搜索 PLC 和单独核对设备无需 OpennessDesk 授权或逐次确认，仍受 Windows 和所用 Siemens 组件的访问限制。“副本块退役”仅可选“禁止”或“每次确认”，其他权限项还可选“直接授权”。组合操作检查所有依赖项，任一项被禁止或已过期都会阻止执行。直接授权适用于同一 Windows 账户下所有能调用此工具的程序。
 
 在[现场权限页](docs/permissions.png)可以为下载和启停设置直接授权期限，可选 30 分钟、2 小时、8 小时或长期。到期后相关操作被禁止。授权保存在当前用户的 `%LOCALAPPDATA%\OpennessDesk\permissions.bin`，使用 Windows DPAPI 保护。操作记录 `history.tsv` 位于同一目录，含本机路径及操作目标，不要公开。
 
@@ -116,6 +116,8 @@ $desk = Join-Path $env:LOCALAPPDATA 'OpennessDesk\OpennessDesk.exe'
 | `archive` | 新建工程归档 | 工程归档 |
 | `trial` | 还原归档，在副本中按需导入、编译并重开检查 | 副本试编、工程归档 |
 | `trial-download` | 仅从本次验证的副本向本机已绑定的 Softbus 实例下载全部软件 | 副本仿真下载、副本试编、工程归档、完整软件下载 |
+| `trial --review-retire` | 在新副本预审候选块，生成带指纹和引用方的清单，不删除 | 副本试编、工程归档 |
+| `trial` 或 `trial-download` 加 `--retire` | 仅在本次还原副本删除清单指定的块 | 原命令所有权限，另需副本块退役，每次本人确认 |
 | `compile` | 编译并保存原工程 | 编译原工程、工程归档 |
 | `apply` | 先验证副本，再导入、编译并保存原工程 | 写回原工程、副本试编、编译原工程、工程归档 |
 | `download-changes` | 软件增量下载 | 软件增量下载、工程归档 |
@@ -129,6 +131,26 @@ $desk = Join-Path $env:LOCALAPPDATA 'OpennessDesk\OpennessDesk.exe'
 工程归档和快照分别保存在当前用户的 `Documents\OpennessDesk\Archives` 和 `Documents\OpennessDesk\Exports`。原工程写入前先自行保存手头的修改。写入失败时应检查博图是否还有未保存的改动。
 
 退出码 `0` 表示命令完成，`1` 表示操作失败，`2` 表示参数错误，`3` 表示取消或访问被拒。工具不会自动重试下载。导出不完整时仍会保留 `manifest.tsv` 供排查。编译出现错误或警告会阻止本次保存。每次归档都会新建目录，副本和导出文件需要自行保管和清理。
+
+## 仅在副本退役旧块
+
+**从 1.3.5 起**，可在同一次试编中增量导入新块、删除明确列出的旧 OB、实例 DB 和 FB。也可只退役。`apply`、`compile` 和常规下载不接受退役参数。没有独立删除命令。退役功能已通过离线测试，实际 TIA V21 工程与 Softbus 联调仍待验证。
+
+先准备候选 TSV，按引用方在前的顺序填写 `PLC`、`Kind`、`Number`、`Name`。以下示例均使用虚构名称。
+
+```powershell
+& $desk inspect --plc Lab --review-retire Old.tsv scl:New.scl
+& $desk trial --plc Lab --review-retire Old.tsv scl:New.scl
+```
+
+核对试编输出的 `RetireReview.tsv`，将人工审阅通过的文件原样放入已配置的源目录。核对文件 SHA-256、全部增量输入和确认窗口。`inspect` 只检查文件，实际身份与引用在新还原的副本上重新核对。
+
+```powershell
+& $desk inspect --plc Lab --retire RetireReview.tsv scl:New.scl
+& $desk trial --plc Lab --retire RetireReview.tsv scl:New.scl
+```
+
+需要仿真下载时须另获授权，且仅限已绑定的本机 Softbus。参见[清单格式、完整示例与验收边界](docs/retire.md)。
 
 ## 准备导入
 
@@ -179,7 +201,7 @@ $inputs = @('udt:Types/Pair.udt', 'udt:Types/Envelope.udt', 'scl:Blocks/Read.scl
 以下功能仅在本仓库源码构建中完成离线检查，尚待隔离实例实测。请先确认目标为本机已隔离的 Softbus 虚拟 CPU，原工程已启用“编译块时支持仿真”。
 
 1. 在“离线工程”核对“副本试编”和“工程归档”。在“现场权限”将默认禁止的“副本仿真下载”和“完整软件下载”设为“每次确认”，保存设置。若要允许博图请求停机或启动，须分别授权并在命令中显式传入对应选项。**普通完整软件下载和启停权限也适用于同一列表中的真实设备。**
-2. 确认工程、目标、输入摘要与操作范围。命令格式为 `trial-download --plc <名称> [--stop] [--start] [输入...]`。所有选项放在输入之前。下例使用虚构名称和文件，不申请启停。
+2. 确认工程、目标、输入摘要与操作范围。命令格式为 `trial-download --plc <名称> [--stop] [--start] [--retire 受审.tsv] [输入...]`。所有选项放在输入之前。下例使用虚构名称和文件，不申请启停。
 
    ```powershell
    & $desk permissions

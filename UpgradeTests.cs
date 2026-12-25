@@ -74,7 +74,12 @@ namespace OpennessDesk
                 "legacy project, default, three target bindings and encrypted credentials");
             string v6 = v5.Replace("OpennessDesk/5", "OpennessDesk/6").Replace("\nstop=", "\ntrial-download=Deny\nstop=");
             var decoded = Policy.Decode(Encoding.UTF8.GetBytes(v5));
-            Check(Encoding.UTF8.GetString(decoded.Encode()) == v6, "legacy decoder recognizes old grants before review");
+            string v8 = v6.Replace("OpennessDesk/6", "OpennessDesk/8").Replace("\ncompile=", "\nretire=Deny\ncompile=");
+            Check(Encoding.UTF8.GetString(decoded.Encode()) == v8, "legacy decoder recognizes old grants before review");
+            Check(Policy.Decode(Encoding.UTF8.GetBytes(v6)).Modes["retire"] == Mode.Deny,
+                "legacy trial and archive grants cannot authorize retirement");
+            Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(
+                v6.Replace("\ncompile=", "\nretire=Allow\ncompile="))));
             var software = Policy.Actions.Single(a => a.Key == "download-software");
             Check(decoded.Until == original.Until && decoded.Effective(software, decoded.Until - 1) == Mode.Allow &&
                 decoded.Effective(software, decoded.Until) == Mode.Deny, "original expiry remains enforced");
@@ -121,7 +126,7 @@ namespace OpennessDesk
             var reset = new Policy { Project = original.Project };
             reset.SetPlcs(original.Plcs.Select(x => new PlcInfo(x.Name, x.CpuType)).ToArray(), original.PlcName);
             Check(reset.Plcs.All(p => !p.HasTarget && p.PasswordBlob == "") && reset.Until == 0 &&
-                Policy.Actions.All(a => reset.Modes[a.Key] == (a.Field ? Mode.Deny : Mode.Ask)),
+                Policy.Actions.All(a => reset.Modes[a.Key] == (a.Field || a.Key == "retire" ? Mode.Deny : Mode.Ask)),
                 "reselecting the same names does not restore grants or credentials");
             File.WriteAllText(exe, "version A");
             File.SetLastWriteTimeUtc(exe, stamp);

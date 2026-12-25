@@ -70,56 +70,64 @@ namespace OpennessDesk
 
         // The transaction must be disposed before any compilation. Keep the first
         // exception if a second failure occurs during disposal.
+        private void Part<T>(string name, Action guard, Func<string, T> open, Action work,
+            Func<T, bool> canCommit, Action<T> commit) where T : IDisposable
+        {
+            Stage = "Before" + name;
+            guard();
+            var tx = open(name);
+            transaction = "Active";
+            bool requested = false;
+            try
+            {
+                Stage = name == "Retire" ? "Retire" : "Import" + name;
+                work();
+                Stage = "CheckCommit";
+                guard();
+                if (!canCommit(tx)) throw new InvalidOperationException("博图事务不能提交。");
+                Stage = "RequestCommit";
+                commit(tx);
+                requested = true;
+                Stage = "Dispose";
+            }
+            finally
+            {
+                try
+                {
+                    tx.Dispose();
+                    transaction = requested ? "Committed" :
+                        Stage == "RequestCommit" ? "CommitUnknown" : "ReleasedWithoutCommit";
+                }
+                catch (Exception ex)
+                {
+                    transaction = "DisposeFailed";
+                    if (requested) throw;
+                    transaction += ":" + ex.GetType().Name;
+                }
+            }
+            committed++;
+            Mark("After" + name);
+        }
+
         internal void Import<T>(Imports inputs, Action guard, Func<string, T> open, Action<int, int> apply,
             Func<T, bool> canCommit, Action<T> commit, Action compileTypes) where T : IDisposable
         {
-            void Part(string name, int start, int end)
-            {
-                Stage = "Before" + name;
-                guard();
-                var tx = open(name);
-                transaction = "Active";
-                bool requested = false;
-                try
-                {
-                    Stage = "Import" + name;
-                    apply(start, end);
-                    Stage = "CheckCommit";
-                    guard();
-                    if (!canCommit(tx)) throw new InvalidOperationException("博图事务不能提交。");
-                    Stage = "RequestCommit";
-                    commit(tx);
-                    requested = true;
-                    Stage = "Dispose";
-                }
-                finally
-                {
-                    try
-                    {
-                        tx.Dispose();
-                        transaction = requested ? "Committed" :
-                            Stage == "RequestCommit" ? "CommitUnknown" : "ReleasedWithoutCommit";
-                    }
-                    catch (Exception ex)
-                    {
-                        transaction = "DisposeFailed";
-                        if (requested) throw;
-                        transaction += ":" + ex.GetType().Name;
-                    }
-                }
-                committed++;
-                Mark("After" + name);
-            }
-
             if (inputs.TypeCount > 0)
             {
-                Part("Types", 0, inputs.TypeCount);
+                Part("Types", guard, open, () => apply(0, inputs.TypeCount), canCommit, commit);
                 Stage = "CompileTypes";
                 guard();
                 compileTypes();
                 Mark("TypesCompiled");
             }
-            Part("Batch", inputs.TypeCount, inputs.Count);
+            Part("Batch", guard, open, () => apply(inputs.TypeCount, inputs.Count), canCommit, commit);
+        }
+
+        internal void Retire<T>(RetireRun retirement, IRetireStore store, Action guard, Func<string, T> open,
+            Func<T, bool> canCommit, Action<T> commit) where T : IDisposable
+        {
+            if (scope != "Copy") throw new UnauthorizedAccessException("禁止在原工程中退役块。");
+            Part("Retire", guard, open, () => retirement.Delete(store, guard), canCommit, commit);
         }
 
         internal string Finish(Action guard, Func<string> compile, string expected, Action save, Action verify)

@@ -180,7 +180,7 @@ namespace OpennessDesk
                 "Policy=Readable  已读取工具配置。请核对工程、PLC 绑定及有效权限。") +
             (p.Generation == null ? "" : "\nProjectConfig=project-" + p.Generation + ".xml") +
             (p.NeedsUpgrade ? "\n请打开 settings 完成配置迁移，工程和 PLC 绑定将明文保存。" : "") +
-            (p.FieldReview ? "\nFieldReview=Required  所有下载和启停均已禁止，请核对绑定并在现场权限页重新确认。离线直接授权已改为逐次确认。" : "") +
+            (p.FieldReview ? "\nFieldReview=Required  所有下载和启停均已禁止，请核对绑定并在现场权限页重新确认。副本块退役已禁止。离线直接授权已改为逐次确认。" : "") +
             "\n" + Guide.AskOrder;
 
         // Invoked only by an explicit project selection or refresh in the settings panel.
@@ -263,7 +263,10 @@ namespace OpennessDesk
             if (req.PlcName != null) p = p.ForPlc(req.PlcName);
             bool ask = req.NeedsConfirmation(p, DateTime.UtcNow.Ticks);
             p.RequireProject();
-            var inputs = req.Sources.Length == 0 ? null : Imports.Load(req.Sources, p.Sources(), req.CompileTypes);
+            var inputs = req.Sources.Length == 0 && req.RetirePath == null ? null : Imports.Load(req, p.Sources());
+            if (inputs?.Retirement is RetirePlan plan)
+                Paths.Log(req.Command, $"retire stage=Captured PLC={plan.Plc} ReviewOnly={plan.Review} " +
+                    $"Blocks={plan.Rows.Count} ManifestSHA256={plan.Hash} File={plan.Path}");
             string verification = p.Kind == BindingKind.Softbus
                 ? "仅通过本机 PLCSIM 核对 Softbus 实例、CPU 订货号、接口和 IP。"
                 : "通过指定网卡核对目标 IP 和 MAC。";
@@ -283,9 +286,12 @@ namespace OpennessDesk
                 string details = summary + context;
                 if (ask)
                 {
-                    string title = "每次确认  ·  " + req.Required[0].Title + " (" + req.Command + ")";
+                    string title = "每次确认  ·  " + req.Required[0].Title +
+                        (req.Includes("retire") ? " + 副本块退役" : "") + " (" + req.Command + ")";
                     ConfirmOnce(Environment.UserInteractive,
-                        shown => Panel.Confirm(title, details, req.Field, trialDownload: req.TrialDownload, shown: shown),
+                        shown => Panel.Confirm(title, details, req.Field, trialDownload: req.TrialDownload,
+                            acceptText: req.Includes("retire") ? (req.Download ? "删除并仿真下载" : "确认副本删除") : "确认允许",
+                            shown: shown),
                         phase => {
                             Paths.Log(req.Command, phase);
                             Console.WriteLine(req.Command + " " + phase);
@@ -318,18 +324,23 @@ namespace OpennessDesk
                 {
                     Console.WriteLine("OpennessDesk " + Version + "  ·  V21\n--version | settings | setup [工程.ap21 [源目录]] | doctor | permissions | guide | inspect <输入...>");
                     Console.WriteLine("instances             列出本机已上电的 PLCSIM Advanced Softbus 实例，不搜索网络");
-                    Console.WriteLine("命令后用 --plc <名称> 选一台已保存的 PLC。trial-download 必须指定，其他命令可用默认项。");
+                    Console.WriteLine("命令后用 --plc <名称> 选一台已保存的 PLC。trial-download、块退役和预审必须指定，其他命令可用默认项。");
                     Console.WriteLine("adapters              列出本机 PN/IE 网卡及工程 CPU 型号，无需工具授权");
                     Console.WriteLine("search                在指定 PLC 已保存的网卡上搜索可访问设备，无需工具授权");
                     Console.WriteLine("probe                 核对已绑定的网络设备或 Softbus 实例，无需工具授权。下载前始终强制核对");
                     foreach (var op in Policy.Actions)
-                        Console.WriteLine("{0,-21} {1}   {2}", op.Key == "stop" || op.Key == "start" ? "  --" + op.Key : op.Key,
+                        Console.WriteLine("{0,-21} {1}   {2}", op.Key == "stop" || op.Key == "start" || op.Key == "retire" ? "  --" + op.Key : op.Key,
                             op.Title, op.Detail);
-                    Console.WriteLine("trial-download --plc <名称> [--stop] [--start] [输入...]  仅限本机 Softbus，另需 trial 和 download-software。");
+                    Console.WriteLine("trial-download --plc <名称> [--stop] [--start] [--retire 受审.tsv] [输入...]  仅限本机 Softbus，另需 trial 和 download-software。");
                     Console.WriteLine("所有下载均需工程归档权限，提交前自动核对目标，无需预先执行 search 或 probe。");
                     Console.WriteLine("permissions 可检查源文件根目录。导入前可用 inspect <输入...> 只读预检，不连接博图。");
                     Console.WriteLine("inspect、trial、apply 可在清单前加 --compile-types，先列全部 udt/type，再列其他输入。");
                     Console.WriteLine("分两次事务导入，中间仅编译类型组，不保存。apply 此模式每次确认，后段失败可能留有已提交的类型修改。");
+                    Console.WriteLine("inspect / trial --plc <名称> [--compile-types] [--review-retire 候选.tsv | --retire 受审.tsv] [输入...]");
+                    Console.WriteLine("inspect 只检查文件。trial --review-retire 仅预审，核对副本后输出 RetireReview.tsv。");
+                    Console.WriteLine("候选表头 " + RetirePlan.Selection + "   类型只限 OB、InstanceDB、FB，调用者在前。");
+                    Console.WriteLine("受审表头 " + RetirePlan.Header + "   ReferencedBy 填 - 或前序引用方，如 OB#30,InstanceDB#12。");
+                    Console.WriteLine("清单用源目录内相对路径和 UTF-8。--retire 另需 retire 权限且每次本人确认。仅删除副本块，拒绝外部引用、apply 和常规下载。");
                     Console.WriteLine(Guide.AskOrder);
                     Console.WriteLine("输入  类型:相对路径[:组名]   支持 scl、udt、block、type、tags 或 ua:相对路径.xml:接口名。");
                     return 0;
@@ -353,8 +364,13 @@ namespace OpennessDesk
                 if (cmd == "inspect" && args.Length > 1)
                 {
                     Paths.CheckInstalled();
-                    bool types = args[1] == "--compile-types";
-                    Console.WriteLine(Imports.Load(args.Skip(types ? 2 : 1).ToArray(), Policy.Read().Sources(), types).Summary);
+                    var request = new Request(new[] { "trial" }.Concat(args.Skip(1)).ToArray());
+                    if (request.Sources.Length == 0 && request.RetirePath == null)
+                        throw new ArgumentException("请指定预检输入。");
+                    var policy = Policy.Read();
+                    if (request.PlcName != null) policy = policy.ForPlc(request.PlcName);
+                    if (request.RetirePath != null) Console.WriteLine("仅检查清单和文件。未连接博图，未核对实际块身份和引用。");
+                    Console.WriteLine(Imports.Load(request, policy.Sources()).Summary);
                     return 0;
                 }
                 if (cmd == "permissions" && args.Length == 1)
@@ -377,6 +393,7 @@ namespace OpennessDesk
                     foreach (var op in Policy.Actions)
                         Console.WriteLine("{0,-21} {1,-6}  {2}", op.Key, p.Effective(op, DateTime.UtcNow.Ticks), op.Title);
                     Console.WriteLine("apply --compile-types 涉及两次导入事务，须满足全部依赖权限，且每次由本人确认。");
+                    Console.WriteLine("--retire 默认禁止，仅限 trial 和本机 Softbus trial-download 的还原副本，每次本人确认。");
                     if (p.Until != 0) Console.WriteLine("Field expiry " + new DateTime(p.Until, DateTimeKind.Utc).ToLocalTime().ToString("s"));
                     return 0;
                 }

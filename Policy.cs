@@ -64,6 +64,7 @@ namespace OpennessDesk
     {
         internal readonly string Key, Title, Detail;
         internal readonly bool Field;
+        internal bool DefaultDeny => Field || Key == "retire";
         internal Operation(string key, string title, string detail, bool field = false)
         {
             Key = key; Title = title; Detail = detail; Field = field;
@@ -105,6 +106,7 @@ namespace OpennessDesk
             new Operation("export", "导出快照", "块、类型、变量表、I/O 和 OPC UA 接口"),
             new Operation("archive", "工程归档", "生成新的 .zap21 文件，不覆盖旧归档"),
             new Operation("trial", "副本试编", "从归档还原，按清单导入并编译副本"),
+            new Operation("retire", "副本块退役", "仅在还原副本按清单删除块，每次确认，禁止写回原工程"),
             new Operation("compile", "编译原工程", "编译 PLC 软件并保存，先归档"),
             new Operation("apply", "写回原工程", "副本验证后导入、编译、保存并归档"),
             new Operation("download-changes", "软件增量下载", "更新有变化的程序，可能立即影响运行", true),
@@ -115,7 +117,9 @@ namespace OpennessDesk
             new Operation("start", "下载后启动", "允许 TIA 启动模块，可能使设备动作", true)
         };
 
-        internal Dictionary<string, Mode> Modes = Actions.ToDictionary(a => a.Key, a => a.Field ? Mode.Deny : Mode.Ask);
+        // v6 legacy packages and v7 split grants have no retirement permission.
+        internal static readonly Operation[] BeforeRetire = Actions.Where(a => a.Key != "retire").ToArray();
+        internal Dictionary<string, Mode> Modes = Actions.ToDictionary(a => a.Key, a => a.DefaultDeny ? Mode.Deny : Mode.Ask);
         internal string Project = "", SourceRoot = "";
         internal PlcInfo[] Plcs { get; private set; } = Array.Empty<PlcInfo>();
         private PlcInfo selected;
@@ -141,7 +145,7 @@ namespace OpennessDesk
             Until = 0;
             foreach (var action in Actions)
             {
-                if (action.Field) Modes[action.Key] = Mode.Deny;
+                if (action.DefaultDeny) Modes[action.Key] = Mode.Deny;
                 else if (Modes[action.Key] == Mode.Allow) Modes[action.Key] = Mode.Ask;
             }
         }
@@ -330,12 +334,13 @@ namespace OpennessDesk
         internal Mode Effective(Operation action, long now)
         {
             Mode mode = Modes[action.Key];
-            if (FieldReview && action.Field) return Mode.Deny;
+            if (FieldReview && action.DefaultDeny) return Mode.Deny;
+            if (action.Key == "retire" && mode == Mode.Allow) return Mode.Ask;
             return action.Field && mode == Mode.Allow && Until != 0 && now >= Until ? Mode.Deny : mode;
         }
 
         // Legacy layout for importing existing protected settings and round-trip tests only.
-        private const string Format = "OpennessDesk/6";
+        private const string Format = "OpennessDesk/8";
 
         internal byte[] Encode()
         {
@@ -353,12 +358,15 @@ namespace OpennessDesk
             var lines = new UTF8Encoding(false, true).GetString(data).Split('\n');
             const int header = 5;
             bool legacy = lines[0] == "OpennessDesk/4";
-            // v4 and v5 have no grant for trial downloads. Keep the default Deny.
+            // Missing grants stay at their default Deny. Never accept a newer
+            // action embedded in an old format or infer a grant from trial.
             bool previous = legacy || lines[0] == "OpennessDesk/5";
-            var actions = previous ? Actions.Where(a => a.Key != "trial-download").ToArray() : Actions;
+            var actions = previous ? BeforeRetire.Where(a => a.Key != "trial-download").ToArray() :
+                lines[0] == "OpennessDesk/6" ? BeforeRetire : Actions;
             int perPlc = legacy ? 7 : 10;
             int offset = header + actions.Length;
-            if ((!previous && lines[0] != Format) || lines.Length <= offset || (lines.Length - offset) % perPlc != 0)
+            if ((!previous && lines[0] != "OpennessDesk/6" && lines[0] != Format) ||
+                lines.Length <= offset || (lines.Length - offset) % perPlc != 0)
                 throw new InvalidDataException("权限文件格式不匹配。");
             var p = new Policy { Project = lines[1], SourceRoot = lines[2],
                 Until = long.Parse(lines[4], CultureInfo.InvariantCulture) };
@@ -434,10 +442,10 @@ namespace OpennessDesk
 
     internal sealed class Request
     {
-        internal readonly string Command, PlcName;
+        internal readonly string Command, PlcName, RetirePath;
         internal readonly Operation[] Required;
         internal readonly string[] Sources;
-        internal readonly bool Field, Download, CompileTypes;
+        internal readonly bool Field, Download, CompileTypes, ReviewRetire;
         private readonly NetworkCard selectedCard;
         internal bool Discovery => Command == "adapters" || Command == "search";
         internal bool TrialDownload => Command == "trial-download";
@@ -448,7 +456,8 @@ namespace OpennessDesk
         {
             Command = args.FirstOrDefault();
             var task = Policy.Actions.SingleOrDefault(a => a.Key == Command);
-            if ((!Discovery && Command != "probe" && task == null) || Command == "stop" || Command == "start")
+            if ((!Discovery && Command != "probe" && task == null) ||
+                Command == "stop" || Command == "start" || Command == "retire")
                 throw new ArgumentException("无效命令。使用 help 查看支持的命令，启停仅限下载过程。");
             if (card != null && Command != "search") throw new ArgumentException("仅搜索可临时选择网卡。");
             selectedCard = card;
@@ -469,36 +478,44 @@ namespace OpennessDesk
             if (rest.Contains("--plc")) throw new ArgumentException("--plc 只能在命令之后指定一次。");
             if (TrialDownload && PlcName == null)
                 throw new ArgumentException("副本仿真下载必须用 --plc 明确指定已绑定的 Softbus PLC。");
-            Sources = new string[0];
-            if (Command == "trial" || Command == "apply")
+            if (Download)
             {
-                CompileTypes = rest.FirstOrDefault() == "--compile-types";
-                if (CompileTypes) rest = rest.Skip(1).ToArray();
-                if (rest.Any(s => s.StartsWith("--", StringComparison.Ordinal)) || (CompileTypes && rest.Length == 0))
-                    throw new ArgumentException("仅可在输入清单前指定一次 --compile-types，且须提供类型和后续输入。");
-                if (Command == "apply" && rest.Length == 0) throw new ArgumentException("写回必须指定输入文件。");
-                Sources = rest;
-            }
-            else if (Download)
-            {
-                int options = TrialDownload
-                    ? rest.TakeWhile(s => s.StartsWith("--", StringComparison.Ordinal)).Count() : rest.Length;
+                int options = rest.TakeWhile(s => s == "--stop" || s == "--start").Count();
                 foreach (string option in rest.Take(options))
                 {
-                    if ((option != "--stop" && option != "--start") || keys.Contains(option.Substring(2)))
+                    if (keys.Contains(option.Substring(2)))
                         throw new ArgumentException("仅支持可选的 --stop 和 --start，各限一次。");
                     keys.Add(option.Substring(2));
                 }
-                if (TrialDownload)
-                {
-                    keys.AddRange(new[] { "trial", "download-software" });
-                    Sources = rest.Skip(options).ToArray();
-                    if (Sources.Any(s => s.StartsWith("--", StringComparison.Ordinal)))
-                        throw new ArgumentException("启停选项需在试编输入之前指定。");
-                    foreach (var source in Sources) ImportSyntax.Parse(source);
-                }
+                rest = rest.Skip(options).ToArray();
+                if (TrialDownload) keys.AddRange(new[] { "trial", "download-software" });
             }
-            else if (rest.Length != 0) throw new ArgumentException("该命令不接受附加参数。");
+            CompileTypes = (Command == "trial" || Command == "apply") && rest.FirstOrDefault() == "--compile-types";
+            if (CompileTypes) rest = rest.Skip(1).ToArray();
+            ReviewRetire = rest.FirstOrDefault() == "--review-retire";
+            if (ReviewRetire || rest.FirstOrDefault() == "--retire")
+            {
+                if (ReviewRetire && Command != "trial")
+                    throw new ArgumentException("--review-retire 仅限 trial。");
+                if ((Command != "trial" && !TrialDownload) || PlcName == null)
+                    throw new ArgumentException("退役预审仅限 trial，退役仅限 trial 或 trial-download，必须用 --plc 明确指定 PLC。");
+                RetirePath = rest.ElementAtOrDefault(1);
+                if (string.IsNullOrWhiteSpace(RetirePath) || RetirePath.StartsWith("--", StringComparison.Ordinal))
+                    throw new ArgumentException("请在 " + rest[0] + " 后指定源目录内的 .tsv 清单。");
+                ImportSyntax.RetireParts(RetirePath);
+                if (!ReviewRetire) keys.Add("retire");
+                rest = rest.Skip(2).ToArray();
+            }
+            if (Command != "trial" && Command != "apply" && !TrialDownload && rest.Length != 0)
+                throw new ArgumentException("该命令不接受附加参数。");
+            if (rest.Any(s => s.StartsWith("--", StringComparison.Ordinal)))
+                throw new ArgumentException("请核对选项及顺序，各选项只可在输入清单之前指定一次。");
+            if (CompileTypes && rest.Length == 0)
+                throw new ArgumentException("--compile-types 须提供类型和后续输入。");
+            if (Command == "apply" && rest.Length == 0) throw new ArgumentException("写回必须指定输入文件。");
+            Sources = rest;
+            if (TrialDownload || RetirePath != null)
+                foreach (var source in Sources) ImportSyntax.Parse(source);
 
             if (Command == "apply") keys.AddRange(new[] { "trial", "compile" });
             if (Command == "apply" || Command == "compile" || Command == "trial" || Download) keys.Add("archive");

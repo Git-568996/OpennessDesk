@@ -17,6 +17,11 @@ namespace OpennessDesk
             Check(status.NeedsConfirmation(policy, 0) && export.NeedsConfirmation(policy, 0) &&
                 trial.NeedsConfirmation(policy, 0), "default reads and trial request confirmation");
             string instructions = Guide.Text(() => policy, "mock.exe");
+            Check(instructions.Contains("--review-retire") && instructions.Contains("--retire") &&
+                instructions.Contains("预审不授予删除或下载权限") && instructions.Contains("每次本人确认"),
+                "guide separates retirement preview, approval and trial download");
+            Check(LogView.Parse("2026-01-01T00:00:00Z\ttrial\tretire stage=DeletePending").Result == "副本块退役",
+                "retirement history remains filterable");
             Check(Program.PermissionStatus(policy).Contains(Guide.AskOrder) && instructions.Contains(Guide.AskOrder) &&
                 Guide.AskOrder.Contains("经宿主许可后先启动对应命令") && Guide.AskOrder.Contains("启动前不要等待工具弹窗") &&
                 !instructions.Contains("遇到 Ask，等待"), "host permission then launch then desktop confirmation");

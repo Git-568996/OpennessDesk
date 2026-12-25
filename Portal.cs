@@ -159,11 +159,18 @@ namespace OpennessDesk
             throw new InvalidOperationException("当前 PLC 不提供类型组编译服务，已停止。");
 
         private string ImportAndCompile(Request req, Imports inputs, ExclusiveAccess access, DirectoryInfo folder,
-            Action check, TrialCopy copy, string expected, Action afterSave = null)
+            Action check, TrialCopy copy, string expected, Action afterSave = null,
+            RetireRun retirement = null, IRetireStore store = null)
         {
             bool original = copy == null;
             string scope = original ? "ORIGINAL" : "COPY";
-            string audit = req.TrialDownload ? "trial-download" : null;
+            string audit = req.TrialDownload || retirement != null ? req.Command : null;
+            if (req.RetirePath != null || inputs?.Retirement != null || retirement != null)
+            {
+                if (original || inputs?.Retirement == null || retirement == null || store == null)
+                    throw new UnauthorizedAccessException("退役仅限本次已验证的还原副本。");
+                inputs.Retirement.RequireScope(req, copy, sw.Name);
+            }
             void Guard()
             {
                 check();
@@ -177,9 +184,15 @@ namespace OpennessDesk
             try
             {
                 Guard();
-                if (original) Offline(true);
+                if (original || retirement != null) Offline(true);
                 run.Mark("BeforeImport", req.Command == "apply" ? " StructureSHA256=" + StructureId() : "");
-                if (inputs != null)
+                if (retirement != null)
+                {
+                    run.Stage = "RetireBaseline";
+                    Consistent();
+                    retirement.Inspect(store, false);
+                }
+                if (inputs != null && inputs.Count > 0)
                 {
                     if (inputs.TypeCount > 0) TypeCompiler();
                     var staging = folder.CreateSubdirectory("inputs");
@@ -196,9 +209,25 @@ namespace OpennessDesk
                                 throw new InvalidOperationException("编译后仍有不一致的 PLC 类型，已停止后续导入。");
                         });
                 }
+                if (retirement != null)
+                {
+                    run.Mark("RetirePreflight");
+                    Guard();
+                    Compile("BEFORE_RETIRE", audit);
+                    retirement.Inspect(store, true);
+                    if (!req.ReviewRetire)
+                        run.Retire(retirement, store, Guard, part => access.Transaction(project, "OpennessDesk " + part),
+                            tx => tx.CanCommit, tx => tx.CommitOnDispose());
+                }
                 string actual = run.Finish(Guard, () => {
                         if (original && inputs == null) Offline(true);
-                        return Compile(scope, audit);
+                        var result = Compile(scope, audit);
+                        if (retirement != null)
+                        {
+                            run.Stage = "RetireVerify";
+                            retirement.Verify(store, "Compiled");
+                        }
+                        return result;
                     }, expected,
                     () => project.Save(), () => Offline(true));
                 RecordSave();
@@ -244,7 +273,19 @@ namespace OpennessDesk
             check();
             var dest = Paths.NewFolder(folder.FullName, "copy");
             Console.WriteLine("Restore " + dest.FullName);
-            string audit = download == null ? null : "trial-download";
+            var plan = inputs?.Retirement;
+            string audit = download != null || plan != null ? req.Command : null;
+            RetireRun retirement = null;
+            IRetireStore Store(Portal owner, TrialCopy trialCopy)
+            {
+                if (plan == null) return null;
+                plan.RequireScope(req, trialCopy, owner.sw.Name);
+                return new PlcRetireStore(policy.Project, owner.cpu.TypeIdentifier, owner.sw, plan, () => {
+                    check();
+                    trialCopy.RequirePath(owner.project.Path);
+                    owner.Offline();
+                });
+            }
             using (var tia = new TiaPortal(TiaPortalMode.WithoutUserInterface))
             {
                 Project p;
@@ -266,7 +307,13 @@ namespace OpennessDesk
                         trial.RequirePath(p.Path);
                         var copy = new Portal(p, policy);
                         if (download != null) copy.CheckSimulation();
-                        expected = copy.ImportAndCompile(req, inputs, access, folder, check, trial, null);
+                        if (plan != null)
+                            retirement = new RetireRun(plan, req, trial, copy.sw.Name, line => {
+                                Paths.Log(req.Command, line);
+                                Console.WriteLine(line);
+                            });
+                        expected = copy.ImportAndCompile(req, inputs, access, folder, check, trial, null,
+                            retirement: retirement, store: Store(copy, trial));
                     }
                 }
                 finally { p.Close(); }
@@ -280,24 +327,30 @@ namespace OpennessDesk
                         check();
                         trial.RequirePath(p.Path);
                         var copy = new Portal(p, policy);
-                        if (download != null)
-                        {
-                            copy.Offline(true);
-                            copy.CheckSimulation();
-                        }
+                        if (download != null || retirement != null) copy.Offline(true);
+                        if (download != null) copy.CheckSimulation();
+                        var store = Store(copy, trial);
+                        retirement?.Verify(store, "ReopenBeforeCompile");
                         string actual = copy.Compile("REOPENED", audit);
                         trial.Verify(p.Path, expected, actual);
+                        retirement?.Verify(store, "Reopened");
                         if (download != null)
                         {
                             // Only this newly restored, exclusively owned copy can be saved here.
-                            if (p.IsModified) copy.Save(check);
+                            if (p.IsModified) copy.Save(() => { check(); trial.RequirePath(p.Path); });
                             check();
                             trial.RequirePath(p.Path);
+                            retirement?.Verify(store, "BeforeVerifiedArchive");
                             download(copy, trial);
                         }
                     }
                 }
                 finally { p.Close(); }
+                if (req.ReviewRetire)
+                {
+                    check();
+                    retirement.PublishReview(folder);
+                }
                 return expected;
             }
         }
@@ -326,6 +379,10 @@ namespace OpennessDesk
             }
 
             check();
+            if ((req.RetirePath != null) != (inputs?.Retirement != null) ||
+                (req.RetirePath != null && req.Command != "trial" && !req.TrialDownload))
+                throw new UnauthorizedAccessException("退役请求与副本操作不符。");
+            Action trialGuard = req.RetirePath == null ? check : (Action)OriginalReady;
             if (req.Command == "status") { Status(); return; }
             trace?.RequireClean("ControllerSelected");
             Offline(true);
@@ -368,7 +425,7 @@ namespace OpennessDesk
                     check();
                     var endpoint = Softbus.Verify(policy, Softbus.List());
                     var trialFolder = Paths.NewFolder(folder.FullName, "trial");
-                    Trial(req, policy, before, digest, trialFolder, inputs, check,
+                    Trial(req, policy, before, digest, trialFolder, inputs, trialGuard,
                         (copy, trial) => {
                             void Ready()
                             {
@@ -399,7 +456,7 @@ namespace OpennessDesk
             string expected = null;
             if (req.Includes("trial"))
             {
-                expected = Trial(req, policy, before, digest, Paths.NewFolder(folder.FullName, "trial"), inputs, check);
+                expected = Trial(req, policy, before, digest, Paths.NewFolder(folder.FullName, "trial"), inputs, trialGuard);
                 Offline(true);
                 if (req.Command == "trial") return;
             }
@@ -527,7 +584,7 @@ namespace OpennessDesk
                     result = Field.Search(portal.cpu, request.SearchCard(p), check);
                 }
                 else portal.Run(request, p, inputs, access, check, authorize, trace);
-            }, request.VerifyTarget ? request : null);
+            }, request.VerifyTarget || request.RetirePath != null ? request : null);
             return result;
         }
 
