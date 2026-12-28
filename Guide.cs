@@ -11,6 +11,11 @@ namespace OpennessDesk
     {
         internal const string AskOrder = "遇到 Ask（每次确认），仅在明确交办的范围内，经宿主许可后先启动对应命令，" +
             "再由操作者在 OpennessDesk 中确认。启动前不要等待工具弹窗。";
+        internal const string PermissionRules =
+            "副本导入和删除需要 copy-edit（副本修改）。仅预审或编译副本无需原工程修改权限。\r\n" +
+            "apply 需要 copy-edit、trial、compile、archive。写回程序、类型和变量需 code-edit（代码修改），" +
+            "写回 OPC UA 接口需 configure（组态配置），混合输入两者都要。硬件组态修改也归 configure。\r\n" +
+            "删除、原工程分段导入和组态配置每次本人确认。直接授权不能跳过这些确认。";
 
         internal static string Text() => Text(() => Policy.Read(), Paths.Installed);
 
@@ -30,7 +35,7 @@ namespace OpennessDesk
             try
             {
                 var p = readPolicy();
-                if (p.FieldReview) b.AppendLine("升级后下载和启停已禁止。副本块退役、原工程清理和 PWM 配置也已禁止。请操作者核对绑定并重新确认权限，不得自动改绑或重新授权。");
+                if (p.FieldReview) b.AppendLine("升级后副本修改、代码修改、组态配置、下载和启停已禁止。请操作者核对绑定并重新确认权限，不得自动改绑或重新授权。");
                 if (p.Project.Length == 0)
                     b.AppendLine("尚未绑定工程，先请操作者在面板中选择工程和默认 PLC 并保存。");
                 else
@@ -43,7 +48,7 @@ namespace OpennessDesk
                 foreach (var mode in new[] { Mode.Allow, Mode.Ask, Mode.Deny })
                 {
                     var keys = Policy.Actions.Where(a => p.Effective(a, now.Ticks) == mode)
-                        .Select(a => (a.Key == "stop" || a.Key == "start" || a.Key == "retire" ? "--" : "") + a.Key).ToArray();
+                        .Select(a => a.Key).ToArray();
                     string label = mode == Mode.Allow ? "直接授权" : mode == Mode.Ask ? "每次确认" : "禁止或已到期";
                     b.AppendLine(label + "    " + (keys.Length == 0 ? "无" : string.Join("、", keys)));
                 }
@@ -61,11 +66,12 @@ namespace OpennessDesk
             b.AppendLine("若需要首次博图授权，请我打开面板，点击“连接博图并请求授权”。");
             b.AppendLine();
             b.AppendLine("命令说明");
+            b.AppendLine(PermissionRules);
             b.AppendLine("每条工程命令只选一台 PLC。在命令名后加 --plc <名称> 临时指定已保存的目标，例如 status --plc Sub。名称区分大小写。trial-download、预审、退役、cleanup 和所有 PWM 命令必须指定名称，其他工程命令省略时使用默认项。不能因共享权限就操作其他 PLC。");
             b.AppendLine("status 读取工程状态和本机网卡。export 导出块、类型、变量表、I/O 和 UA 接口，按 manifest.tsv 区分成功和缺失。archive 创建新归档。");
             b.AppendLine("pwm-status --plc <名称> 查询 PWM 状态。pwm-preview --plc <名称> <相对.tsv> 预览配置。两者只读，均需 status、export 权限。PWM 命令可能导出硬件原始数据、PLC 变量名和地址。清单路径相对于已保存的源文件根目录。");
-            b.AppendLine("pwm-verify --plc <名称> <相对.tsv> 需要 status、export、archive、trial、compile 权限。归档后仅在还原副本编译硬件和软件，保存并重开副本，按清单核对实际读取的字段，不写回原工程。");
-            b.AppendLine("pwm-apply --plc <名称> <相对.tsv> 默认禁止，须同时具备 pwm-apply、status、export、archive、trial、compile 权限，每次本人确认。授权和副本核验均不能证明字段可写。本版未核实 G2 参数映射，只做写入预检并拒绝写入。PWM 命令不接受导入、退役、下载或启停选项。");
+            b.AppendLine("pwm-verify --plc <名称> <相对.tsv> 需要 status、export、archive、trial 权限。归档后仅在还原副本编译硬件和软件，保存并重开副本，按清单核对实际读取的字段，不写回原工程。");
+            b.AppendLine("pwm-apply --plc <名称> <相对.tsv> 默认禁止，须同时具备 configure、status、export、archive、trial、compile 权限，每次本人确认。授权和副本核验均不能证明字段可写。本版未核实 G2 参数映射，只做写入预检并拒绝写入。PWM 命令不接受导入、退役、下载或启停选项。");
             b.AppendLine("instances、adapters、search 和 probe 无需 OpennessDesk 授权或逐次确认，仍受 Windows 和博图的访问限制。instances 只列出本机已上电的 Softbus 实例。adapters 只列出工程 CPU 型号和博图 PN/IE 网卡。");
             b.AppendLine("仅在用户明确交办搜索时运行 search。请保持已保存工程在博图界面中打开且离线。每台 PLC 单独保存网卡名称和序号，search --plc Sub 只搜索 Sub 已保存的网卡。结果可能包括其他设备，不能直接当作下载目标。");
             b.AppendLine("PLC 访问密码只能由操作者在本机面板中设置。不要在对话、命令行或日志中索取、输出或传递密码。");
@@ -74,11 +80,11 @@ namespace OpennessDesk
             b.AppendLine("& \"" + exe + "\" inspect scl:examples/Echo.scl");
             b.AppendLine("trial 可不带输入或带相同格式的清单，只对归档副本导入和复编。compile 编译并保存原工程。apply 必须有清单，会自动先试编副本，再写回原工程。按依赖顺序列出文件，检查名称和哈希。");
             b.AppendLine("只有明确交办退役时才使用以下功能。inspect --plc <名称> --review-retire 候选.tsv [输入...] 只检查文件。trial 用同样参数在新副本预审，生成 RetireReview.tsv，不删除。请人工核对事件、外部访问、身份摘要、引用关系和顺序。");
-            b.AppendLine("受审清单放在源目录内，用 inspect --plc <名称> --retire 受审.tsv [输入...] 核对文件摘要。trial 和本机 Softbus 的 trial-download 带 --retire 时只在本次副本按顺序删除清单对象，另需独立权限且每次本人确认。不可用于 apply 或常规下载。预审不授予删除或下载权限。");
+            b.AppendLine("受审清单放在源目录内，用 inspect --plc <名称> --retire 受审.tsv [输入...] 核对文件摘要。trial 和本机 Softbus 的 trial-download 带 --retire 时只在本次副本按顺序删除清单对象，须有 copy-edit 且每次本人确认。不可用于 apply 或常规下载。预审不授予删除或下载权限。");
             b.AppendLine("只有我明确要求从原工程删除受审对象时，才可使用 cleanup --plc <名称> --retire 受审.tsv。它先在副本验证，再删除原工程对象、编译并保存。禁止附加导入、下载、启停或其他选项。");
-            b.AppendLine("原工程清理默认禁止，须同时具备 cleanup、retire、trial、archive、compile 权限，每次本人确认。apply 不能授权清理。副本试编或仿真下载获准不代表允许改动原工程。");
+            b.AppendLine("原工程清理默认禁止，须同时具备 code-edit、copy-edit、trial、archive、compile 权限，每次本人确认。允许普通导入不能跳过删除确认。副本验证或仿真下载获准不代表允许改动原工程。");
             b.AppendLine("如需先编译 UDT，请先说明风险。经明确同意后可在 inspect、trial、apply 的输入清单前加 --compile-types，先列全部 udt/type，再列其他输入。类型单独提交事务并编译，中途不保存。分段 apply 即使为 Allow 也要本人确认，后段失败可能留下部分修改。禁止自动切换或重试。");
-            b.AppendLine("trial、compile 和下载依赖 archive，apply 同时依赖 trial、compile 和 archive。probe 和下载要求打开已保存的正确工程并保持离线。真实 PLC 和 TCP/IP 仿真通过已绑定的网卡核对 IP 和 MAC。Softbus 仅通过本机 PLCSIM 核对实例、订货号、接口和 IP。仿真目标不可用时停止，不得切换到真实设备。");
+            b.AppendLine("trial、compile 和下载依赖 archive。probe 和下载要求打开已保存的正确工程并保持离线。真实 PLC 和 TCP/IP 仿真通过已绑定的网卡核对 IP 和 MAC。Softbus 仅通过本机 PLCSIM 核对实例、订货号、接口和 IP。仿真目标不可用时停止，不得切换到真实设备。");
             b.AppendLine("只有我明确要求下载时才可执行相应动作。download-changes 为软件增量，download-software 为全部软件，download-all 为硬件及软件。每次提交下载前都会自动核对目标，无需预先运行 search 或 probe。核对失败时不会提交下载。");
             b.AppendLine("trial-download --plc <名称> [--stop] [--start] [输入...] 仅用于已绑定的本机 Softbus。工具从本次归档还原新副本，按 trial 的输入清单导入，编译并重开复编通过后只下载副本的全部软件。不接受已有工程或副本路径，不得改用原工程下载或改绑目标。");
             b.AppendLine("trial-download 默认禁止，另需 trial、archive、download-software 及所选启停权限。完整软件下载和启停权限也适用于同一列表中已绑定的真实设备。");

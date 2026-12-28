@@ -25,6 +25,18 @@ namespace OpennessDesk
             var p = new Policy { Project = Path.Combine(directory, "Example.ap21") };
             p.SetPlcs(new[] { local, real, tcp }, local.Name);
             p.Validate();
+            var editGroups = new[] { "copy-edit", "code-edit", "configure" };
+            Check(Policy.Actions.Select(a => a.Key).SequenceEqual(new[] { "status", "export", "archive", "trial",
+                "copy-edit", "compile", "code-edit", "configure", "download-changes", "download-software",
+                "download-all", "trial-download", "stop", "start" }) &&
+                Policy.Actions.Where(a => a.ConfirmOnly).Single().Key == "configure",
+                "permission groups are independent from CLI actions");
+            foreach (string key in editGroups)
+            {
+                Check(p.Modes[key] == Mode.Deny, "new edit group defaults to deny " + key);
+                Reject<ArgumentException>(() => new Request(new[] { key }));
+                Reject<ArgumentException>(() => new Request(new[] { key, "--plc", "Main", "scl:New.scl" }));
+            }
             CheckTrialRequest(Policy.Decode(p.Encode()));
             CheckRetireRequest(Policy.Decode(p.Encode()));
             CheckCleanupRequest(Policy.Decode(p.Encode()));
@@ -103,18 +115,33 @@ namespace OpennessDesk
             v4.SetPlcs(new[] { real, tcp }, tcp.Name);
             v4.Modes["download-all"] = Mode.Allow;
             v4.PasswordBlob = "old";
-            var lines = Encoding.UTF8.GetString(v4.Encode()).Split('\n');
-            int header = 5 + Policy.Actions.Length;
-            lines[0] = "OpennessDesk/4";
-            var legacy = string.Join("\n", lines.Where((_, i) => i < header || (i - header) % 10 < 7)
-                .Where(line => !line.StartsWith("trial-download=", StringComparison.Ordinal) &&
-                    !line.StartsWith("retire=", StringComparison.Ordinal) && !line.StartsWith("cleanup=", StringComparison.Ordinal) &&
-                    !line.StartsWith("pwm-apply=", StringComparison.Ordinal)));
+            var legacy = LegacyBinding(v4, 4, Policy.BeforeRetire.Where(a => a.Key != "trial-download").ToArray());
             var migrated = Policy.Decode(Encoding.UTF8.GetBytes(legacy));
             Check(migrated.Kind == BindingKind.TcpIp && migrated.ForPlc("Line").Kind == BindingKind.Physical &&
                 migrated.PasswordBlob == "" && migrated.Modes["download-all"] == Mode.Deny &&
-                migrated.Modes["trial-download"] == Mode.Deny && migrated.Modes["retire"] == Mode.Deny &&
-                migrated.Modes["cleanup"] == Mode.Deny && migrated.Modes["pwm-apply"] == Mode.Deny, "safe v4 migration");
+                migrated.Modes["trial-download"] == Mode.Deny &&
+                editGroups.All(k => migrated.Modes[k] == Mode.Deny), "safe v4 migration");
+            foreach (int version in new[] { 8, 9 })
+            {
+                var previous = LegacyBinding(p, version, version == 8 ? Policy.V8Actions : Policy.V9Actions);
+                var upgraded = Policy.Decode(Encoding.UTF8.GetBytes(previous));
+                Check(editGroups.All(k => upgraded.Modes[k] == Mode.Deny) &&
+                    new[] { "apply", "retire", "cleanup", "pwm-apply" }.All(k => !upgraded.Modes.ContainsKey(k)),
+                    "legacy command grants cannot populate edit groups v" + version);
+                Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(
+                    previous.Replace("\napply=Allow", "\ncode-edit=Allow"))));
+            }
+        }
+
+        // Exercise an old grant list even when the new list has a different length and order.
+        private static string LegacyBinding(Policy p, int version, Operation[] layout)
+        {
+            var lines = Encoding.UTF8.GetString(p.Encode()).Split('\n');
+            lines[0] = "OpennessDesk/" + version;
+            var grants = layout.Select(a => a.Key + "=" +
+                (p.Modes.TryGetValue(a.Key, out Mode existing) ? existing : a.Key == "apply" ? Mode.Allow : Mode.Ask));
+            var plcs = lines.Skip(5 + Policy.Actions.Length).Where((_, i) => version != 4 || i % 10 < 7);
+            return string.Join("\n", lines.Take(5).Concat(grants).Concat(plcs));
         }
 
         private static void CheckSourceRoot(string directory, Policy p)
@@ -125,7 +152,7 @@ namespace OpennessDesk
             string outside = Path.Combine(fixture.FullName, "Example.scl");
             File.WriteAllText(outside, "Offline placeholder");
             p.Project = Path.Combine(fixture.FullName, "Example.ap21");
-            p.Modes["trial"] = p.Modes["archive"] = p.Modes["apply"] = p.Modes["compile"] = Mode.Allow;
+            p.Modes["trial"] = p.Modes["archive"] = p.Modes["copy-edit"] = p.Modes["code-edit"] = p.Modes["compile"] = Mode.Allow;
             var empty = new Request(new[] { "trial" });
             Check(Policy.SourceStatus(p.SourceRoot, out bool available).Contains("未配置") && !available &&
                 empty.Sources.Length == 0 && !empty.NeedsConfirmation(p, 0), "trial without inputs needs no source root");
@@ -205,8 +232,8 @@ namespace OpennessDesk
             Check(!RequestFor("status").Pwm && !RequestFor("apply", "scl:Input.scl").Pwm &&
                 read.Required.Select(a => a.Key).SequenceEqual(new[] { "status", "export" }) &&
                 diff.Required.SequenceEqual(read.Required) &&
-                copy.Required.Select(a => a.Key).SequenceEqual(new[] { "status", "export", "archive", "trial", "compile" }) &&
-                update.Required.Select(a => a.Key).SequenceEqual(new[] { apply, "status", "export", "archive", "trial", "compile" }),
+                copy.Required.Select(a => a.Key).SequenceEqual(new[] { "status", "export", "archive", "trial" }) &&
+                update.Required.Select(a => a.Key).SequenceEqual(new[] { "configure", "status", "export", "archive", "trial", "compile" }),
                 "PWM query, copy verification and writes have distinct requirements");
             Check(read.NeedsConfirmation(p, 0) && diff.NeedsConfirmation(p, 0) && copy.NeedsConfirmation(p, 0),
                 "PWM reads and verification default to ask");
@@ -220,14 +247,13 @@ namespace OpennessDesk
                 Reject<UnauthorizedAccessException>(() => diff.NeedsConfirmation(p, 0));
             }
             foreach (var action in Policy.Actions.Where(a => !a.ConfirmOnly)) p.Modes[action.Key] = Mode.Allow;
-            p.Modes["cleanup"] = p.Modes["retire"] = Mode.Ask;
-            Check(!read.NeedsConfirmation(p, 0) && !diff.NeedsConfirmation(p, 0) && p.Modes[apply] == Mode.Deny,
-                "status and export grant PWM reads but neither apply nor cleanup grants PWM writes");
+            Check(!read.NeedsConfirmation(p, 0) && !diff.NeedsConfirmation(p, 0) && p.Modes["configure"] == Mode.Deny &&
+                !p.Modes.ContainsKey(apply), "code and copy permissions cannot authorize a hardware write");
             Reject<UnauthorizedAccessException>(() => update.NeedsConfirmation(p, 0));
             foreach (var action in Policy.Actions) p.Modes[action.Key] = Mode.Deny;
             foreach (var op in copy.Required) p.Modes[op.Key] = Mode.Allow;
-            Check(!copy.NeedsConfirmation(p, 0) && !p.Modes.ContainsKey(verify),
-                "PWM verification uses existing offline grants only");
+            Check(!copy.NeedsConfirmation(p, 0) && !p.Modes.ContainsKey(verify) && p.Modes["compile"] == Mode.Deny,
+                "PWM verification does not require original compilation or any edit grant");
             Reject<UnauthorizedAccessException>(() => update.NeedsConfirmation(p, 0));
             foreach (var op in copy.Required)
             {
@@ -237,9 +263,10 @@ namespace OpennessDesk
                 Reject<UnauthorizedAccessException>(() => copy.NeedsConfirmation(p, 0));
                 p.Modes[op.Key] = Mode.Allow;
             }
-            p.Modes[apply] = Mode.Ask;
+            p.Modes["configure"] = Mode.Ask;
+            p.Modes["compile"] = Mode.Allow;
             Check(update.NeedsConfirmation(p, 0) && update.NeedsConfirmation(Policy.Decode(p.Encode()), 1),
-                "PWM write always asks and has no apply, cleanup or field dependency");
+                "configuration writes require confirmation without granting code or download access");
             foreach (var op in update.Required)
             {
                 var previous = p.Modes[op.Key];
@@ -247,14 +274,14 @@ namespace OpennessDesk
                 Reject<UnauthorizedAccessException>(() => update.NeedsConfirmation(p, 0));
                 p.Modes[op.Key] = previous;
             }
-            p.Modes[apply] = Mode.Allow;
-            Check(p.Effective(update.Required[0], 0) == Mode.Deny, "forced PWM write grant cannot become effective");
+            p.Modes["configure"] = Mode.Allow;
+            Check(p.Effective(update.Required[0], 0) == Mode.Deny, "forced configuration grant cannot become effective");
             Reject<InvalidDataException>(() => update.NeedsConfirmation(p, 0));
             Reject<InvalidDataException>(() => p.Encode());
-            p.Modes[apply] = Mode.Ask;
+            p.Modes["configure"] = Mode.Ask;
             p.RequireReview();
-            Check(p.Modes[apply] == Mode.Deny, "upgrade revokes PWM write access");
-            p.Modes[apply] = Mode.Ask;
+            Check(p.Modes["configure"] == Mode.Deny, "upgrade revokes configuration writes");
+            p.Modes["configure"] = Mode.Ask;
             Reject<UnauthorizedAccessException>(() => update.NeedsConfirmation(p, 0));
         }
 
@@ -266,8 +293,8 @@ namespace OpennessDesk
             Check(request.Cleanup && !request.Field && !request.Download && !request.VerifyTarget &&
                 !request.CompileTypes && !request.ReviewRetire && request.PlcName == "Main" &&
                 request.RetirePath == file && request.Sources.Length == 0 &&
-                request.Required.Select(a => a.Key).SequenceEqual(new[] { command, "retire", "trial", "archive", "compile" }),
-                "original cleanup is explicit and independent of apply and network grants");
+                request.Required.Select(a => a.Key).SequenceEqual(new[] { "code-edit", "copy-edit", "trial", "archive", "compile" }),
+                "original cleanup requires program and copy edits without a dedicated command grant");
             foreach (var invalid in new[] {
                 new[] { command }, new[] { command, "--retire", file }, new[] { command, "--plc", "Main" },
                 new[] { command, "--plc", "Main", "--review-retire", file },
@@ -282,15 +309,15 @@ namespace OpennessDesk
                 "--review-retire", "--unknown", "scl:Import.scl", "tags:Input.xml", "trial-download", "" })
                 Reject<ArgumentException>(() => new Request(args.Concat(new[] { extra }).ToArray()));
             Reject<ArgumentException>(() => new Request(args, new NetworkCard("Test", 1)));
-            foreach (var op in Policy.Actions.Where(a => !a.ConfirmOnly)) p.Modes[op.Key] = Mode.Allow;
-            p.Modes["retire"] = Mode.Ask;
-            Check(p.Modes[command] == Mode.Deny, "cleanup starts denied even with retire and apply");
+            foreach (var op in request.Required.Where(a => a.Key != "code-edit")) p.Modes[op.Key] = Mode.Allow;
+            Check(!p.Modes.ContainsKey(command) && p.Modes["code-edit"] == Mode.Deny,
+                "copy edit permission alone cannot authorize original cleanup");
             Reject<UnauthorizedAccessException>(() => request.NeedsConfirmation(p, 0));
-            p.Modes[command] = Mode.Ask;
-            p.Modes["apply"] = Mode.Deny;
-            foreach (var op in Policy.Actions.Where(a => a.Field)) p.Modes[op.Key] = Mode.Deny;
-            Check(request.NeedsConfirmation(p, 0) && request.NeedsConfirmation(Policy.Decode(p.Encode()), 1),
-                "cleanup always asks, without requiring apply or field grants");
+            p.Modes["code-edit"] = Mode.Allow;
+            var ordinary = new Request(new[] { "apply", "--plc", "Main", "scl:Import.scl" });
+            Check(!ordinary.NeedsConfirmation(p, 0) && request.NeedsConfirmation(p, 0) &&
+                request.NeedsConfirmation(Policy.Decode(p.Encode()), 1),
+                "direct code edits permit an ordinary import but never unattended deletion");
             Reject<UnauthorizedAccessException>(() => request.NeedsConfirmation(p.ForPlc("Line"), 0));
             foreach (var op in request.Required)
             {
@@ -299,14 +326,12 @@ namespace OpennessDesk
                 Reject<UnauthorizedAccessException>(() => request.NeedsConfirmation(p, 0));
                 p.Modes[op.Key] = previous;
             }
-            p.Modes[command] = Mode.Allow;
-            Check(p.Effective(request.Required[0], 0) == Mode.Deny, "forced cleanup grant cannot become effective");
-            Reject<InvalidDataException>(() => request.NeedsConfirmation(p, 0));
-            Reject<InvalidDataException>(() => p.Encode());
-            p.Modes[command] = Mode.Ask;
+            p.Modes["code-edit"] = Mode.Ask;
+            Check(ordinary.NeedsConfirmation(p, 0) && request.NeedsConfirmation(p, 0),
+                "the same code grant governs both imports and cleanup");
             p.RequireReview();
-            Check(p.Modes[command] == Mode.Deny && p.Modes["retire"] == Mode.Deny, "review clears both deletion grants");
-            p.Modes[command] = p.Modes["retire"] = Mode.Ask;
+            Check(p.Modes["code-edit"] == Mode.Deny && p.Modes["copy-edit"] == Mode.Deny, "review clears both edit grants");
+            p.Modes["code-edit"] = p.Modes["copy-edit"] = Mode.Ask;
             Reject<UnauthorizedAccessException>(() => request.NeedsConfirmation(p, 0));
         }
 
@@ -319,19 +344,21 @@ namespace OpennessDesk
             var only = ParseFor(trial, retire, plan);
             var staged = ParseFor(trial, types, retire, plan, type, block);
             var audit = ParseFor(trial, types, review, plan, type, block);
+            var reviewOnly = ParseFor(trial, review, plan);
             var sim = ParseFor(download, "--stop", "--start", retire, plan, block);
             Check(only.RetirePath == plan && !only.ReviewRetire && only.Sources.Length == 0 &&
-                !only.Download && !only.Field && only.Required.Select(a => a.Key).SequenceEqual(new[] { trial, "retire", "archive" }),
+                !only.Download && !only.Field && only.Required.Select(a => a.Key).SequenceEqual(new[] { trial, "copy-edit", "archive" }),
                 "retirement-only trial cannot request original compilation or writeback");
             Check(staged.CompileTypes && staged.Sources.SequenceEqual(new[] { type, block }) && staged.RetirePath == plan &&
-                staged.Includes("retire") && !staged.ReviewRetire, "trial can retire alongside staged input");
+                staged.Required.SequenceEqual(only.Required) && !staged.ReviewRetire, "trial can retire alongside staged input");
             Check(audit.CompileTypes && audit.ReviewRetire && audit.RetirePath == plan &&
-                audit.Sources.SequenceEqual(staged.Sources) && audit.Required.Length == 2 &&
-                audit.Includes(trial) && audit.Includes("archive"), "review cannot request retirement");
+                audit.Sources.SequenceEqual(staged.Sources) && audit.Required.SequenceEqual(staged.Required) &&
+                reviewOnly.Required.Select(a => a.Key).SequenceEqual(new[] { trial, "archive" }),
+                "review requires a copy edit grant only when importing inputs");
             Check(sim.TrialDownload && !sim.ReviewRetire && sim.Field && sim.VerifyTarget && !sim.CompileTypes &&
                 sim.RetirePath == plan && sim.Sources.Single() == block && sim.Required[0].Key == download &&
-                sim.Required.Length == 7 && new[] { trial, "archive", "download-software", "stop", "start", "retire" }
-                    .All(sim.Includes), "retiring simulation download retains all checks and grants");
+                sim.Required.Select(a => a.Key).SequenceEqual(new[] { download, "stop", "start", trial, "download-software", "copy-edit", "archive" }),
+                "retiring simulation download retains all checks and grants");
             foreach (var command in new[] { "retire", "review-retire" })
                 Reject<ArgumentException>(() => new Request(new[] { command }));
             foreach (var flag in new[] { retire, review })
@@ -353,17 +380,19 @@ namespace OpennessDesk
             Reject<ArgumentException>(() => ParseFor(download, types, retire, plan, type, block));
             Reject<ArgumentException>(() => ParseFor(download, "--start", retire, plan, retire, plan));
 
-            foreach (var op in Policy.Actions.Where(a => !a.ConfirmOnly)) p.Modes[op.Key] = Mode.Allow;
+            foreach (var op in sim.Required.Where(a => a.Key != "copy-edit")) p.Modes[op.Key] = Mode.Allow;
             var ordinary = ParseFor(trial, block);
-            Check(p.Modes["retire"] == Mode.Deny && ordinary.RetirePath == null && !ordinary.ReviewRetire &&
-                !ordinary.NeedsConfirmation(p, 0) && !audit.NeedsConfirmation(p, 0),
-                "review and ordinary trial do not inherit a deletion capability");
-            foreach (var req in new[] { only, staged, sim })
+            Check(!reviewOnly.NeedsConfirmation(p, 0) && !p.Modes.ContainsKey("retire"),
+                "review without inputs can run with validation and archive only");
+            foreach (var req in new[] { only, staged, sim, ordinary, audit })
                 Reject<UnauthorizedAccessException>(() => req.NeedsConfirmation(p, 0));
-            p.Modes["retire"] = Mode.Ask;
+            p.Modes["copy-edit"] = Mode.Ask;
             Check(only.NeedsConfirmation(p, 0) && sim.NeedsConfirmation(p, 0), "retirement requires consent");
-            p.Modes["retire"] = Mode.Allow;
-            p.Modes["apply"] = p.Modes["compile"] = Mode.Deny;
+            p.Modes["copy-edit"] = Mode.Allow;
+            p.Modes["code-edit"] = p.Modes["compile"] = Mode.Deny;
+            Check(ordinary.RetirePath == null && !ordinary.ReviewRetire &&
+                !ordinary.NeedsConfirmation(p, 0) && !audit.NeedsConfirmation(p, 0),
+                "copy imports and reviews never need original write permissions");
             foreach (var req in new[] { only, staged, sim })
             {
                 Check(req.NeedsConfirmation(p, 0), "no unattended retirement even with direct grants");
@@ -381,7 +410,7 @@ namespace OpennessDesk
             p.Until = 5;
             Reject<UnauthorizedAccessException>(() => sim.NeedsConfirmation(p, 5));
             p.RequireReview();
-            Check(p.Modes["retire"] == Mode.Deny, "policy review disables retirement");
+            Check(p.Modes["copy-edit"] == Mode.Deny, "policy review disables copy edits");
             Reject<UnauthorizedAccessException>(() => staged.NeedsConfirmation(p, 1));
         }
 
@@ -398,8 +427,9 @@ namespace OpennessDesk
             var inputs = new[] { "scl:Blocks/Example.scl:Group", "udt:Types/Pair.udt", "block:F.xml", "type:T.xml",
                 "tags:Table.xml", "ua:Server.xml:Interface" };
             var full = Trial(new[] { "--stop", "--start" }.Concat(inputs).ToArray());
-            Check(full.Sources.SequenceEqual(inputs) && full.Required.Length == 6 && full.Includes("stop") &&
-                full.Includes("start") && full.Required[0].Key == command, "preserve trial inputs and callback grants");
+            Check(full.Sources.SequenceEqual(inputs) && full.Required.Select(a => a.Key).SequenceEqual(
+                new[] { command, "stop", "start", "trial", "download-software", "copy-edit", "archive" }),
+                "preserve copy edits, trial inputs and callback grants");
             Check(Trial("--start").Includes("start") && !Trial("--start").Includes("stop") &&
                 !Trial("--stop").Includes("start") && Trial("--stop").Includes("stop"), "independent callbacks");
             Reject<ArgumentException>(() => new Request(new[] { command }));
@@ -413,7 +443,7 @@ namespace OpennessDesk
                 @"C:\Other\Test.ap21", "Before.zap21", "block:Test.ap21", "scl:../Test.scl", @"scl:C:\Test.scl" })
                 Reject<ArgumentException>(() => Trial(invalid));
 
-            p.Modes["apply"] = p.Modes["compile"] = Mode.Deny;
+            p.Modes["code-edit"] = p.Modes["compile"] = Mode.Deny;
             p.Modes["archive"] = p.Modes["trial"] = p.Modes["download-software"] = Mode.Allow;
             p.Until = 100;
             Check(p.Modes[command] == Mode.Deny, "trial download defaults to deny");
@@ -422,6 +452,8 @@ namespace OpennessDesk
             Check(!plain.NeedsConfirmation(p, 99), "no original write or callback grants needed");
             Reject<UnauthorizedAccessException>(() => full.NeedsConfirmation(p, 99));
             p.Modes["stop"] = p.Modes["start"] = Mode.Allow;
+            Reject<UnauthorizedAccessException>(() => full.NeedsConfirmation(p, 99));
+            p.Modes["copy-edit"] = Mode.Allow;
             foreach (var op in full.Required)
             {
                 p.Modes[op.Key] = Mode.Ask;
@@ -441,12 +473,12 @@ namespace OpennessDesk
                 unbound.Plcs[1] }, "Main");
             Reject<UnauthorizedAccessException>(() => plain.NeedsConfirmation(unbound, 99));
 
-            string v5 = Encoding.UTF8.GetString(p.Encode()).Replace("OpennessDesk/9\n", "OpennessDesk/5\n")
-                .Replace("retire=Deny\n", "").Replace("cleanup=Deny\n", "").Replace("pwm-apply=Deny\n", "");
+            string v5 = LegacyBinding(p, 5, Policy.BeforeRetire);
             Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(v5)));
             var previous = Policy.Decode(Encoding.UTF8.GetBytes(v5.Replace("trial-download=Allow\n", "")));
             Check(previous.Modes[command] == Mode.Deny && previous.Modes["download-software"] == Mode.Allow &&
-                previous.Modes["cleanup"] == Mode.Deny && previous.Modes["pwm-apply"] == Mode.Deny &&
+                previous.Modes["copy-edit"] == Mode.Deny && previous.Modes["code-edit"] == Mode.Deny &&
+                previous.Modes["configure"] == Mode.Deny &&
                 previous.Until == p.Until && previous.Target == p.Target,
                 "v5 grants cannot authorize trial downloads or cleanup");
             Reject<UnauthorizedAccessException>(() => plain.NeedsConfirmation(previous, 99));

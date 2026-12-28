@@ -168,6 +168,7 @@ namespace OpennessDesk
             RetireRun retirement = null, IRetireStore store = null)
         {
             bool original = copy == null;
+            inputs?.RequirePermissions(req);
             string scope = original ? "ORIGINAL" : "COPY";
             string audit = req.TrialDownload || retirement != null ? req.Command : null;
             if (req.RetirePath != null || inputs?.Retirement != null || retirement != null)

@@ -10,8 +10,10 @@
 | --- | --- | --- |
 | `& $desk pwm-status --plc Bench` | `status`、`export` | 读取原工程，输出字段、来源、缺失项及原始证据。返回 0 仅表示已生成报告 |
 | `& $desk pwm-preview --plc Bench Pwm.tsv` | 同上 | 对比当前值和目标值，列出缺失项、冲突及不允许的变化，不归档、不编译 |
-| `& $desk pwm-verify --plc Bench Pwm.tsv` | 同上加 `archive`、`trial`、`compile` | 归档，在全新还原副本编译硬件与软件、保存、关闭、重开，逐项核对。不会把清单写入副本 |
-| `& $desk pwm-apply --plc Bench Pwm.tsv` | 核验的全部权限及 `pwm-apply`，每次本人确认 | 要求原工程界面已打开。独立权限默认禁止。本版没有可验证的 G2 写入映射，即使授权也只预检，返回非零，不开启写事务 |
+| `& $desk pwm-verify --plc Bench Pwm.tsv` | `status`、`export`、`archive`、`trial` | 归档，在全新还原副本编译硬件与软件、保存、关闭、重开，逐项核对。不会把清单写入副本 |
+| `& $desk pwm-apply --plc Bench Pwm.tsv` | 核验的全部权限及 `configure`、`compile`，每次本人确认 | 要求原工程界面已打开。本版没有可验证的 G2 写入映射，即使授权也只预检，返回非零，不开启写事务 |
+
+从 1.5.0 起，`pwm-apply` 归入“组态配置”权限 `configure`，默认禁止，只能由本人逐次确认。**仅核对 PWM 时无需开放组态配置、代码修改、副本修改或编译原工程的权限。** `pwm-verify` 在副本内的编译与保存由“副本验证”权限 `trial` 覆盖。
 
 全部命令只选一台已绑定 PLC。不接受用户提供的工程、副本、设备属性名、导入、清理、下载或启停参数。不会改动用户程序、就绪标志或其他输出逻辑。没有调用内部接口或操作博图界面。
 

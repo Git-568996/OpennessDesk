@@ -77,21 +77,33 @@ namespace OpennessDesk
             string v8 = v6.Replace("OpennessDesk/6", "OpennessDesk/8").Replace("\ncompile=", "\nretire=Deny\ncompile=");
             string v9 = v8.Replace("OpennessDesk/8", "OpennessDesk/9")
                 .Replace("\ncompile=", "\ncleanup=Deny\npwm-apply=Deny\ncompile=");
-            Check(Encoding.UTF8.GetString(decoded.Encode()) == v9, "legacy decoder recognizes old grants before review");
-            foreach (string previous in new[] { v5, v6, v8.Replace("retire=Deny", "retire=Ask") })
+            string v10 = v6.Replace("OpennessDesk/6", "OpennessDesk/10").Replace("\ncompile=Deny\napply=Ask",
+                "\ncopy-edit=Deny\ncompile=Deny\ncode-edit=Deny\nconfigure=Deny");
+            string[] editKeys = { "copy-edit", "code-edit", "configure" };
+            Check(Encoding.UTF8.GetString(decoded.Encode()) == v10, "legacy decoder recognizes old grants before review");
+            foreach (string previous in new[] { v5, v6, v8.Replace("retire=Deny", "retire=Ask"),
+                v9.Replace("retire=Deny", "retire=Ask").Replace("cleanup=Deny", "cleanup=Ask")
+                    .Replace("pwm-apply=Deny", "pwm-apply=Ask").Replace("\napply=Ask", "\napply=Allow") })
             {
                 var previousPolicy = Policy.Decode(Encoding.UTF8.GetBytes(previous));
-                Check(previousPolicy.Modes["cleanup"] == Mode.Deny && previousPolicy.Modes["pwm-apply"] == Mode.Deny,
-                    "old credentials and grants never enable original cleanup or PWM writes");
-                foreach (string key in new[] { "cleanup", "pwm-apply" })
+                Check(editKeys.All(k => previousPolicy.Modes[k] == Mode.Deny) &&
+                    Encoding.UTF8.GetString(previousPolicy.Encode()) == v10,
+                    "old apply and per-command permissions do not authorize any new edit category");
+                foreach (string key in editKeys)
                     Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(
                         previous.Replace("\ncompile=", "\n" + key + "=Ask\ncompile="))));
             }
             foreach (string key in new[] { "cleanup", "pwm-apply" })
+            {
                 Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(
                     v9.Replace(key + "=Deny", key + "=Allow"))));
-            Check(Policy.Decode(Encoding.UTF8.GetBytes(v6)).Modes["retire"] == Mode.Deny,
-                "legacy trial and archive grants cannot authorize retirement");
+                Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(
+                    v8.Replace("\ncompile=", "\n" + key + "=Ask\ncompile="))));
+            }
+            Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(
+                v10.Replace("configure=Deny", "configure=Allow"))));
+            Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(
+                v10.Replace("code-edit=Deny", "apply=Ask"))));
             Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(
                 v6.Replace("\ncompile=", "\nretire=Allow\ncompile="))));
             var software = Policy.Actions.Single(a => a.Key == "download-software");
@@ -180,7 +192,8 @@ namespace OpennessDesk
             Check(imported.Project == original.Project && imported.SourceRoot == original.SourceRoot &&
                 imported.PlcName == "Virtual" && imported.Kind == BindingKind.TcpIp &&
                 imported.ForPlc("Wired").Kind == BindingKind.Physical && imported.Plcs.All(x => x.PasswordBlob.Length == 0) &&
-                imported.FieldReview && imported.Until == 0, "v4 retains legacy network bindings, drops unscoped credentials");
+                imported.FieldReview && imported.Until == 0 && editKeys.All(k => imported.Modes[k] == Mode.Deny),
+                "v4 retains legacy network bindings, drops unscoped credentials and denies new edit categories");
 
             // Imitate the previous updater's backup with the build output (metadata only).
             // Never launch the fixture, or inspect any installed application.

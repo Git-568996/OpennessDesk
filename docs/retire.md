@@ -5,12 +5,15 @@
 | 操作 | 工具权限 | 结果 |
 | --- | --- | --- |
 | `inspect` | 读取已保存的 PLC 和源目录设置 | 只检查文件、格式及摘要，不连接博图，不验证实际引用或授权 |
-| `trial --review-retire` | `trial`、`archive` | 在副本预审并生成受审清单，不删除 |
-| `trial --retire` | `trial`、`archive`、`retire` | 只在副本删除、编译、保存和重开验证 |
-| `trial-download --retire` | 上一行另加 `trial-download`、`download-software` | 副本验证通过后仿真下载 |
-| `cleanup --retire` | `cleanup`、`retire`、`trial`、`archive`、`compile` | 本次副本实际删除并验证通过后，清理离线原工程，不下载 |
+| `trial --review-retire` | `trial`、`archive` | 只预审候选清单，在副本生成受审清单，不删除 |
+| `trial --review-retire` 另带导入文件 | `trial`、`archive`、`copy-edit` | 在副本导入并复核，生成受审清单，不删除 |
+| `trial --retire` | `trial`、`archive`、`copy-edit` | 只在副本删除、编译、保存和重开验证 |
+| `trial-download --retire` | 上一行另加 `trial-download`、`download-software` | 副本验证通过后仿真下载。若指定启停选项，另需对应的 `stop`、`start` 权限 |
+| `cleanup --retire` | `code-edit`、`copy-edit`、`trial`、`archive`、`compile` | 本次副本实际删除并验证通过后，清理离线原工程，不下载 |
 
-`retire` 和 `cleanup` 在“离线工程”分别对应“副本块退役”和“原工程清理”。两项均默认禁止，只能选“禁止”或“每次确认”。快捷授权、升级迁移、`apply` 或上一次同意均不会授予本次删除权限。操作者需亲自核对确认窗口中的工程、PLC、范围、顺序及摘要。
+从 1.5.0 起，“副本验证”对应 `trial`，“副本修改”对应 `copy-edit`，“代码修改”对应 `code-edit`。只在副本操作时无需开启原工程的代码修改或编译权限。原工程清理需要先在新副本实际删除并验证，因此同时检查两项修改权限。
+
+两项修改权限默认禁止，可选“禁止”“每次确认”或“直接授权”。**副本和原工程中的删除一律须本人逐次确认**，即使修改权限已设为直接授权。请逐项核对确认窗口中的工程、PLC、范围、顺序及摘要。升级后原有的 `retire`、`cleanup`、`apply` 权限不会自动开启新权限。
 
 ## 1. 准备候选清单
 

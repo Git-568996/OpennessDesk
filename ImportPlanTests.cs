@@ -45,9 +45,10 @@ namespace OpennessDesk
 
             var p = new Policy { Project = Path.Combine(root.FullName, "Example.ap21"), SourceRoot = root.FullName };
             p.SetPlcs(new[] { new PlcInfo("Lab", "Example CPU") }, "Lab");
-            var grants = new[] { "apply", "trial", "compile", "archive" };
-            Check(trial.Required.Length == 2 && trial.Includes("trial") && trial.Includes("archive") &&
-                apply.Required.Length == grants.Length && grants.All(apply.Includes), "existing permission dependencies");
+            var grants = new[] { "code-edit", "copy-edit", "trial", "compile", "archive" };
+            Check(trial.Required.Select(op => op.Key).SequenceEqual(new[] { "trial", "copy-edit", "archive" }) &&
+                apply.Required.Select(op => op.Key).SequenceEqual(grants) && normal.Required.SequenceEqual(apply.Required),
+                "writeback requires original and copy software changes");
             foreach (string key in grants) p.Modes[key] = Mode.Allow;
             Check(!trial.NeedsConfirmation(p, 0) && !normal.NeedsConfirmation(p, 0) &&
                 apply.NeedsConfirmation(p, 0) && apply.NeedsConfirmation(p, 1), "only staged writeback always asks");
@@ -59,6 +60,34 @@ namespace OpennessDesk
                 p.Modes[key] = Mode.Ask;
                 Check(trial.NeedsConfirmation(p, 0) == trial.Includes(key), "trial permission " + key);
                 p.Modes[key] = Mode.Allow;
+            }
+
+            const string ua = "ua:Server.xml:Line";
+            Reject<ArgumentException>(() => ImportSyntax.WritePermission("unknown"));
+            Reject<ArgumentException>(() => new Request(new[] { "apply", scl, "unknown:Input.xml" }));
+            var uaOnly = new Request(new[] { "apply", ua });
+            Check(uaOnly.Required.Select(a => a.Key).SequenceEqual(new[] { "configure", "copy-edit", "trial", "compile", "archive" }) &&
+                new Request(new[] { "trial", ua }).Required.SequenceEqual(trial.Required),
+                "OPC UA modifies original configuration only on writeback");
+            foreach (var spec in specs)
+            {
+                var code = new Request(new[] { "apply", spec });
+                var mixed = new Request(new[] { "apply", ua, spec });
+                var reversed = new Request(new[] { "apply", spec, ua });
+                Check(code.Required.SequenceEqual(normal.Required) && mixed.Required.SequenceEqual(reversed.Required) &&
+                    mixed.Required.Select(a => a.Key).SequenceEqual(new[] { "code-edit", "configure", "copy-edit",
+                        "trial", "compile", "archive" }), "classify all inputs independent of order " + spec);
+                Check(!code.NeedsConfirmation(p, 0), "allow code with configure denied " + spec);
+                Reject<UnauthorizedAccessException>(() => mixed.NeedsConfirmation(p, 0));
+                Reject<UnauthorizedAccessException>(() => uaOnly.NeedsConfirmation(p, 0));
+                p.Modes["configure"] = Mode.Ask;
+                Check(mixed.NeedsConfirmation(p, 0), "configuration prompts even in a mixed write " + spec);
+                p.Modes["code-edit"] = Mode.Deny;
+                Check(uaOnly.NeedsConfirmation(p, 0), "OPC UA needs only configuration permission on original");
+                Reject<UnauthorizedAccessException>(() => code.NeedsConfirmation(p, 0));
+                Reject<UnauthorizedAccessException>(() => reversed.NeedsConfirmation(p, 0));
+                p.Modes["code-edit"] = Mode.Allow;
+                p.Modes["configure"] = Mode.Deny;
             }
 
             var batch = Imports.Load(apply.Sources, root, apply.CompileTypes);

@@ -175,15 +175,15 @@ namespace OpennessDesk
         {
             if (!Cleanup || Review || !req.Cleanup || req.ReviewRetire || req.RetirePath != Path ||
                 plc != Plc || req.PlcName != Plc || req.Download || req.CompileTypes || req.Sources.Length != 0 ||
-                !new[] { "cleanup", "retire", "trial", "compile", "archive" }.All(req.Includes))
-                throw new UnauthorizedAccessException("原工程清理范围或独立授权不符。");
+                !req.Deletes || !new[] { "code-edit", "copy-edit", "trial", "compile", "archive" }.All(req.Includes))
+                throw new UnauthorizedAccessException("原工程清理范围或代码修改权限不符。");
         }
 
         internal void RequireScope(Request req, TrialCopy copy, string plc)
         {
             if (Cleanup) RequireCleanup(req, plc);
-            bool allowedMode = Cleanup || (Review ? req.Command == "trial" && !req.Includes("retire") :
-                (req.Command == "trial" || req.TrialDownload) && req.Includes("retire"));
+            bool allowedMode = Cleanup || (Review ? req.Command == "trial" && !req.Deletes :
+                (req.Command == "trial" || req.TrialDownload) && req.Deletes && req.Includes("copy-edit"));
             if (copy == null || plc != Plc || req.PlcName != Plc || req.RetirePath != Path ||
                 req.ReviewRetire != Review || !req.Includes("trial") || !req.Includes("archive") ||
                 !allowedMode)

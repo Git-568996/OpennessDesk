@@ -86,7 +86,7 @@ namespace OpennessDesk
                 Row(sourceGroup, Note(root.AccessibleName, Ink, true));
                 Row(sourceGroup, Inset(root), pickRoot);
                 Row(sourceGroup, rootStatus, checkRoot);
-                Row(sourceGroup, Note("检查目录不会保存设置。导入文件、退役和 PWM 清单只从已保存的目录读取。请只授权专用目录，避免读取无关文件。", Muted));
+                Row(sourceGroup, Note("检查目录不会保存设置。导入文件和操作清单只从已保存的目录读取。请只授权专用目录，避免读取无关文件。", Muted));
                 string checkedRoot = null, rootMessage = null;
                 bool rootAvailable = false;
                 void ShowRootStatus(bool refresh)
@@ -135,13 +135,16 @@ namespace OpennessDesk
                 var expiry = Options(0, "保留原值（" + Deadline(policy.Until) + "）", "30 分钟", "2 小时", "8 小时", "长期有效");
                 expiry.AccessibleName = "现场直接授权期限";
                 expiry.Width = expiry.DropDownWidth = 320;
-                var allowReads = Button("直接授权读取、导出、归档和副本试编");
+                var allowReads = Button("直接授权这四项");
                 var denyAll = Button("禁止下载和启停");
                 denyAll.ForeColor = Warning;
-                Row(Group(offline), Note("所有 PLC 共用权限。直接授权后，当前用户下的其他程序也可调用。", Muted), allowReads);
+                var shortcuts = Group(offline);
+                Row(shortcuts, Note("读取、导出、归档和副本验证", Ink, true), allowReads);
+                Row(shortcuts, Note("所有 PLC 共用权限。直接授权后，当前用户下的其他程序也可调用。", Muted));
+                Row(shortcuts, Note("副本或原工程删除、原工程分段导入始终需要本人确认。", Warning));
                 Label ReviewNotice(TableLayoutPanel page, string name)
                 {
-                    var note = Notice("升级后已禁止下载（含副本）和启停。请核对 PLC 绑定，在“现场权限”重新选择并保存。副本块退役、原工程清理和 PWM 配置已禁止，可在“离线工程”分别设置。博图允许列表需单独核对。");
+                    var note = Notice("升级后已禁止下载（含副本）和启停。请核对 PLC 绑定，在“现场权限”重新选择并保存。副本修改、代码修改和组态配置已禁止，可在“离线工程”分别设置。博图允许列表需单独核对。");
                     note.AccessibleName = name;
                     note.Visible = policy.FieldReview;
                     Row(page, note);
@@ -161,7 +164,16 @@ namespace OpennessDesk
                 expiryHint.AccessibleName = "授权期限提示";
                 Row(limits, expiryHint);
 
-                var offlineActions = Group(offline);
+                TableLayoutPanel OfflineGroup(string title)
+                {
+                    var group = Group(offline);
+                    Row(group, Note(title, Accent, true));
+                    return group;
+                }
+                var projectActions = OfflineGroup("工程资料");
+                var copyActions = OfflineGroup("还原副本");
+                var originalActions = OfflineGroup("原工程");
+                var edits = Policy.Actions.Where(op => op.DefaultDeny && !op.Field).ToArray();
                 var fieldActions = Group(field);
                 fieldActions.Margin = Padding.Empty;
                 int SavedChoice(Operation op) => (int)(op.ConfirmOnly
@@ -176,7 +188,9 @@ namespace OpennessDesk
                     description.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
                     description.Controls.Add(Note(op.Title, Ink, true));
                     description.Controls.Add(Note(op.Detail, Muted));
-                    var group = op.Field ? fieldActions : offlineActions;
+                    var group = op.Field ? fieldActions :
+                        op.Key == "trial" || op.Key == "copy-edit" ? copyActions :
+                        op.Key == "compile" || op.DefaultDeny ? originalActions : projectActions;
                     if (group.RowCount > 0) Rule(group);
                     Row(group, description, choice);
                 }
@@ -224,7 +238,7 @@ namespace OpennessDesk
                 void Summary()
                 {
                     var now = DateTime.UtcNow.Ticks;
-                    int reads = Policy.Actions.Count(op => !op.Field && policy.Effective(op, now) == Mode.Allow);
+                    int offlineDirect = Policy.Actions.Count(op => !op.Field && policy.Effective(op, now) == Mode.Allow);
                     int direct = live.Count(op => policy.Effective(op, now) == Mode.Allow);
                     int ask = live.Count(op => policy.Effective(op, now) == Mode.Ask);
                     bool expired = live.Any(op => policy.Modes[op.Key] == Mode.Allow) && direct == 0;
@@ -232,7 +246,7 @@ namespace OpennessDesk
                     if (direct > 0) status += $"   ·   直接授权 {direct} 项（{Deadline(policy.Until)}）";
                     if (expired) status += "   ·   现场直接授权已过期";
                     bool configured = !string.IsNullOrWhiteSpace(policy.Project);
-                    offlineSummary.Text = configured ? $"直接授权 {reads} 项" : "尚未绑定工程";
+                    offlineSummary.Text = configured ? $"直接授权 {offlineDirect} 项" : "尚未绑定工程";
                     overviewReview.Visible = fieldReview.Visible = policy.FieldReview;
                     fieldSummary.ForeColor = policy.FieldReview ? Warning : Ink;
                     fieldSummary.Text = policy.FieldReview ? "全部禁止   ·   升级后待核对" : configured ? status : "全部禁止";
@@ -289,13 +303,13 @@ namespace OpennessDesk
                     if (newPath && other)
                     {
                         DenyField();
-                        foreach (var op in Policy.Actions.Where(a => a.ConfirmOnly))
+                        foreach (var op in edits)
                             choices[op.Key].SelectedIndex = (int)Mode.Deny;
                         expiry.SelectedIndex = 1;
                     }
                     // Saving changes the baseline even when the path in the editor stays the same.
                     scopeNotice.Text = other && policy.Project.Length > 0 ? scope +
-                        "\r\n已重置新工程的现场权限、副本块退役、原工程清理和 PWM 配置权限。源目录沿用当前填写值，请在保存前核对。" : scope;
+                        "\r\n已重置新工程的现场权限、副本修改、代码修改和组态配置权限。源目录沿用当前填写值，请在保存前核对。" : scope;
                     currentPath = project.Project;
                     ShowRootStatus(false);
                     Summary();
@@ -333,8 +347,9 @@ namespace OpennessDesk
                             var details = "保存后，以下所有 PLC 共用一套权限和有效期。\r\n" + Binding(draft) +
                                 "\r\n绑定方式或目标改变时将清除对应的旧密码。\r\n\r\n直接授权的操作    " +
                                 (allowed.Length == 0 ? "无" : string.Join("、", allowed)) +
-                                "\r\n" + string.Join("\r\n", Policy.Actions.Where(op => op.ConfirmOnly)
-                                    .Select(op => op.Title + "    " + (draft.Modes[op.Key] == Mode.Ask ? "每次确认" : "禁止")));
+                                "\r\n\r\n" + string.Join("\r\n", edits.Select(op =>
+                                    op.Title + "    " + choices[op.Key].SelectedItem)) +
+                                "\r\n副本或原工程删除、原工程分段导入始终需要本人确认。";
                             if (policy.FieldReview)
                             {
                                 var ask = live.Where(op => draft.Modes[op.Key] == Mode.Ask).Select(op => op.Title).ToArray();
@@ -346,7 +361,7 @@ namespace OpennessDesk
                             if (replacing)
                                 details = "旧配置无法读取。本次保存将覆盖原文件，程序的 .bak 不含旧设置。" +
                                     "若更新尚未完成或迁移失败，请取消并保留原文件及 .bak。\r\n\r\n" + details;
-                            string title = replacing ? "确认覆盖旧配置" : policy.FieldReview ? "核对升级后的现场权限" : "确认项目与权限范围";
+                            string title = replacing ? "确认覆盖旧配置" : policy.FieldReview ? "核对升级后的工程和现场权限" : "确认项目与权限范围";
                             if (!Desktop.ConfirmSettings(title, details, false, form)) return;
                         }
                         if (direct.Length > 0)

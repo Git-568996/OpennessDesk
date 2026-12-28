@@ -14,9 +14,11 @@ namespace OpennessDesk
     internal sealed class PolicyStore
     {
         private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
-        private const string V7 = "OpennessDesk/7\n", V8 = "OpennessDesk/8\n", Current = Policy.Format + "\n";
+        private const string V7 = "OpennessDesk/7\n", V8 = "OpennessDesk/8\n", V9 = "OpennessDesk/9\n",
+            Current = Policy.Format + "\n";
         private static readonly byte[] Header = Utf8.GetBytes(Current);
-        private static readonly string[] Formats = { Current, V8, V7 };
+        private static readonly byte[] Prefix = Utf8.GetBytes("OpennessDesk/");
+        private static readonly string[] Formats = { Current, V9, V8, V7 };
         private readonly string file, exe, home;
 
         internal PolicyStore(string file, string exe)
@@ -111,10 +113,9 @@ namespace OpennessDesk
                 }
                 else
                 {
-                    // Reject unsupported or damaged versioned files instead of
-                    // offering to reset one as an unreadable legacy DPAPI package.
-                    Require(!bytes.Take(Header.Length - 2).SequenceEqual(Header.Take(Header.Length - 2)) &&
-                        !Formats.Any(v => bytes.Skip(1).Take(v.Length - 1).SequenceEqual(Utf8.GetBytes(v).Skip(1))));
+                    // Version numbers have variable width. An unknown version
+                    // or a single damaged prefix byte must never offer a reset.
+                    Require(bytes.Take(Prefix.Length).Where((b, i) => b != Prefix[i]).Count() > 1);
                     step = PolicyStep.Unprotect;
                     var data = LegacyData(bytes, identity, allowBackup);
                     step = PolicyStep.Decode;
@@ -144,7 +145,8 @@ namespace OpennessDesk
                 Scope("permissions", format), DataProtectionScope.CurrentUser);
             var lines = Utf8.GetString(grants).Split('\n');
             const int offset = 6;
-            var actions = format == V7 ? Policy.BeforeRetire : format == V8 ? Policy.V8Actions : Policy.Actions;
+            var actions = format == V7 ? Policy.BeforeRetire : format == V8 ? Policy.V8Actions :
+                format == V9 ? Policy.V9Actions : Policy.Actions;
             Require(lines.Length == offset + actions.Length && Regex.IsMatch(lines[0], @"\A[0-9a-f]{32}\z"));
             string id = lines[0];
             var project = Load(Project(id));

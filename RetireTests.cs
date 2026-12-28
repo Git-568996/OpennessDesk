@@ -170,6 +170,11 @@ namespace OpennessDesk
             var execute = new Request(new[] { "trial-download", "--plc", "Lab", "--retire", "RetireReview.tsv" });
             var preview = RetirePlan.Parse(inspect, Encoding.UTF8.GetBytes(RetirePlan.Selection +
                 "\nLab\tOB\t30\tCycle\nLab\tInstanceDB\t10\tState\nLab\tFB\t10\tControl"), Array.Empty<string>());
+            var importingReview = new Request(new[] { "trial", "--plc", "Lab", "--review-retire", "candidates.tsv", "scl:New.scl" });
+            Check(!inspect.Includes("copy-edit") && importingReview.Includes("copy-edit") &&
+                !importingReview.Deletes && !importingReview.AlwaysConfirm && execute.Deletes && execute.AlwaysConfirm,
+                "review with imports and deletion share a copy grant but have distinct confirmation rules");
+            preview.RequireScope(importingReview, copy, "Lab");
             var review = new RetireRun(preview, inspect, copy, "Lab", log.Add);
             var store = new SimulatedBlocks();
             Reject<UnauthorizedAccessException>(() => new RetireRun(preview, inspect, null, "Lab", log.Add));
@@ -189,6 +194,9 @@ namespace OpennessDesk
             Check(log.Last().Contains(plan.Hash) && log.Last().Contains("ReviewOnly"), "actual bytes match review audit");
             var incompatible = new Request(new[] { "apply", "--plc", "Lab", "block:input.xml" });
             Reject<UnauthorizedAccessException>(() => plan.RequireScope(incompatible, copy, "Lab"));
+            var sameFileReview = new Request(new[] { "trial", "--plc", "Lab",
+                "--review-retire", "RetireReview.tsv", "block:input.xml" });
+            Reject<UnauthorizedAccessException>(() => plan.RequireScope(sameFileReview, copy, "Lab"));
             RetireRun Start() => new RetireRun(plan, execute, copy, "Lab", log.Add);
             CheckOwnership(Start, log, copy);
             foreach (var change in new Action<SimulatedBlocks>[] {

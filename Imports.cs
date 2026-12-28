@@ -20,6 +20,16 @@ namespace OpennessDesk
     // Shared by the CLI and the loader. Parsing never opens a file or loads the Siemens SDK.
     internal static class ImportSyntax
     {
+        internal static string WritePermission(string kind)
+        {
+            switch (kind)
+            {
+                case "block": case "scl": case "type": case "udt": case "tags": return "code-edit";
+                case "ua": return "configure";
+                default: throw new ArgumentException("输入类型没有对应的写入权限。");
+            }
+        }
+
         internal static string Extension(string kind) => kind == "scl" || kind == "udt" ? "." + kind : ".xml";
 
         internal static (string Kind, string RelativePath, string[] Parts, string Group, string Interface) Parse(string spec)
@@ -89,6 +99,7 @@ namespace OpennessDesk
         internal static Imports Load(Request request, DirectoryInfo root)
         {
             var batch = Load(request.Sources, root, request.CompileTypes);
+            batch.RequirePermissions(request);
             if (request.RetirePath != null)
             {
                 var path = InputPath(root, ImportSyntax.RetireParts(request.RetirePath));
@@ -108,6 +119,15 @@ namespace OpennessDesk
                 }
             }
             return batch;
+        }
+
+        // Check the materialized batch, including mixed imports, at the write
+        // boundary as well as when capturing the CLI request.
+        internal void RequirePermissions(Request request)
+        {
+            if (Count != request.Sources.Length || (Count > 0 && !request.Includes("copy-edit")) ||
+                (request.Command == "apply" && items.Any(i => !request.Includes(ImportSyntax.WritePermission(i.Kind)))))
+                throw new UnauthorizedAccessException("导入内容与已核对的修改权限不符。");
         }
 
         internal static string InputPath(DirectoryInfo root, string[] parts)

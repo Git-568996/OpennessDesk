@@ -534,7 +534,7 @@ namespace OpennessDesk
             Reject<InvalidDataException>(() => new Policy { SourceRoot = @"C:\" }.Validate(), "drive root");
             Reject<InvalidDataException>(() => new Policy { Project = @"C:\test.ap20" }.Validate(), "wrong version");
             foreach (var op in Policy.Actions)
-                Check(p.Modes[op.Key] == (op.Field || op.Key == "retire" || op.Key == "cleanup" || op.Key == "pwm-apply"
+                Check(p.Modes[op.Key] == (op.Field || op.Key == "copy-edit" || op.Key == "code-edit" || op.Key == "configure"
                     ? Mode.Deny : Mode.Ask),
                     "default " + op.Key);
             var status = Parse("status");
@@ -549,11 +549,11 @@ namespace OpennessDesk
             foreach (var op in Policy.Actions) p.Modes[op.Key] = op.ConfirmOnly ? Mode.Ask : Mode.Allow;
             var encoded = p.Encode();
             var text = Encoding.UTF8.GetString(encoded);
-            Check(text.StartsWith("OpennessDesk/9\n", StringComparison.Ordinal), "cleanup permission version");
+            Check(text.StartsWith("OpennessDesk/10\n", StringComparison.Ordinal), "grouped permission version");
             Check(!text.Contains("\nsearch=") && !text.Contains("\nadapters=") && !text.Contains("\nprobe="),
                 "no persisted discovery or verification grants");
-            foreach (var prior in new[] { "OpennessDesk/1", "OpennessDesk/2", "OpennessDesk/3" })
-                Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(text.Replace("OpennessDesk/9", prior))),
+            foreach (var prior in new[] { "OpennessDesk/1", "OpennessDesk/2", "OpennessDesk/3", "OpennessDesk/8", "OpennessDesk/9" })
+                Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(text.Replace(Policy.Format, prior))),
                     "reject old authorization format " + prior);
             var loaded = Policy.Decode(encoded);
             loaded.Plcs[0].CpuType = "";
@@ -584,8 +584,8 @@ namespace OpennessDesk
             }
             Check(!status.NeedsConfirmation(loaded, 101), "offline unaffected by expiry");
             var apply = Parse("apply", "scl:examples/Echo.scl");
-            Check(apply.Sources.Length == 1 && apply.Required.Length == 4 &&
-                new[] { "apply", "trial", "compile", "archive" }.All(apply.Includes), "apply prerequisites");
+            Check(apply.Sources.Length == 1 && apply.Required.Select(a => a.Key).SequenceEqual(
+                new[] { "code-edit", "copy-edit", "trial", "compile", "archive" }), "apply prerequisites");
             loaded.Modes["archive"] = Mode.Deny;
             foreach (var req in new[] { apply, Parse("trial"), Parse("compile"), Parse("download-all") })
                 Reject<UnauthorizedAccessException>(() => req.NeedsConfirmation(loaded, 99), "archive required");

@@ -94,7 +94,7 @@ namespace OpennessDesk
             Check(copy.PasswordBlob == policy.PasswordBlob && PlcPassword.SameTarget(policy, copy), "bound credential");
             copy.Number++;
             Check(!PlcPassword.SameTarget(policy, copy), "no reuse on a different interface");
-            foreach (var action in Policy.Actions.Where(a => a.Field))
+            foreach (var action in Policy.Actions.Where(a => a.DefaultDeny))
                 Check(copy.Modes[action.Key] == Mode.Deny, "no extra grants " + action.Key);
         }
         private static void MultiplePlcs(string directory)

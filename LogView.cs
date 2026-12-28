@@ -32,6 +32,9 @@ namespace OpennessDesk
                 case "instances": return "读取仿真实例";
                 case "search": return "搜索 PLC";
                 case "probe": return "核对设备";
+                case "apply": return "导入并保存原工程";
+                case "cleanup": return "原工程清理";
+                case "pwm-apply": return "硬件组态预检";
                 case "pwm-status": return "读取 PWM 硬件";
                 case "pwm-preview": return "预览 PWM 差异";
                 case "pwm-verify": return "副本核验 PWM";

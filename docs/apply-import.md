@@ -12,9 +12,23 @@
 2. 生成使用者时，上游类型若已改变、嵌套的 UDT 还需要编译，`GenerateBlocksFromSource` 可能先失败，后面的全软件编译没有机会执行。西门子说明了[外部源生成失败时的行为](https://docs.tia.siemens.cloud/r/en-us/v21/tia-portal-openness-api-for-automation-of-engineering-workflows/tia-portal-openness-api/functions-for-accessing-the-data-of-a-plc-device/blocks/generating-from-source-of-known-source-format)。还原会话与既有界面会话的依赖状态可能不同，现有证据不能确定具体差异、缓存行为或修改者。
 3. V21 的[事务规则](https://docs.tia.siemens.cloud/r/fr-fr/v21/tia-portal-openness-api-pour-l-automatisation-du-workflow-d-ingenierie/tia-portal-openness-api/fonctions-generales/traitement-des-transactions)禁止在事务内编译或保存。生成异常发生在请求提交前，正常释放时按事务规则撤销该事务内的修改。旧提示“未自动回滚”没有区分事务释放和主动用归档还原。未请求提交、事务已释放、工程是否标为已修改、是否写入磁盘分别核实。任何一个都不能代替其他三个。
 
+## 1.5.0 起的导入权限
+
+用 `permissions` 核对当前工程、PLC 和源文件根目录。`inspect` 只检查输入文件，不连接博图。只运行带导入文件的 `trial` 时，需要工程归档 `archive`、副本验证 `trial` 和副本修改 `copy-edit`，无需原工程修改或编译权限。
+
+`apply` 先验证副本再写回，除上述三项外，还需要编译原工程 `compile`，以及本批输入对应的权限。
+
+| 导入内容 | 原工程修改权限 |
+| --- | --- |
+| 程序块、类型或变量表（`scl`、`udt`、`block`、`type`、`tags`） | 代码修改 `code-edit` |
+| 仅 OPC UA 接口（`ua`） | 组态配置 `configure` |
+| 两类混合 | `code-edit` 和 `configure` |
+
+任一必需项被禁止即中止。副本修改和代码修改可设为禁止、每次确认或直接授权。组态配置只能设为禁止或每次确认。即使已直接授权修改，删除和原工程分段导入也必须逐次确认。删除请使用[受审清单流程](retire.md)，`apply` 不接受退役选项。
+
 ## 可选的类型编译
 
-按[输入示例](../README.md#引用的-udt-需要先编译)使用 `--compile-types`。该选项仅用于 `inspect`、`trial` 和 `apply`。预检只读清单。分段写回保留写回、试编、编译、归档四项授权，任一被禁止就中止。由于分两次提交，分段写回每次都要求操作者核对风险。普通导入仍用一个事务。
+按[输入示例](../README.md#引用的-udt-需要先编译)使用 `--compile-types`。该选项仅用于 `inspect`、`trial` 和 `apply`。分段写回包含类型导入，因此必需 `code-edit`。若后段还包含 `ua`，另需 `configure`。由于分两次提交，分段写回每次都要求操作者核对风险。普通导入仍用一个事务。
 
 - 副本和原工程都使用同一输入快照、相同编号及顺序。先在一个事务中导入连续的前置类型，正常提交并释放后调用 [V21 支持的 PLC 类型组编译](https://docs.tia.siemens.cloud/r/zh-cn/v21/tia-portal-openness-%E7%94%A8%E4%BA%8E%E5%B7%A5%E7%A8%8B%E7%BB%84%E6%80%81%E5%B7%A5%E4%BD%9C%E6%B5%81%E8%87%AA%E5%8A%A8%E5%8C%96%E7%9A%84-api/tia-portal-openness-api/%E9%A1%B9%E7%9B%AE%E5%92%8C%E9%A1%B9%E7%9B%AE%E6%95%B0%E6%8D%AE%E7%9A%84%E5%8A%9F%E8%83%BD/%E7%BC%96%E8%AF%91%E9%A1%B9%E7%9B%AE)，检查错误、警告和类型一致性。再在第二个事务中导入其余对象。两段各自检查已有块的身份，在同一次工程独占访问内执行。
 - 两段间不调用保存。最终仍须通过全软件编译、对象一致性检查和副本验证。副本重开复编通过才进入原工程。原工程编译后再与副本核对清单，符合要求才调用保存并复核、生成最终归档。

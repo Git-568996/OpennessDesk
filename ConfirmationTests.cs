@@ -21,18 +21,28 @@ namespace OpennessDesk
                 instructions.Contains("预审不授予删除或下载权限") && instructions.Contains("每次本人确认"),
                 "guide separates retirement preview, approval and trial download");
             Check(instructions.Contains("cleanup --plc <名称> --retire 受审.tsv") &&
-                instructions.Contains("原工程清理默认禁止") && instructions.Contains("cleanup、retire、trial、archive、compile") &&
-                instructions.Contains("禁止附加导入、下载、启停") && instructions.Contains("apply 不能授权清理"),
+                instructions.Contains("原工程清理默认禁止") && instructions.Contains("code-edit、copy-edit、trial、archive、compile") &&
+                instructions.Contains("禁止附加导入、下载、启停") && instructions.Contains("允许普通导入不能跳过删除确认"),
                 "guide distinguishes explicit original cleanup from import or retirement on a copy");
             Check(instructions.Contains("pwm-status --plc <名称>") &&
                 instructions.Contains("pwm-preview --plc <名称> <相对.tsv>") && instructions.Contains("均需 status、export 权限") &&
                 instructions.Contains("硬件原始数据、PLC 变量名和地址") &&
-                instructions.Contains("pwm-verify --plc <名称> <相对.tsv> 需要 status、export、archive、trial、compile 权限") &&
+                instructions.Contains("pwm-verify --plc <名称> <相对.tsv> 需要 status、export、archive、trial 权限") &&
                 instructions.Contains("仅在还原副本编译硬件和软件") && instructions.Contains("不写回原工程") &&
                 instructions.Contains("pwm-apply --plc <名称> <相对.tsv>") &&
-                instructions.Contains("pwm-apply、status、export、archive、trial、compile 权限，每次本人确认") &&
+                instructions.Contains("configure、status、export、archive、trial、compile 权限，每次本人确认") &&
                 instructions.Contains("授权和副本核验均不能证明字段可写"),
                 "guide distinguishes read-only PWM queries, copy verification and write permissions");
+            Check(instructions.Contains(Guide.PermissionRules) && instructions.Contains("混合输入两者都要") &&
+                !Policy.Actions.Any(o => o.Title.Contains("PWM") || o.Detail.Contains("PWM")),
+                "configuration is a shared domain, not a feature permission");
+            string Title(params string[] args) => Program.ConfirmationTitle(new Request(args));
+            Check(Title("apply", "scl:A.scl") == "代码修改" && Title("apply", "ua:A.xml:Server") == "组态配置" &&
+                Title("apply", "scl:A.scl", "ua:A.xml:Server") == "代码修改和组态配置" &&
+                Title("cleanup", "--plc", "Lab", "--retire", "Plan.tsv") == "删除并保存原工程" &&
+                Title("trial", "--plc", "Lab", "--retire", "Plan.tsv") == "副本删除" &&
+                Title("trial-download", "--plc", "Lab", "--retire", "Plan.tsv") == "副本删除及仿真下载" &&
+                Title("pwm-apply", "--plc", "Lab", "Plan.tsv") == "组态配置预检", "confirm actual scope of change");
             Check(LogView.Parse("2026-01-01T00:00:00Z\ttrial\tretire stage=DeletePending").Result == "副本块退役",
                 "retirement history remains filterable");
             Check(LogView.Parse("2026-01-01T00:00:00Z\tcleanup\tretire scope=Original stage=DeletePending").Result == "原工程清理"
