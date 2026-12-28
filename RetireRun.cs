@@ -11,13 +11,16 @@ namespace OpennessDesk
     // proxy as the "before" side of a comparison.
     internal sealed class RetireBlock
     {
-        internal readonly string Name, Kind, Key, Slot, Group, InstanceOf, Identity;
-        internal RetireBlock(string name, string kind, int number, string group, string instanceOf, string identity)
+        internal readonly string Name, Kind, Key, Slot, Group, InstanceOf, Identity, DataType, Address;
+        internal RetireBlock(string name, string kind, int number, string group, string instanceOf, string identity,
+            string dataType = null, string address = null)
         {
             Name = name;
             Kind = kind;
-            Key = kind + "#" + number.ToString(CultureInfo.InvariantCulture);
-            Slot = RetirePlan.NumberSlot(kind, number.ToString(CultureInfo.InvariantCulture));
+            DataType = dataType;
+            Address = address;
+            Key = kind + "#" + (kind == "Tag" ? address : number.ToString(CultureInfo.InvariantCulture));
+            Slot = kind == "Tag" ? Key : RetirePlan.NumberSlot(kind, number.ToString(CultureInfo.InvariantCulture));
             Group = group;
             InstanceOf = instanceOf;
             Identity = identity;
@@ -40,7 +43,7 @@ namespace OpennessDesk
             var parts = values.OrderBy(x => x.Id, StringComparer.Ordinal).ToArray();
             if (parts.Length == 0 || parts.Any(p => string.IsNullOrWhiteSpace(p.Id) || string.IsNullOrWhiteSpace(p.Value)) ||
                 parts.Select(p => p.Id).Distinct().Count() != parts.Length ||
-                ((kind == "OB" || kind == "FB") && !parts.Any(p => p.Id == "Code" || p.Id == "ProgramCode")) ||
+                ((kind == "OB" || kind == "FB" || kind == "FC") && !parts.Any(p => p.Id == "Code" || p.Id == "ProgramCode")) ||
                 (kind == "InstanceDB" && !parts.Any(p => p.Id == "Interface")))
                 throw new InvalidDataException("无法取得完整的块指纹 " + name);
             using (var stream = new MemoryStream())
@@ -61,14 +64,15 @@ namespace OpennessDesk
     {
         internal enum Relation { Uses, UsedBy, InstanceType, TypeInstance }
         internal readonly string From, To, Evidence;
-        internal readonly bool Reoriented;
+        internal readonly bool Reoriented, OwnerRead;
 
-        internal RetireEdge(string from, string to, string evidence, bool reoriented = false)
+        internal RetireEdge(string from, string to, string evidence, bool reoriented = false, bool ownerRead = false)
         {
             From = from;
             To = to;
             Evidence = evidence;
             Reoriented = reoriented;
+            OwnerRead = ownerRead;
         }
 
         internal static RetireEdge Instance(RetireBlock db, RetireBlock fb)
@@ -112,21 +116,83 @@ namespace OpennessDesk
         void Delete(RetirePlan.Row target);
     }
 
-    // One session for a newly restored copy. The same evidence survives Close/Open,
-    // but no PLC object or Siemens service is carried across those calls.
+    // Keep only materialized values across Close/Open and the original/copy boundary.
     internal sealed class RetireRun
     {
         private readonly RetirePlan plan;
         private readonly Action<string> audit;
         private readonly Dictionary<string, RetireBlock> remaining = new Dictionary<string, RetireBlock>(StringComparer.Ordinal);
-        private string reviewed;
-        private bool prepared, executed, verified;
+        private string reviewed, baseline;
+        private bool prepared, executed, verified, copyProven, consumed, compiled, saved, reopenedClean;
+        internal readonly bool Original;
+        internal bool CanDelete => !plan.Review && prepared && !executed && (!Original || copyProven);
 
         internal RetireRun(RetirePlan plan, Request request, TrialCopy copy, string plc, Action<string> audit)
+            : this(plan, plc, audit, false)
         {
             plan.RequireScope(request, copy, plc);
+        }
+
+        private RetireRun(RetirePlan plan, string plc, Action<string> audit, bool original)
+        {
             this.plan = plan;
-            this.audit = line => audit($"retire PLC={plc} ManifestSHA256={plan.Hash} " + line);
+            Original = original;
+            this.audit = line => audit($"retire scope={(original ? "Original" : "Copy")} PLC={plc} ManifestSHA256={plan.Hash} " + line);
+        }
+
+        internal static RetireRun ForCleanup(RetirePlan plan, Request request, string plc, Action<string> audit)
+        {
+            plan.RequireCleanup(request, plc);
+            return new RetireRun(plan, plc, audit, true);
+        }
+
+        // A TSV alone never permits a transaction in the original. Consume the
+        // successful rehearsal only once, for this exact in-memory request.
+        internal void AcceptRehearsal(RetireRun copy, IRetireStore store)
+        {
+            if (!Original || reviewed == null || prepared || copy == null || copy.Original || copy.plan != plan ||
+                copy.consumed || !copy.executed || !copy.verified || copy.baseline != baseline || copy.reviewed != reviewed)
+                throw new UnauthorizedAccessException("原工程清理缺少本次同一基线的副本实删、保存和重开验证。");
+            copy.consumed = true;
+            Inspect(store, true);
+            audit("stage=RehearsalVerified BaselineSHA256=" + baseline);
+            copyProven = true;
+        }
+
+        private static string Snapshot(IEnumerable<RetireBlock> blocks)
+        {
+            using (var stream = new MemoryStream())
+            using (var writer = new BinaryWriter(stream, new UTF8Encoding(false, true)))
+            {
+                foreach (var b in blocks.OrderBy(b => b.Name, StringComparer.Ordinal))
+                {
+                    if (string.IsNullOrEmpty(b.Identity)) throw new InvalidDataException("对象缺少身份摘要 " + b.Name);
+                    foreach (string value in new[] { b.Key, b.Name, b.Group, b.InstanceOf, b.DataType, b.Address, b.Identity })
+                        writer.Write(value ?? "");
+                }
+                writer.Flush();
+                return RetirePlan.Digest(stream.ToArray());
+            }
+        }
+
+        private static string OwnerDigest(List<string> locations)
+        {
+            if (locations.Count == 0) return "-";
+            using (var stream = new MemoryStream())
+            using (var writer = new BinaryWriter(stream, new UTF8Encoding(false, true)))
+            {
+                foreach (var value in locations.OrderBy(s => s, StringComparer.Ordinal)) writer.Write(value);
+                writer.Flush();
+                return RetirePlan.Digest(stream.ToArray());
+            }
+        }
+
+        private bool JointRead(RetireEdge edge, RetireBlock db, RetireBlock fb)
+        {
+            return plan.Extended && edge.OwnerRead && !edge.Reoriented && !string.IsNullOrWhiteSpace(edge.Evidence) &&
+                db.IsInstanceOf(fb) && db.Name == edge.To && fb.Name == edge.From &&
+                plan.Rows.Any(r => r.Name == db.Name && r.Key == db.Key) &&
+                plan.Rows.Any(r => r.Name == fb.Name && r.Key == fb.Key);
         }
 
         private void RequirePlc(IRetireStore store)
@@ -144,11 +210,30 @@ namespace OpennessDesk
             audit($"stage={stage} Check=Started");
             var blocks = store.Read(true);
             if (blocks.Select(b => b.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != blocks.Length)
-                throw new InvalidDataException("PLC 块名重复，无法唯一确认退役范围。");
+                throw new InvalidDataException("PLC 对象名重复，无法唯一确认退役范围。");
+            if (plan.Cleanup)
+            {
+                var fingerprint = Snapshot(blocks);
+                if (afterImport && fingerprint != baseline)
+                    throw new InvalidDataException("清理前对象与归档时不一致。");
+                baseline = fingerprint;
+                audit($"stage={stage} BaselineSHA256={baseline}");
+            }
             var names = blocks.ToDictionary(b => b.Name, StringComparer.OrdinalIgnoreCase);
             var callers = plan.Rows.ToDictionary(r => r.Name, r => new Dictionary<string, RetireEdge>(StringComparer.Ordinal));
+            var reads = plan.Rows.ToDictionary(r => r.Name, r => new List<string>());
+            var idle = new HashSet<string>(plan.Rows.Where(r => r.Kind == "Tag").Select(r => r.Name), StringComparer.OrdinalIgnoreCase);
             void Add(RetireEdge edge)
             {
+                if (idle.Contains(edge.From) || idle.Contains(edge.To))
+                    throw new InvalidDataException($"标签仍有引用 {edge.From} → {edge.To} {edge.Evidence}");
+                if (edge.OwnerRead && names.TryGetValue(edge.To, out var db) && names.TryGetValue(edge.From, out var fb)
+                    && JointRead(edge, db, fb))
+                {
+                    audit($"stage={stage} JointOwnerRead={edge.From}→{edge.To} {edge.Evidence}");
+                    reads[edge.To].Add(edge.Evidence);
+                    return;
+                }
                 if (edge.Reoriented)
                     audit($"stage={stage} Edge={edge.From}→{edge.To} {edge.Evidence}");
                 if (callers.TryGetValue(edge.To, out var incoming) && !incoming.ContainsKey(edge.From))
@@ -157,9 +242,10 @@ namespace OpennessDesk
             foreach (var row in plan.Rows)
             {
                 if (!names.TryGetValue(row.Name, out var block) || block.Name != row.Name || block.Key != row.Key ||
-                    blocks.Count(b => b.Slot == row.Slot) != 1 ||
+                    blocks.Count(b => b.Slot == row.Slot) != 1 || block.Kind != row.Kind ||
+                    (row.Kind == "Tag" && (block.Group != row.Table || block.DataType != row.DataType || block.Address != row.Address)) ||
                     string.IsNullOrEmpty(block.Identity) || (!plan.Review && row.Identity != block.Identity))
-                    throw new InvalidDataException("退役块不存在或类型、编号、名称、身份摘要不符 " + row.Key + " " + row.Name);
+                    throw new InvalidDataException("退役对象不存在或类型、编号、名称、表、地址或身份摘要不符 " + row.Key + " " + row.Name);
                 foreach (var edge in store.References(row.Name)) Add(edge);
             }
             // An instance DB is a dependent even if no code calls it.
@@ -174,7 +260,7 @@ namespace OpennessDesk
             foreach (var owner in retainedOwners)
                 foreach (var edge in store.References(owner)) Add(edge);
 
-            var lines = new List<string> { RetirePlan.Header };
+            var lines = new List<string> { plan.Extended ? RetirePlan.ExtendedHeader : RetirePlan.Header };
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var row in plan.Rows)
             {
@@ -203,7 +289,10 @@ namespace OpennessDesk
                 if (!plan.Review && row.Callers != expected)
                     throw new InvalidDataException($"退役引用关系不符 {row.Name}  实际 ReferencedBy={expected}");
                 seen.Add(row.Name);
-                string line = row.Line(plan.Plc, names[row.Name].Identity, expected);
+                string ownerReads = plan.Extended ? OwnerDigest(reads[row.Name]) : null;
+                if (!plan.Review && row.OwnerReads != ownerReads)
+                    throw new InvalidDataException("实例成员引用位置或归属变化 " + row.Name);
+                string line = row.Line(names[row.Name].Identity, expected, ownerReads);
                 lines.Add(line);
                 audit($"stage={stage} {line}");
             }
@@ -222,7 +311,7 @@ namespace OpennessDesk
         internal void Delete(IRetireStore store, Action guard)
         {
             RequirePlc(store);
-            if (plan.Review || !prepared || executed) throw new UnauthorizedAccessException("退役尚未通过双重预检或已执行。");
+            if (!CanDelete) throw new UnauthorizedAccessException("退役尚未通过双重预检或已执行。");
             executed = true;
             foreach (var row in plan.Rows)
             {
@@ -231,12 +320,19 @@ namespace OpennessDesk
                 // A previous delete could have changed this block without renaming it.
                 Compare(store, false, row.Name);
                 var block = remaining[row.Name];
-                var caller = store.References(row.Name).FirstOrDefault(e => e.To == row.Name);
-                if (caller == null && block.InstanceOf != null && remaining.TryGetValue(block.InstanceOf, out var owner)
-                    && block.IsInstanceOf(owner))
-                    caller = store.References(owner.Name).FirstOrDefault(e => e.To == row.Name);
-                if (caller != null)
-                    throw new InvalidDataException($"删除前仍有引用 {caller.From} → {row.Name} {caller.Evidence}");
+                var edges = store.References(row.Name);
+                if (block.InstanceOf != null && remaining.TryGetValue(block.InstanceOf, out var owner) &&
+                    block.IsInstanceOf(owner))
+                    edges = edges.Concat(store.References(owner.Name));
+                var reads = new List<string>();
+                foreach (var edge in edges.Where(e => row.Kind == "Tag" || e.To == row.Name))
+                {
+                    if (!remaining.TryGetValue(edge.From, out var fb) || !JointRead(edge, block, fb))
+                        throw new InvalidDataException($"删除前仍有引用 {edge.From} → {row.Name} {edge.Evidence}");
+                    reads.Add(edge.Evidence);
+                }
+                if (plan.Extended && OwnerDigest(reads) != row.OwnerReads)
+                    throw new InvalidDataException("删除前实例成员读取关系已变化 " + row.Name);
                 if (block.Kind == "FB" && remaining.Values.Any(b =>
                     string.Equals(b.InstanceOf, row.Name, StringComparison.OrdinalIgnoreCase)))
                     throw new InvalidDataException("删除前仍有实例指向 " + row.Name);
@@ -254,22 +350,30 @@ namespace OpennessDesk
             RequirePlc(store);
             var current = store.Read(proof, target);
             if (current.Length != remaining.Count || current.Select(b => b.Name).Distinct().Count() != current.Length)
-                throw new InvalidDataException("副本块数量或唯一性与预期不符，可能有额外删除或新增。");
+                throw new InvalidDataException("对象数量或唯一性与预期不符，可能有额外删除或新增。");
             foreach (var b in current)
                 if (!remaining.TryGetValue(b.Name, out var old) || old.Key != b.Key || old.Group != b.Group ||
-                    old.InstanceOf != b.InstanceOf || ((proof || target == b.Name) &&
+                    old.InstanceOf != b.InstanceOf || old.DataType != b.DataType || old.Address != b.Address ||
+                    ((proof || target == b.Name || b.Kind == "Tag") &&
                     (string.IsNullOrEmpty(old.Identity) || b.Identity != old.Identity)))
-                    throw new InvalidDataException("副本出现非预期的块或保留块发生变化 " + b.Name);
+                    throw new InvalidDataException("出现非预期的对象或保留对象发生变化 " + b.Name);
         }
 
         internal void Verify(IRetireStore store, string stage)
         {
             if (!prepared || (!plan.Review && (!executed || plan.Rows.Any(r => remaining.ContainsKey(r.Name)))))
-                throw new InvalidOperationException("副本未完成退役核验。");
+                throw new InvalidOperationException("未完成退役核验。");
+            if (plan.Cleanup && !Original && ((stage == "Saved" && !compiled) ||
+                (stage == "ReopenBeforeCompile" && !saved) ||
+                (stage == "Reopened" && !reopenedClean)))
+                throw new InvalidOperationException("缺少本次副本编译、保存或重开校验。");
             audit($"stage={stage} Check=Started");
             Compare(store, true);
             audit($"stage={stage} Check=Passed Removed={(plan.Review ? 0 : plan.Rows.Count)} Remaining={remaining.Count}");
-            if (stage == "Reopened") verified = true;
+            if (stage == "Compiled") compiled = true;
+            if (stage == "Saved") saved = true;
+            if (stage == "ReopenBeforeCompile") reopenedClean = true;
+            if (!Original && stage == "Reopened") verified = true;
         }
 
         internal void PublishReview(DirectoryInfo folder)

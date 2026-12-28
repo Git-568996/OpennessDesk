@@ -12,6 +12,8 @@ namespace OpennessDesk
         // Shared by the hosted and SDK builds. No Siemens objects or installed settings.
         private static void CheckRetirement(string directory)
         {
+            CheckCleanup(directory);
+            CheckPwm(directory);
             var root = Paths.NewFolder(directory, "retire-plan");
             var lists = Paths.NewFolder(root.FullName, "lists");
             const string selection = "lists/select.tsv", plan = "lists/plan.tsv";
@@ -87,7 +89,7 @@ namespace OpennessDesk
                 candidates.Replace(db, db.Replace("Lab", "lab")), candidates.Replace(fb, fb.Replace("Lab", "Other")),
                 candidates + "\n" + ob, candidates + "\nLab\tFB\t13\toldcycle", candidates + "\nLab\tOB\t30\tOther",
                 candidates.Replace("InstanceDB", "GlobalDB"), candidates.Replace("InstanceDB", "DB"),
-                candidates.Replace("FB", "FC"), candidates.Replace("OB", "ob"), candidates.Replace("OB", "*")
+                candidates.Replace("FB", "SFB"), candidates.Replace("OB", "ob"), candidates.Replace("OB", "*")
             })
             {
                 File.WriteAllText(reviewFile, bad);
@@ -269,7 +271,7 @@ namespace OpennessDesk
                 }
                 catch (Exception e) when (e is InvalidDataException || e is InvalidOperationException ||
                     e is UnauthorizedAccessException || e is IOException) { run.Failed(e); }
-                Check(!active && opened == (fault == "original" ? 0 : 1) &&
+                Check(!active && opened == (fault == "original" || fault == "skip" ? 0 : 1) &&
                     downloads == (fault == null ? 1 : 0), "only verified successful copies can proceed " + fault);
                 bool saved = fault == null || fault == "changed" || fault == "reappeared";
                 Check(saves == (saved ? 1 : 0) && commits == (saved || fault == "dispose" || fault == "warning" ? 1 : 0),

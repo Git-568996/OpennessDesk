@@ -79,14 +79,14 @@ namespace OpennessDesk
                 var pickRoot = Button("选择目录…");
                 var checkRoot = Button("检查目录");
                 var sourceGroup = Group(settings);
-                var root = new TextBox { AccessibleName = "源文件根目录（有导入文件时必填）", ForeColor = Ink };
+                var root = new TextBox { AccessibleName = "源文件根目录（导入文件或使用清单时必填）", ForeColor = Ink };
                 var rootStatus = Note("", Muted, true);
                 rootStatus.AccessibleName = "源目录状态";
                 rootStatus.MaximumSize = new Size(490, 0);
                 Row(sourceGroup, Note(root.AccessibleName, Ink, true));
                 Row(sourceGroup, Inset(root), pickRoot);
                 Row(sourceGroup, rootStatus, checkRoot);
-                Row(sourceGroup, Note("检查目录不会保存设置。inspect 仅使用已保存的目录。请只授权专用目录，避免读取无关文件。", Muted));
+                Row(sourceGroup, Note("检查目录不会保存设置。导入文件、退役和 PWM 清单只从已保存的目录读取。请只授权专用目录，避免读取无关文件。", Muted));
                 string checkedRoot = null, rootMessage = null;
                 bool rootAvailable = false;
                 void ShowRootStatus(bool refresh)
@@ -123,7 +123,7 @@ namespace OpennessDesk
                 Row(settings, scopeNotice);
                 Row(settings, Note(Updates.StorageNotice, Muted));
                 pickRoot.Click += (s, e) => {
-                    using (var dialog = new FolderBrowserDialog { Description = "选择允许导入源文件的根目录", ShowNewFolderButton = false })
+                    using (var dialog = new FolderBrowserDialog { Description = "选择允许读取源文件和清单的根目录", ShowNewFolderButton = false })
                     {
                         if (dialog.ShowDialog(form) != DialogResult.OK) return;
                         root.Text = dialog.SelectedPath;
@@ -141,7 +141,7 @@ namespace OpennessDesk
                 Row(Group(offline), Note("所有 PLC 共用权限。直接授权后，当前用户下的其他程序也可调用。", Muted), allowReads);
                 Label ReviewNotice(TableLayoutPanel page, string name)
                 {
-                    var note = Notice("升级后已禁止下载（含副本）和启停。请核对 PLC 绑定，在“现场权限”重新选择并保存。副本块退役已禁止，可在“离线工程”单独设置。博图允许列表需单独核对。");
+                    var note = Notice("升级后已禁止下载（含副本）和启停。请核对 PLC 绑定，在“现场权限”重新选择并保存。副本块退役、原工程清理和 PWM 配置已禁止，可在“离线工程”分别设置。博图允许列表需单独核对。");
                     note.AccessibleName = name;
                     note.Visible = policy.FieldReview;
                     Row(page, note);
@@ -164,11 +164,11 @@ namespace OpennessDesk
                 var offlineActions = Group(offline);
                 var fieldActions = Group(field);
                 fieldActions.Margin = Padding.Empty;
-                int SavedChoice(Operation op) => (int)(op.Key == "retire"
+                int SavedChoice(Operation op) => (int)(op.ConfirmOnly
                     ? policy.Effective(op, DateTime.UtcNow.Ticks) : policy.Modes[op.Key]);
                 foreach (var op in Policy.Actions)
                 {
-                    var choice = op.Key == "retire" ? Options(SavedChoice(op), "禁止", "每次确认") :
+                    var choice = op.ConfirmOnly ? Options(SavedChoice(op), "禁止", "每次确认") :
                         Options(SavedChoice(op), "禁止", "每次确认", "直接授权");
                     choice.AccessibleName = op.Title;
                     choices.Add(op.Key, choice);
@@ -289,12 +289,13 @@ namespace OpennessDesk
                     if (newPath && other)
                     {
                         DenyField();
-                        choices["retire"].SelectedIndex = (int)Mode.Deny;
+                        foreach (var op in Policy.Actions.Where(a => a.ConfirmOnly))
+                            choices[op.Key].SelectedIndex = (int)Mode.Deny;
                         expiry.SelectedIndex = 1;
                     }
                     // Saving changes the baseline even when the path in the editor stays the same.
                     scopeNotice.Text = other && policy.Project.Length > 0 ? scope +
-                        "\r\n已重置新工程的现场权限和副本块退役权限。源目录沿用当前填写值，请在保存前核对。" : scope;
+                        "\r\n已重置新工程的现场权限、副本块退役、原工程清理和 PWM 配置权限。源目录沿用当前填写值，请在保存前核对。" : scope;
                     currentPath = project.Project;
                     ShowRootStatus(false);
                     Summary();
@@ -332,7 +333,8 @@ namespace OpennessDesk
                             var details = "保存后，以下所有 PLC 共用一套权限和有效期。\r\n" + Binding(draft) +
                                 "\r\n绑定方式或目标改变时将清除对应的旧密码。\r\n\r\n直接授权的操作    " +
                                 (allowed.Length == 0 ? "无" : string.Join("、", allowed)) +
-                                "\r\n副本块退役    " + (draft.Modes["retire"] == Mode.Ask ? "每次确认" : "禁止");
+                                "\r\n" + string.Join("\r\n", Policy.Actions.Where(op => op.ConfirmOnly)
+                                    .Select(op => op.Title + "    " + (draft.Modes[op.Key] == Mode.Ask ? "每次确认" : "禁止")));
                             if (policy.FieldReview)
                             {
                                 var ask = live.Where(op => draft.Modes[op.Key] == Mode.Ask).Select(op => op.Title).ToArray();

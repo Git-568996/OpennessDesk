@@ -75,7 +75,21 @@ namespace OpennessDesk
             string v6 = v5.Replace("OpennessDesk/5", "OpennessDesk/6").Replace("\nstop=", "\ntrial-download=Deny\nstop=");
             var decoded = Policy.Decode(Encoding.UTF8.GetBytes(v5));
             string v8 = v6.Replace("OpennessDesk/6", "OpennessDesk/8").Replace("\ncompile=", "\nretire=Deny\ncompile=");
-            Check(Encoding.UTF8.GetString(decoded.Encode()) == v8, "legacy decoder recognizes old grants before review");
+            string v9 = v8.Replace("OpennessDesk/8", "OpennessDesk/9")
+                .Replace("\ncompile=", "\ncleanup=Deny\npwm-apply=Deny\ncompile=");
+            Check(Encoding.UTF8.GetString(decoded.Encode()) == v9, "legacy decoder recognizes old grants before review");
+            foreach (string previous in new[] { v5, v6, v8.Replace("retire=Deny", "retire=Ask") })
+            {
+                var previousPolicy = Policy.Decode(Encoding.UTF8.GetBytes(previous));
+                Check(previousPolicy.Modes["cleanup"] == Mode.Deny && previousPolicy.Modes["pwm-apply"] == Mode.Deny,
+                    "old credentials and grants never enable original cleanup or PWM writes");
+                foreach (string key in new[] { "cleanup", "pwm-apply" })
+                    Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(
+                        previous.Replace("\ncompile=", "\n" + key + "=Ask\ncompile="))));
+            }
+            foreach (string key in new[] { "cleanup", "pwm-apply" })
+                Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(
+                    v9.Replace(key + "=Deny", key + "=Allow"))));
             Check(Policy.Decode(Encoding.UTF8.GetBytes(v6)).Modes["retire"] == Mode.Deny,
                 "legacy trial and archive grants cannot authorize retirement");
             Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(
@@ -126,7 +140,7 @@ namespace OpennessDesk
             var reset = new Policy { Project = original.Project };
             reset.SetPlcs(original.Plcs.Select(x => new PlcInfo(x.Name, x.CpuType)).ToArray(), original.PlcName);
             Check(reset.Plcs.All(p => !p.HasTarget && p.PasswordBlob == "") && reset.Until == 0 &&
-                Policy.Actions.All(a => reset.Modes[a.Key] == (a.Field || a.Key == "retire" ? Mode.Deny : Mode.Ask)),
+                Policy.Actions.All(a => reset.Modes[a.Key] == (a.DefaultDeny ? Mode.Deny : Mode.Ask)),
                 "reselecting the same names does not restore grants or credentials");
             File.WriteAllText(exe, "version A");
             File.SetLastWriteTimeUtc(exe, stamp);

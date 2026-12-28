@@ -161,7 +161,7 @@ namespace OpennessDesk
         {
             var tabs = All(f).OfType<TabControl>().Single();
             var project = Find<TextBox>(f, "TIA Portal V21 工程");
-            var root = Find<TextBox>(f, "源文件根目录（有导入文件时必填）");
+            var root = Find<TextBox>(f, "源文件根目录（导入文件或使用清单时必填）");
             var plc = Find<ComboBox>(f, "默认 PLC");
             var expiry = Find<ComboBox>(f, "现场直接授权期限");
             var reset = Button(f, "撤销修改");
@@ -251,9 +251,17 @@ namespace OpennessDesk
             Page("离线工程");
             Click(f, "直接授权读取、导出、归档和副本试编");
             var retire = Find<ComboBox>(f, "副本块退役");
+            var cleanup = Find<ComboBox>(f, "原工程清理");
+            var pwm = Find<ComboBox>(f, "原工程 PWM 配置");
             Check(retire.Items.Count == 2 && retire.SelectedIndex == (int)Mode.Deny,
                 "quick offline grants cannot authorize retirement or remove its confirmation");
             retire.SelectedIndex = (int)Mode.Ask;
+            Check(cleanup.Items.Count == 2 && cleanup.SelectedIndex == (int)Mode.Deny &&
+                cleanup.Items[1].ToString() == "每次确认", "neither quick grants nor retirement unlock cleanup");
+            cleanup.SelectedIndex = (int)Mode.Ask;
+            Check(pwm.Items.Count == 2 && pwm.SelectedIndex == (int)Mode.Deny &&
+                pwm.Items[1].ToString() == "每次确认", "neither quick grants nor cleanup unlock PWM writes");
+            pwm.SelectedIndex = (int)Mode.Ask;
             Page("现场权限");
             Find<ComboBox>(f, "完整软件下载").SelectedIndex = (int)Mode.Allow;
             Find<ComboBox>(f, "下载后启动").SelectedIndex = (int)Mode.Ask;
@@ -261,7 +269,8 @@ namespace OpennessDesk
             trust = "CHECK_ENTRY";
             SaveSettings();
             Check(Label("博图长期授权") == "条目不匹配" && expiry.SelectedIndex == 0, "save updates trust and deadline");
-            Check(persisted.Modes["retire"] == Mode.Ask, "independent retirement approval survives save");
+            Check(persisted.Modes["retire"] == Mode.Ask && persisted.Modes["cleanup"] == Mode.Ask &&
+                persisted.Modes["pwm-apply"] == Mode.Ask, "independent retirement, cleanup and PWM approvals survive save");
             trust = "MATCH";
             Page("状态");
             Check(Label("工程连接测试") == "测试通过" && Label("博图长期授权") == "已长期授权" &&
@@ -301,7 +310,8 @@ namespace OpennessDesk
             project.Text = b;
             Refresh();
             Check(Label("源目录状态").Contains("工程切换草稿") && Label("Lab IP") == "未指定" &&
-                retire.SelectedIndex == (int)Mode.Deny &&
+                retire.SelectedIndex == (int)Mode.Deny && cleanup.SelectedIndex == (int)Mode.Deny &&
+                pwm.SelectedIndex == (int)Mode.Deny &&
                 Policy.Actions.Where(op => op.Field).All(op => Find<ComboBox>(f, op.Title).SelectedIndex == (int)Mode.Deny),
                 "cross-project draft drops previous targets and field permissions");
             Page("状态");
@@ -443,7 +453,7 @@ namespace OpennessDesk
             prior.Modes["apply"] = Mode.Deny;
             prior.Modes["status"] = prior.Modes["download-software"] = prior.Modes["trial-download"] = Mode.Allow;
             prior.Modes["start"] = Mode.Ask;
-            prior.Modes["retire"] = Mode.Ask;
+            prior.Modes["retire"] = prior.Modes["cleanup"] = prior.Modes["pwm-apply"] = Mode.Ask;
             var policy = Policy.Decode(prior.Encode());
             policy.RequireReview();
             int before = writes;
@@ -468,6 +478,8 @@ namespace OpennessDesk
                 Click(f, "离线工程");
                 Check(Find<ComboBox>(f, "读取工程").SelectedIndex == (int)Mode.Ask &&
                     Find<ComboBox>(f, "副本块退役").SelectedIndex == (int)Mode.Deny &&
+                    Find<ComboBox>(f, "原工程清理").SelectedIndex == (int)Mode.Deny &&
+                    Find<ComboBox>(f, "原工程 PWM 配置").SelectedIndex == (int)Mode.Deny &&
                     Find<ComboBox>(f, "写回原工程").SelectedIndex == (int)Mode.Deny, "offline grants downgraded, denials preserved");
                 Click(f, "现场 PLC");
                 Desktop.Editor = d => {
@@ -487,6 +499,7 @@ namespace OpennessDesk
                 Desktop.Approve = false;
                 Click(f, "保存设置");
                 Check(writes == before && policy.FieldReview && review.Visible && Desktop.Prompt.Contains("核对升级后的现场权限") &&
+                    Desktop.Prompt.Contains("原工程清理    禁止") && Desktop.Prompt.Contains("原工程 PWM 配置    禁止") &&
                     Desktop.Prompt.Contains("LabSim") && Desktop.Prompt.Contains("已设密码") && !Desktop.Prompt.Contains(blob),
                     "cancelled review shows binding without exposing credentials");
                 Desktop.Approve = true;
@@ -509,7 +522,8 @@ namespace OpennessDesk
                     Desktop.Prompt.Contains("完整软件下载") && persisted.PasswordBlob == blob && persisted.Kind == BindingKind.Softbus &&
                     persisted.Project == a && persisted.SourceRoot == sources, "explicit review retains the unchanged credential and target");
                 Check(persisted.Modes["apply"] == Mode.Deny && persisted.Modes["status"] == Mode.Ask &&
-                    persisted.Modes["download-software"] == Mode.Ask &&
+                    persisted.Modes["cleanup"] == Mode.Deny && persisted.Modes["retire"] == Mode.Deny &&
+                    persisted.Modes["pwm-apply"] == Mode.Deny && persisted.Modes["download-software"] == Mode.Ask &&
                     Policy.Actions.Where(op => op.Field && op.Key != "download-software").All(op => persisted.Modes[op.Key] == Mode.Deny),
                     "review grants only the selected permission");
                 Click(f, "状态");
@@ -693,7 +707,7 @@ namespace OpennessDesk
                 var notices = new[] { "更新影响", "更新后核对", "更新后配置", "更新备份" }.Select(name => Find<Label>(form, name)).ToArray();
                 string pageText = string.Join("\n", notices.Select(label => label.Text));
                 foreach (var phrase in new[] { "暂停命令", "下载（含副本）和启停一律禁止", "核对 PLC 绑定", "“现场权限”重新选择并保存",
-                    "离线直接授权改为每次确认", "禁止项保持禁止", "工程路径、源目录和 PLC 绑定", "本机明文 XML", "配置目录的读取权限",
+                    "副本块退役、原工程清理和 PWM 配置已禁止", "离线直接授权改为每次确认", "禁止项保持禁止", "工程路径、源目录和 PLC 绑定", "本机明文 XML", "配置目录的读取权限",
                     "密码按当前用户和目标单独加密", "操作权限独立保护", "先运行 doctor 和 permissions", "单独核对博图允许列表",
                     "OpennessDesk-v*.bak", "原 Windows 用户自动迁移", "保留加密备份", "失败时请勿覆盖" })
                     Check(pageText.Contains(phrase) && prompt.Contains(phrase), "upgrade guidance on page and confirmation " + phrase);

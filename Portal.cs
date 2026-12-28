@@ -13,7 +13,7 @@ using Siemens.Engineering.SW.Types;
 
 namespace OpennessDesk
 {
-    internal sealed class Portal
+    internal sealed partial class Portal
     {
         private readonly Project project;
         private readonly Device[] devices;
@@ -140,7 +140,7 @@ namespace OpennessDesk
         {
             string summary = $"{stage}  {sw.Name} {result.State}  errors={result.ErrorCount}  warnings={result.WarningCount}";
             Console.WriteLine(summary);
-            if (audit != null) Paths.Log(audit, "copy " + summary);
+            if (audit != null) Paths.Log(audit, summary);
             Messages(result.Messages);
             if (result.State == CompilerResultState.Error || result.ErrorCount != 0 || result.WarningCount != 0)
                 throw new InvalidOperationException("编译出现错误或警告，未继续保存。");
@@ -151,6 +151,11 @@ namespace OpennessDesk
             Offline();
             CheckResult(sw.GetService<ICompilable>().Compile(), stage, audit);
             Consistent();
+            return StructureListing();
+        }
+
+        private string StructureListing()
+        {
             return string.Join("\n", Blocks(sw.BlockGroup).Select(b => $"{b.GetType().Name} {b.Number} {b.Name}")
                 .Concat(Types(sw.TypeGroup).Select(t => "UDT " + t.Name)).OrderBy(n => n, StringComparer.Ordinal));
         }
@@ -229,7 +234,10 @@ namespace OpennessDesk
                         }
                         return result;
                     }, expected,
-                    () => project.Save(), () => Offline(true));
+                    () => project.Save(), () => {
+                        Offline(true);
+                        if (req.Cleanup) retirement.Verify(store, "Saved");
+                    });
                 RecordSave();
                 if (afterSave != null)
                 {
@@ -268,8 +276,10 @@ namespace OpennessDesk
         }
 
         private static string Trial(Request req, Policy policy, FileInfo archive, string digest, DirectoryInfo folder, Imports inputs,
-            Action check, Action<Portal, TrialCopy> download = null)
+            Action check, Action<Portal, TrialCopy> download = null, Action<RetireRun> completed = null)
         {
+            if (req.Cleanup != (completed != null) || (req.Cleanup && download != null))
+                throw new UnauthorizedAccessException("原工程清理必须单独验证副本，禁止下载。");
             check();
             var dest = Paths.NewFolder(folder.FullName, "copy");
             Console.WriteLine("Restore " + dest.FullName);
@@ -351,6 +361,7 @@ namespace OpennessDesk
                     check();
                     retirement.PublishReview(folder);
                 }
+                completed?.Invoke(retirement);
                 return expected;
             }
         }
@@ -363,8 +374,88 @@ namespace OpennessDesk
             return root.CreateSubdirectory(category);
         }
 
+        private void Cleanup(Request req, Policy policy, Imports inputs, ExclusiveAccess access, DirectoryInfo folder,
+            Action check, ProjectTrace trace)
+        {
+            var plan = inputs.Retirement;
+            plan.RequireCleanup(req, sw.Name);
+            if (inputs.Count != 0 || trace == null || string.IsNullOrWhiteSpace(policy.CpuType))
+                throw new UnauthorizedAccessException("清理必须绑定 CPU 型号且不能包含导入。");
+            void Guard()
+            {
+                check();
+                if (sw.Name != policy.PlcName || cpu.TypeIdentifier != policy.CpuType)
+                    throw new InvalidDataException("原工程 PLC 或 CPU 型号已变化。");
+                Offline();
+            }
+            void Ready()
+            {
+                Guard();
+                Offline(true);
+                var match = Controllers(ProjectDevices(project)).Where(c => c.Plc.Name == policy.PlcName).ToArray();
+                if (match.Length != 1 || !cpu.Equals(match[0].Item) || !sw.Equals(match[0].Plc))
+                    throw new InvalidDataException("原工程 CPU 或 PLC 对象不再唯一匹配。");
+            }
+            void Audit(string message)
+            {
+                Paths.Log(req.Command, message);
+                Console.WriteLine(message);
+            }
+            Ready();
+            plan.SaveEvidence(folder);
+            var original = RetireRun.ForCleanup(plan, req, sw.Name, Audit);
+            var store = new PlcRetireStore(policy.Project, cpu.TypeIdentifier, sw, plan, Guard);
+            var run = new ImportRun(false, () => project.IsModified, Audit);
+            FileInfo before = null;
+            try
+            {
+                run.Mark("CleanupBaseline", " ManifestSHA256=" + plan.Hash + " Folder=" + folder.FullName);
+                Consistent();
+                var structure = StructureId();
+                original.Inspect(store, false);
+                Ready();
+                run.Mark("BeforeArchive");
+                before = Archive(folder, "Before", out string digest, trace);
+                run.Mark("CleanupRehearsal");
+                RetireRun copy = null;
+                string expected = Trial(req, policy, before, digest, Paths.NewFolder(folder.FullName, "trial"),
+                    inputs, Ready, completed: proof => copy = proof);
+                Ready();
+                using (plan.PinCleanup(policy.Sources()))
+                using (TrialCopy.OpenArchive(before, digest))
+                {
+                    run.Mark("CleanupRecheck");
+                    if (StructureId() != structure) throw new InvalidDataException("原工程结构已变化。");
+                    original.AcceptRehearsal(copy, store);
+                    run.Retire(original, store, Guard, part => {
+                        Ready();
+                        return access.Transaction(project, "OpennessDesk cleanup");
+                    }, tx => tx.CanCommit, tx => tx.CommitOnDispose());
+                    run.Finish(Guard, () => {
+                        var result = Compile("ORIGINAL_CLEANUP", req.Command);
+                        original.Verify(store, "Compiled");
+                        return result;
+                    }, expected, () => project.Save(), () => {
+                        Ready();
+                        original.Verify(store, "Saved");
+                    });
+                    RecordSave();
+                    run.Mark("FinalArchive");
+                    Ready();
+                    Archive(folder, "Final", out _, trace);
+                    run.Mark("CleanupCompleted", " ManifestSHA256=" + plan.Hash);
+                }
+            }
+            catch (Exception ex)
+            {
+                run.Failed(ex);
+                if (before != null) ImportRun.Warn("清理未完成，请先核对事务、保存和工程状态，勿自动重试。未自动还原。写前归档 " + before.FullName);
+                throw;
+            }
+        }
+
         private void Run(Request req, Policy policy, Imports inputs, ExclusiveAccess access, Action check,
-            Action<string> authorize, ProjectTrace trace)
+            Action<string> authorize, ProjectTrace trace, PwmPlan pwm)
         {
             void CheckOriginal()
             {
@@ -380,7 +471,7 @@ namespace OpennessDesk
 
             check();
             if ((req.RetirePath != null) != (inputs?.Retirement != null) ||
-                (req.RetirePath != null && req.Command != "trial" && !req.TrialDownload))
+                (req.RetirePath != null && req.Command != "trial" && !req.TrialDownload && !req.Cleanup))
                 throw new UnauthorizedAccessException("退役请求与副本操作不符。");
             Action trialGuard = req.RetirePath == null ? check : (Action)OriginalReady;
             if (req.Command == "status") { Status(); return; }
@@ -388,6 +479,13 @@ namespace OpennessDesk
             Offline(true);
             if (req.Command == "probe") { Field.Run(cpu, req, policy, check, trace, OriginalReady); return; }
             string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N").Substring(0, 6);
+            if (req.Pwm)
+            {
+                if (inputs != null || req.Download || (pwm == null) != (req.Command == "pwm-status"))
+                    throw new UnauthorizedAccessException("PWM 请求范围不符。");
+                RunPwm(req, policy, pwm, stamp, OriginalReady, trace);
+                return;
+            }
             if (req.Command == "export")
             {
                 var root = OutputRoot("Exports");
@@ -411,6 +509,11 @@ namespace OpennessDesk
             check();
             var parent = OutputRoot("Archives");
             var folder = Paths.NewFolder(parent.FullName, stamp + "-Openness");
+            if (req.Cleanup)
+            {
+                Cleanup(req, policy, inputs, access, folder, CheckOriginal, trace);
+                return;
+            }
             var before = Archive(folder, "Before", out string digest, trace);
             if (req.Command == "archive") return;
             if (req.Download)
@@ -569,11 +672,12 @@ namespace OpennessDesk
             return result;
         }
 
-        internal static NetworkResult Execute(Request request, Policy p, Imports inputs, Action check, Action<string> authorize)
+        internal static NetworkResult Execute(Request request, Policy p, Imports inputs, Action check, Action<string> authorize,
+            PwmPlan pwm = null)
         {
             p.RequireProject();
             NetworkResult result = null;
-            WithProject(p.Project, request.Field, request.Command, check, (original, access, trace) =>
+            WithProject(p.Project, request.Field || request.Cleanup || request.PwmApply, request.Command, check, (original, access, trace) =>
             {
                 var portal = new Portal(original, p);
                 check();
@@ -583,8 +687,8 @@ namespace OpennessDesk
                     portal.Offline(true);
                     result = Field.Search(portal.cpu, request.SearchCard(p), check);
                 }
-                else portal.Run(request, p, inputs, access, check, authorize, trace);
-            }, request.VerifyTarget || request.RetirePath != null ? request : null);
+                else portal.Run(request, p, inputs, access, check, authorize, trace, pwm);
+            }, request.VerifyTarget || request.RetirePath != null || request.Pwm ? request : null);
             return result;
         }
 

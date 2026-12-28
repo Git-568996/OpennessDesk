@@ -262,11 +262,15 @@ namespace OpennessDesk
                 throw new UnauthorizedAccessException(PolicyReadException.Describe(PolicyPhase.Recheck, PolicyStep.Changed));
             if (req.PlcName != null) p = p.ForPlc(req.PlcName);
             bool ask = req.NeedsConfirmation(p, DateTime.UtcNow.Ticks);
+            if ((req.Cleanup || req.PwmApply) && !ask)
+                throw new UnauthorizedAccessException("原工程清理和 PWM 写入必须逐次确认。");
             p.RequireProject();
+            var pwm = req.PwmPath == null ? null : PwmPlan.Load(req, p.Sources(), p.CpuType);
+            if (pwm != null) Paths.Log(req.Command, pwm.Summary);
             var inputs = req.Sources.Length == 0 && req.RetirePath == null ? null : Imports.Load(req, p.Sources());
             if (inputs?.Retirement is RetirePlan plan)
                 Paths.Log(req.Command, $"retire stage=Captured PLC={plan.Plc} ReviewOnly={plan.Review} " +
-                    $"Blocks={plan.Rows.Count} ManifestSHA256={plan.Hash} File={plan.Path}");
+                    $"Objects={plan.Rows.Count} ManifestSHA256={plan.Hash} File={plan.Path}");
             string verification = p.Kind == BindingKind.Softbus
                 ? "仅通过本机 PLCSIM 核对 Softbus 实例、CPU 订货号、接口和 IP。"
                 : "通过指定网卡核对目标 IP 和 MAC。";
@@ -279,7 +283,10 @@ namespace OpennessDesk
                 (req.Command == "adapters" ? "读取本机 PN/IE 网卡和工程 CPU 型号，不搜索网络。" :
                     req.Command == "probe" ? verification :
                     string.Join("\r\n", req.Required.Select(op => op.Title + "    " + op.Detail))) +
-                (inputs == null ? "" : "\r\n" + inputs.Summary);
+                (inputs == null ? "" : "\r\n" + inputs.Summary) +
+                (pwm == null ? "" : "\r\n" + pwm.Summary) +
+                (req.PwmVerify ? "\r\n只对新还原副本编译硬件和软件、保存及重开比对。原工程不写回。" : "") +
+                (req.PwmApply ? "\r\n本版尚无经核实的 G2 写入映射，只执行预检并拒绝写入。" : "");
             Action check = () => req.Recheck(p);
             void Authorize(string context)
             {
@@ -287,10 +294,11 @@ namespace OpennessDesk
                 if (ask)
                 {
                     string title = "每次确认  ·  " + req.Required[0].Title +
-                        (req.Includes("retire") ? " + 副本块退役" : "") + " (" + req.Command + ")";
+                        (req.Includes("retire") && !req.Cleanup ? " + 副本退役" : "") + " (" + req.Command + ")";
                     ConfirmOnce(Environment.UserInteractive,
                         shown => Panel.Confirm(title, details, req.Field, trialDownload: req.TrialDownload,
-                            acceptText: req.Includes("retire") ? (req.Download ? "删除并仿真下载" : "确认副本删除") : "确认允许",
+                            acceptText: req.Cleanup ? "删除并保存原工程" : req.PwmApply ? "确认硬件预检" :
+                                req.Includes("retire") ? (req.Download ? "删除并仿真下载" : "确认副本删除") : "确认允许",
                             shown: shown),
                         phase => {
                             Paths.Log(req.Command, phase);
@@ -303,7 +311,15 @@ namespace OpennessDesk
             // For download the approval belongs to the project held under TIA exclusive access.
             if (req.Required.Length == 0) Paths.Log(req.Command, summary);
             else if (!req.Download) Authorize("");
-            return Portal.Execute(req, p, inputs, check, Authorize);
+            return Portal.Execute(req, p, inputs, check, Authorize, pwm);
+        }
+
+        private static int ReportExit(string command, int code)
+        {
+            if (command == "cleanup" || command == "pwm-apply" || command == "pwm-verify")
+                try { Paths.Log(command, "ExitCode=" + code); }
+                catch (Exception e) { Console.Error.WriteLine("未记录退出码 " + e.GetType().Name); }
+            return code;
         }
 
         [STAThread]
@@ -338,9 +354,15 @@ namespace OpennessDesk
                     Console.WriteLine("分两次事务导入，中间仅编译类型组，不保存。apply 此模式每次确认，后段失败可能留有已提交的类型修改。");
                     Console.WriteLine("inspect / trial --plc <名称> [--compile-types] [--review-retire 候选.tsv | --retire 受审.tsv] [输入...]");
                     Console.WriteLine("inspect 只检查文件。trial --review-retire 仅预审，核对副本后输出 RetireReview.tsv。");
-                    Console.WriteLine("候选表头 " + RetirePlan.Selection + "   类型只限 OB、InstanceDB、FB，调用者在前。");
+                    Console.WriteLine("候选表头 " + RetirePlan.Selection + "   支持 OB、InstanceDB、FB、FC，调用者在前。");
                     Console.WriteLine("受审表头 " + RetirePlan.Header + "   ReferencedBy 填 - 或前序引用方，如 OB#30,InstanceDB#12。");
-                    Console.WriteLine("清单用源目录内相对路径和 UTF-8。--retire 另需 retire 权限且每次本人确认。仅删除副本块，拒绝外部引用、apply 和常规下载。");
+                    Console.WriteLine("扩展候选表头 " + RetirePlan.ExtendedSelection + "   可混合 Tag，填变量表相对路径，块的附加列填 -。");
+                    Console.WriteLine("扩展受审表头 " + RetirePlan.ExtendedHeader);
+                    Console.WriteLine("清单用源目录内相对路径和 UTF-8。trial / trial-download --retire 仅删除副本对象，拒绝清单外引用、apply 和常规下载。");
+                    Console.WriteLine("cleanup --plc <名称> --retire <受审.tsv>  单独授权，每次确认。副本验证后清理并保存离线原工程，不接受导入或下载。");
+                    Console.WriteLine("pwm-status --plc <名称>  导出能力与证据。pwm-preview / pwm-verify / pwm-apply --plc <名称> <相对.tsv>");
+                    Console.WriteLine("分别预览差异、仅副本硬件及软件编译保存重开核对、独立写入预检。本版缺少 G2 写入映射，拒绝自动写入。");
+                    Console.WriteLine("PWM 表头 " + PwmPlan.Header);
                     Console.WriteLine(Guide.AskOrder);
                     Console.WriteLine("输入  类型:相对路径[:组名]   支持 scl、udt、block、type、tags 或 ua:相对路径.xml:接口名。");
                     return 0;
@@ -393,7 +415,7 @@ namespace OpennessDesk
                     foreach (var op in Policy.Actions)
                         Console.WriteLine("{0,-21} {1,-6}  {2}", op.Key, p.Effective(op, DateTime.UtcNow.Ticks), op.Title);
                     Console.WriteLine("apply --compile-types 涉及两次导入事务，须满足全部依赖权限，且每次由本人确认。");
-                    Console.WriteLine("--retire 默认禁止，仅限 trial 和本机 Softbus trial-download 的还原副本，每次本人确认。");
+                    Console.WriteLine("副本退役、cleanup 和 pwm-apply 默认禁止。原工程清理及硬件写入各需独立授权和逐次确认。");
                     if (p.Until != 0) Console.WriteLine("Field expiry " + new DateTime(p.Until, DateTimeKind.Utc).ToLocalTime().ToString("s"));
                     return 0;
                 }
@@ -416,12 +438,12 @@ namespace OpennessDesk
 
                 RunJob(new Request(args));
                 Console.WriteLine("OK " + cmd);
-                return 0;
+                return ReportExit(cmd, 0);
             }
             catch (Exception e)
             {
                 Console.Error.WriteLine(e.GetType().Name + "  " + e.Message);
-                return e is UnauthorizedAccessException ? 3 : e is ArgumentException ? 2 : 1;
+                return ReportExit(cmd, e is UnauthorizedAccessException ? 3 : e is ArgumentException ? 2 : 1);
             }
         }
     }

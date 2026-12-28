@@ -14,8 +14,9 @@ namespace OpennessDesk
     internal sealed class PolicyStore
     {
         private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
-        private const string Previous = "OpennessDesk/7\n", Current = "OpennessDesk/8\n";
-        private static readonly byte[] Header = Utf8.GetBytes(Current), PreviousHeader = Utf8.GetBytes(Previous);
+        private const string V7 = "OpennessDesk/7\n", V8 = "OpennessDesk/8\n", Current = Policy.Format + "\n";
+        private static readonly byte[] Header = Utf8.GetBytes(Current);
+        private static readonly string[] Formats = { Current, V8, V7 };
         private readonly string file, exe, home;
 
         internal PolicyStore(string file, string exe)
@@ -103,18 +104,17 @@ namespace OpennessDesk
                 Policy p;
                 step = PolicyStep.Integrity;
                 Require(bytes.Length > Header.Length);
-                bool prior = bytes.Take(PreviousHeader.Length).SequenceEqual(PreviousHeader);
-                if (prior || bytes.Take(Header.Length).SequenceEqual(Header))
+                string format = Formats.FirstOrDefault(v => bytes.Take(v.Length).SequenceEqual(Utf8.GetBytes(v)));
+                if (format != null)
                 {
-                    p = ReadSplit(bytes, fingerprint, prior);
+                    p = ReadSplit(bytes, fingerprint, format);
                 }
                 else
                 {
                     // Reject unsupported or damaged versioned files instead of
                     // offering to reset one as an unreadable legacy DPAPI package.
                     Require(!bytes.Take(Header.Length - 2).SequenceEqual(Header.Take(Header.Length - 2)) &&
-                        !bytes.Skip(1).Take(Header.Length - 1).SequenceEqual(Header.Skip(1)) &&
-                        !bytes.Skip(1).Take(PreviousHeader.Length - 1).SequenceEqual(PreviousHeader.Skip(1)));
+                        !Formats.Any(v => bytes.Skip(1).Take(v.Length - 1).SequenceEqual(Utf8.GetBytes(v).Skip(1))));
                     step = PolicyStep.Unprotect;
                     var data = LegacyData(bytes, identity, allowBackup);
                     step = PolicyStep.Decode;
@@ -137,29 +137,28 @@ namespace OpennessDesk
             }
         }
 
-        private Policy ReadSplit(byte[] bytes, string fingerprint, bool prior = false)
+        private Policy ReadSplit(byte[] bytes, string fingerprint, string format = Current)
         {
-            var header = prior ? PreviousHeader : Header;
-            Require(bytes.Take(header.Length).SequenceEqual(header));
-            byte[] grants = ProtectedData.Unprotect(bytes.Skip(header.Length).ToArray(),
-                Scope("permissions", prior ? Previous : Current), DataProtectionScope.CurrentUser);
+            Require(Formats.Contains(format) && bytes.Take(format.Length).SequenceEqual(Utf8.GetBytes(format)));
+            byte[] grants = ProtectedData.Unprotect(bytes.Skip(format.Length).ToArray(),
+                Scope("permissions", format), DataProtectionScope.CurrentUser);
             var lines = Utf8.GetString(grants).Split('\n');
             const int offset = 6;
-            var actions = prior ? Policy.BeforeRetire : Policy.Actions;
+            var actions = format == V7 ? Policy.BeforeRetire : format == V8 ? Policy.V8Actions : Policy.Actions;
             Require(lines.Length == offset + actions.Length && Regex.IsMatch(lines[0], @"\A[0-9a-f]{32}\z"));
             string id = lines[0];
             var project = Load(Project(id));
             var passwords = Load(Passwords(id));
             Require(Digest(project) == lines[1] && Digest(passwords) == lines[2]);
             var policy = ProjectXml.Decode(project);
-            var envelopes = ProtectedData.Unprotect(passwords, Scope("passwords\n" + id + "\n" + lines[1], Previous),
+            var envelopes = ProtectedData.Unprotect(passwords, Scope("passwords\n" + id + "\n" + lines[1], V7),
                 DataProtectionScope.CurrentUser);
             var values = Utf8.GetString(envelopes).Split('\n');
             Require(values.Length == policy.Plcs.Length + 1 && values[0] == "PLC-access/v2");
             for (int i = 0; i < policy.Plcs.Length; ++i) policy.Plcs[i].PasswordBlob = values[i + 1];
 
             policy.Generation = id;
-            policy.NeedsUpgrade = prior || fingerprint != lines[3];
+            policy.NeedsUpgrade = format != Current || fingerprint != lines[3];
             policy.Until = long.Parse(lines[4], NumberStyles.None, CultureInfo.InvariantCulture);
             Require(lines[5] == "review" || lines[5] == "confirmed");
             policy.FieldReview = lines[5] == "review";
@@ -249,7 +248,7 @@ namespace OpennessDesk
                     // is opened during serialization, migration or permission review.
                     var values = new[] { "PLC-access/v2" }.Concat(draft.Plcs.Select(plc => plc.PasswordBlob));
                     vault = ProtectedData.Protect(Utf8.GetBytes(string.Join("\n", values)),
-                        Scope("passwords\n" + id + "\n" + hash, Previous), DataProtectionScope.CurrentUser);
+                        Scope("passwords\n" + id + "\n" + hash, V7), DataProtectionScope.CurrentUser);
                     Stage(project, xml, ref xmlOwned);
                     Stage(passwords, vault, ref passwordsOwned);
                 }

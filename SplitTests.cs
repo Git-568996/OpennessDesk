@@ -31,7 +31,7 @@ namespace OpennessDesk
             foreach (var plc in draft.Plcs) plc.PasswordBlob = PlcPassword.Seal(draft.ForPlc(plc.Name), sample);
             draft.Modes["status"] = draft.Modes["download-software"] = Mode.Allow;
             draft.Modes["trial-download"] = draft.Modes["start"] = Mode.Ask;
-            draft.Modes["retire"] = Mode.Ask;
+            draft.Modes["retire"] = draft.Modes["cleanup"] = draft.Modes["pwm-apply"] = Mode.Ask;
             draft.Modes["compile"] = Mode.Deny;
             var saved = store.Save(draft, Policy.NoFile);
             string xml = Directory.GetFiles(root, "project-*.xml").Single();
@@ -46,10 +46,10 @@ namespace OpennessDesk
             var bare = ProjectXml.Decode(projectBytes);
             Check(bare.Project == draft.Project && bare.SourceRoot == draft.SourceRoot && bare.PlcName == "Local" &&
                 Panel.SamePlcs(bare.Plcs, descriptors) && bare.Until == 0 &&
-                Policy.Actions.All(a => bare.Modes[a.Key] == (a.Field || a.Key == "retire" ? Mode.Deny : Mode.Ask)),
+                Policy.Actions.All(a => bare.Modes[a.Key] == (a.DefaultDeny ? Mode.Deny : Mode.Ask)),
                 "project XML round trip retains descriptors only");
             Check(draft.Plcs.All(p => !text.Contains(p.PasswordBlob)) &&
-                !new[] { sample, "PasswordBlob=", "Until=", "trial-download", "download-software", "retire=", "Revision=" }
+                !new[] { sample, "PasswordBlob=", "Until=", "trial-download", "download-software", "retire=", "cleanup=", "pwm-apply=", "Revision=" }
                     .Any(text.Contains), "no secrets or authorization in XML");
             Reject<InvalidDataException>(() => ProjectXml.Encode(new Policy()));
             Reject<InvalidDataException>(() => ProjectXml.Decode(Encoding.Unicode.GetBytes(text)));
@@ -91,7 +91,7 @@ namespace OpennessDesk
             Check(store.Read().Revision == saved.Revision, "restoring the original parts restores the snapshot");
             byte[] grants = File.ReadAllBytes(file);
             var future = (byte[])grants.Clone();
-            future["OpennessDesk/".Length] = (byte)'9';
+            future["OpennessDesk/".Length] = (byte)'X';
             File.WriteAllBytes(file, future);
             try { store.ReadForEdit(); throw new Exception("unknown format was accepted"); }
             catch (PolicyReadException ex)
@@ -100,9 +100,9 @@ namespace OpennessDesk
             }
             File.WriteAllBytes(file, grants);
 
-            // Construct the previous release's split grant independently. A normal
+            // Construct the previous releases' split grants independently. A normal
             // CLI read must not migrate it, even if the EXE fingerprint matches.
-            string priorFile = Path.Combine(root, "v7-grants.bin");
+            string priorFile = Path.Combine(root, "prior-grants.bin");
             var oldStore = new PolicyStore(priorFile, exe);
             string Digest(byte[] bytes)
             {
@@ -117,23 +117,33 @@ namespace OpennessDesk
                 ProtectedData.Protect(Encoding.UTF8.GetBytes(content),
                     Encoding.UTF8.GetBytes(version + exe.ToUpperInvariant() + "\npermissions"),
                     DataProtectionScope.CurrentUser)).ToArray();
-            const string priorVersion = "OpennessDesk/7\n", currentVersion = "OpennessDesk/8\n";
-            File.WriteAllBytes(priorFile, Pack(v7.Replace("compile=", "retire=Allow\ncompile="), priorVersion));
-            Reject<PolicyReadException>(() => oldStore.Read());
-            File.WriteAllBytes(priorFile, Pack(v7, currentVersion));
-            Reject<PolicyReadException>(() => oldStore.Read());
-            var oldGrants = Pack(v7, priorVersion);
-            File.WriteAllBytes(priorFile, oldGrants);
-            var old = oldStore.Read();
-            Check(old.NeedsUpgrade && old.FieldReview && old.Modes["retire"] == Mode.Deny &&
-                old.Modes["trial"] == Mode.Ask && old.Modes["trial-download"] == Mode.Deny &&
-                File.ReadAllBytes(priorFile).SequenceEqual(oldGrants), "v7 read holds grants for review without writing");
-            var upgraded = oldStore.Migrate(oldStore.ReadForEdit());
-            Check(!upgraded.NeedsUpgrade && upgraded.FieldReview && upgraded.Generation == saved.Generation &&
-                upgraded.Modes["retire"] == Mode.Deny && Panel.SamePlcs(upgraded.Plcs, saved.Plcs) &&
-                File.ReadAllBytes(priorFile).Take(currentVersion.Length).SequenceEqual(Encoding.UTF8.GetBytes(currentVersion)) &&
-                File.ReadAllBytes(xml).SequenceEqual(projectBytes) && File.ReadAllBytes(passwords).SequenceEqual(passwordBytes),
-                "v7 migration denies retirement and keeps the exact project and credential files");
+            const string version7 = "OpennessDesk/7\n", version8 = "OpennessDesk/8\n", currentVersion = "OpennessDesk/9\n";
+            string v8 = v7.Replace("compile=", "retire=Ask\ncompile=");
+            string v9 = v8.Replace("compile=", "cleanup=Ask\npwm-apply=Ask\ncompile=");
+            foreach (var invalid in new[] { Pack(v8, version7), Pack(v7, version8), Pack(v9, version8),
+                Pack(v8, currentVersion), Pack(v9.Replace("cleanup=Ask", "cleanup=Allow"), currentVersion),
+                Pack(v9.Replace("pwm-apply=Ask", "pwm-apply=Allow"), currentVersion) })
+            {
+                File.WriteAllBytes(priorFile, invalid);
+                Reject<PolicyReadException>(() => oldStore.Read());
+            }
+            foreach (var version in new[] { version7, version8 })
+            {
+                var oldGrants = Pack(version == version7 ? v7 : v8, version);
+                File.WriteAllBytes(priorFile, oldGrants);
+                var old = oldStore.Read();
+                Check(old.NeedsUpgrade && old.FieldReview && old.Modes["retire"] == Mode.Deny &&
+                    old.Modes["cleanup"] == Mode.Deny && old.Modes["pwm-apply"] == Mode.Deny && old.Modes["trial"] == Mode.Ask &&
+                    old.Modes["trial-download"] == Mode.Deny && File.ReadAllBytes(priorFile).SequenceEqual(oldGrants),
+                    "prior split read holds grants for review without writing " + version);
+                var upgraded = oldStore.Migrate(oldStore.ReadForEdit());
+                Check(!upgraded.NeedsUpgrade && upgraded.FieldReview && upgraded.Generation == saved.Generation &&
+                    upgraded.Modes["retire"] == Mode.Deny && upgraded.Modes["cleanup"] == Mode.Deny &&
+                    upgraded.Modes["pwm-apply"] == Mode.Deny && Panel.SamePlcs(upgraded.Plcs, saved.Plcs) &&
+                    File.ReadAllBytes(priorFile).Take(currentVersion.Length).SequenceEqual(Encoding.UTF8.GetBytes(currentVersion)) &&
+                    File.ReadAllBytes(xml).SequenceEqual(projectBytes) && File.ReadAllBytes(passwords).SequenceEqual(passwordBytes),
+                    "migration denies retirement, cleanup and PWM while retaining project and credential files " + version);
+            }
 
             DateTime stamp = File.GetLastWriteTimeUtc(exe);
             File.WriteAllText(exe, "fixture B");
@@ -145,7 +155,7 @@ namespace OpennessDesk
             Check(review.FieldReview && review.Until == 0 && review.Revision != saved.Revision &&
                 review.Project == draft.Project && review.SourceRoot == draft.SourceRoot &&
                 review.PlcName == draft.PlcName && Panel.SamePlcs(review.Plcs, draft.Plcs) &&
-                Policy.Actions.All(a => review.Modes[a.Key] == (a.Field || a.Key == "retire" || draft.Modes[a.Key] == Mode.Deny
+                Policy.Actions.All(a => review.Modes[a.Key] == (a.DefaultDeny || draft.Modes[a.Key] == Mode.Deny
                     ? Mode.Deny : Mode.Ask)), "new binary retains bindings but requires permission review");
             Check(store.Read().Revision == review.Revision &&
                 files.Select(f => (Paths.Hash(f), File.GetLastWriteTimeUtc(f))).SequenceEqual(before),

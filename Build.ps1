@@ -17,6 +17,7 @@ $binary = 'OpennessDesk.exe'
 $exe = Join-Path $build $binary
 $tests = Join-Path $stage 'OfflineTests.exe'
 $engineFiles = 'Paths.cs','Policy.cs','PolicyStore.cs','ProjectXml.cs','Field.cs','DownloadChecks.cs','Softbus.cs','PlcPassword.cs','Portal.cs','Imports.cs','ImportRun.cs','RetirePlan.cs','RetireRun.cs','PlcRetireStore.cs','Snapshot.cs','EngineAssembly.cs'
+$engineFiles += 'RetireRelations.cs','RetireTags.cs','Pwm.cs','PwmDiscovery.cs','PwmPortal.cs'
 $engineSources = $engineFiles | ForEach-Object { Join-Path $PSScriptRoot $_ }
 $appSources = 'Bootstrap','Program','Panel','Appearance','ProjectPanel','NetworkPanel','LogView','Guide','Updates','UpdateSource','Version' |
     ForEach-Object { Join-Path $PSScriptRoot "$_.cs" }
@@ -99,6 +100,8 @@ $flags += @('/target:exe',"/win32icon:$icon","/reference:$engine")
 & $csc @flags /main:OpennessDesk.Bootstrap "/resource:$engine,$dll" "/out:$exe" @appSources
 if ($LASTEXITCODE -ne 0) { throw 'Application build failed' }
 $sharedTests = 'BindingTests.cs','DownloadTests.cs','UpdateTests.cs','UpgradeTests.cs','SplitTests.cs','ConfirmationTests.cs','ImportPlanTests.cs','RetireTests.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
+$sharedTests += Join-Path $PSScriptRoot 'RetireTagTests.cs'
+$sharedTests += 'CleanupTests.cs','PwmTests.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
 & $csc @flags /main:OpennessDesk.Tests "/out:$tests" @testRefs @appSources $testFile @sharedTests
 if ($LASTEXITCODE -ne 0) { throw 'Test build failed' }
 $fixtures = Join-Path $build ('tests-' + [Guid]::NewGuid().ToString('N'))

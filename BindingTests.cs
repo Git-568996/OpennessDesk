@@ -27,6 +27,8 @@ namespace OpennessDesk
             p.Validate();
             CheckTrialRequest(Policy.Decode(p.Encode()));
             CheckRetireRequest(Policy.Decode(p.Encode()));
+            CheckCleanupRequest(Policy.Decode(p.Encode()));
+            CheckPwmRequests(Policy.Decode(p.Encode()));
             CheckSourceRoot(directory, Policy.Decode(p.Encode()));
             CheckPortalStatus();
             CheckTrialFiles(directory);
@@ -106,11 +108,13 @@ namespace OpennessDesk
             lines[0] = "OpennessDesk/4";
             var legacy = string.Join("\n", lines.Where((_, i) => i < header || (i - header) % 10 < 7)
                 .Where(line => !line.StartsWith("trial-download=", StringComparison.Ordinal) &&
-                    !line.StartsWith("retire=", StringComparison.Ordinal)));
+                    !line.StartsWith("retire=", StringComparison.Ordinal) && !line.StartsWith("cleanup=", StringComparison.Ordinal) &&
+                    !line.StartsWith("pwm-apply=", StringComparison.Ordinal)));
             var migrated = Policy.Decode(Encoding.UTF8.GetBytes(legacy));
             Check(migrated.Kind == BindingKind.TcpIp && migrated.ForPlc("Line").Kind == BindingKind.Physical &&
                 migrated.PasswordBlob == "" && migrated.Modes["download-all"] == Mode.Deny &&
-                migrated.Modes["trial-download"] == Mode.Deny && migrated.Modes["retire"] == Mode.Deny, "safe v4 migration");
+                migrated.Modes["trial-download"] == Mode.Deny && migrated.Modes["retire"] == Mode.Deny &&
+                migrated.Modes["cleanup"] == Mode.Deny && migrated.Modes["pwm-apply"] == Mode.Deny, "safe v4 migration");
         }
 
         private static void CheckSourceRoot(string directory, Policy p)
@@ -168,6 +172,144 @@ namespace OpennessDesk
             Reject<ArgumentException>(() => ImportSyntax.Parse("scl:../Example.scl"));
         }
 
+        private static void CheckPwmRequests(Policy p)
+        {
+            const string status = "pwm-status", preview = "pwm-preview", verify = "pwm-verify",
+                apply = "pwm-apply", path = "Lab/PWM.tsv";
+            Request RequestFor(string command, params string[] tail) =>
+                new Request(new[] { command, "--plc", "Main" }.Concat(tail).ToArray());
+            var read = RequestFor(status);
+            var diff = RequestFor(preview, path);
+            var copy = RequestFor(verify, path);
+            var update = RequestFor(apply, path);
+            foreach (var req in new[] { read, diff, copy, update })
+            {
+                Check(req.Pwm && req.PwmVerify == (req == copy) && req.PwmApply == (req == update) &&
+                    !req.Cleanup && !req.Field && !req.Download && !req.VerifyTarget &&
+                    !req.ReviewRetire && !req.CompileTypes && req.PlcName == "Main" && req.RetirePath == null &&
+                    req.Sources.Length == 0 && req.PwmPath == (req == read ? null : path), "separate PWM syntax " + req.Command);
+                Reject<ArgumentException>(() => new Request(req == read ? new[] { status } : new[] { req.Command, path }));
+                Reject<UnauthorizedAccessException>(() => req.NeedsConfirmation(p.ForPlc("Line"), 0));
+                foreach (string extra in new[] { path, "--stop", "--start", "--retire", "--review-retire", "--compile-types",
+                    "--plc", "scl:Import.scl", "tags:Tags.xml", "download-all" })
+                    Reject<ArgumentException>(() => RequestFor(req.Command, req == read ? new[] { extra } : new[] { path, extra }));
+            }
+            foreach (string command in new[] { preview, verify, apply })
+            {
+                Reject<ArgumentException>(() => RequestFor(command));
+                foreach (string invalid in new[] { "", "--stop", "--flag.tsv", "input.scl", "../bad.tsv", @"C:\Bad.tsv",
+                    @"\\share\Bad.tsv", "scl:Input.tsv", "input.tsv:stream", "dir/NUL.tsv" })
+                    Reject<ArgumentException>(() => RequestFor(command, invalid));
+            }
+            Reject<ArgumentException>(() => RequestFor("pwm", path));
+            Check(!RequestFor("status").Pwm && !RequestFor("apply", "scl:Input.scl").Pwm &&
+                read.Required.Select(a => a.Key).SequenceEqual(new[] { "status", "export" }) &&
+                diff.Required.SequenceEqual(read.Required) &&
+                copy.Required.Select(a => a.Key).SequenceEqual(new[] { "status", "export", "archive", "trial", "compile" }) &&
+                update.Required.Select(a => a.Key).SequenceEqual(new[] { apply, "status", "export", "archive", "trial", "compile" }),
+                "PWM query, copy verification and writes have distinct requirements");
+            Check(read.NeedsConfirmation(p, 0) && diff.NeedsConfirmation(p, 0) && copy.NeedsConfirmation(p, 0),
+                "PWM reads and verification default to ask");
+            foreach (var op in read.Required)
+            {
+                p.Modes["status"] = p.Modes["export"] = Mode.Allow;
+                p.Modes[op.Key] = Mode.Ask;
+                Check(read.NeedsConfirmation(p, 0) && diff.NeedsConfirmation(p, 0), "PWM reads ask for " + op.Key);
+                p.Modes[op.Key] = Mode.Deny;
+                Reject<UnauthorizedAccessException>(() => read.NeedsConfirmation(p, 0));
+                Reject<UnauthorizedAccessException>(() => diff.NeedsConfirmation(p, 0));
+            }
+            foreach (var action in Policy.Actions.Where(a => !a.ConfirmOnly)) p.Modes[action.Key] = Mode.Allow;
+            p.Modes["cleanup"] = p.Modes["retire"] = Mode.Ask;
+            Check(!read.NeedsConfirmation(p, 0) && !diff.NeedsConfirmation(p, 0) && p.Modes[apply] == Mode.Deny,
+                "status and export grant PWM reads but neither apply nor cleanup grants PWM writes");
+            Reject<UnauthorizedAccessException>(() => update.NeedsConfirmation(p, 0));
+            foreach (var action in Policy.Actions) p.Modes[action.Key] = Mode.Deny;
+            foreach (var op in copy.Required) p.Modes[op.Key] = Mode.Allow;
+            Check(!copy.NeedsConfirmation(p, 0) && !p.Modes.ContainsKey(verify),
+                "PWM verification uses existing offline grants only");
+            Reject<UnauthorizedAccessException>(() => update.NeedsConfirmation(p, 0));
+            foreach (var op in copy.Required)
+            {
+                p.Modes[op.Key] = Mode.Ask;
+                Check(copy.NeedsConfirmation(p, 0), "PWM verification asks for " + op.Key);
+                p.Modes[op.Key] = Mode.Deny;
+                Reject<UnauthorizedAccessException>(() => copy.NeedsConfirmation(p, 0));
+                p.Modes[op.Key] = Mode.Allow;
+            }
+            p.Modes[apply] = Mode.Ask;
+            Check(update.NeedsConfirmation(p, 0) && update.NeedsConfirmation(Policy.Decode(p.Encode()), 1),
+                "PWM write always asks and has no apply, cleanup or field dependency");
+            foreach (var op in update.Required)
+            {
+                var previous = p.Modes[op.Key];
+                p.Modes[op.Key] = Mode.Deny;
+                Reject<UnauthorizedAccessException>(() => update.NeedsConfirmation(p, 0));
+                p.Modes[op.Key] = previous;
+            }
+            p.Modes[apply] = Mode.Allow;
+            Check(p.Effective(update.Required[0], 0) == Mode.Deny, "forced PWM write grant cannot become effective");
+            Reject<InvalidDataException>(() => update.NeedsConfirmation(p, 0));
+            Reject<InvalidDataException>(() => p.Encode());
+            p.Modes[apply] = Mode.Ask;
+            p.RequireReview();
+            Check(p.Modes[apply] == Mode.Deny, "upgrade revokes PWM write access");
+            p.Modes[apply] = Mode.Ask;
+            Reject<UnauthorizedAccessException>(() => update.NeedsConfirmation(p, 0));
+        }
+
+        private static void CheckCleanupRequest(Policy p)
+        {
+            const string command = "cleanup", file = "Review/Approved.tsv";
+            var args = new[] { command, "--plc", "Main", "--retire", file };
+            var request = new Request(args);
+            Check(request.Cleanup && !request.Field && !request.Download && !request.VerifyTarget &&
+                !request.CompileTypes && !request.ReviewRetire && request.PlcName == "Main" &&
+                request.RetirePath == file && request.Sources.Length == 0 &&
+                request.Required.Select(a => a.Key).SequenceEqual(new[] { command, "retire", "trial", "archive", "compile" }),
+                "original cleanup is explicit and independent of apply and network grants");
+            foreach (var invalid in new[] {
+                new[] { command }, new[] { command, "--retire", file }, new[] { command, "--plc", "Main" },
+                new[] { command, "--plc", "Main", "--review-retire", file },
+                new[] { command, "--plc", "Main", "--retire" },
+                new[] { command, "--plc", "Main", "--retire", "../Other.tsv" },
+                new[] { command, "--plc", "Main", "--retire", "Input.scl" },
+                new[] { command, "--retire", file, "--plc", "Main" },
+                new[] { command, "--plc", "Main", "--compile-types", "--retire", file },
+                new[] { command, "--plc", "Main", "--retire", file, "--retire", file }
+            }) Reject<ArgumentException>(() => new Request(invalid));
+            foreach (var extra in new[] { "--stop", "--start", "--compile-types", "--plc", "--download",
+                "--review-retire", "--unknown", "scl:Import.scl", "tags:Input.xml", "trial-download", "" })
+                Reject<ArgumentException>(() => new Request(args.Concat(new[] { extra }).ToArray()));
+            Reject<ArgumentException>(() => new Request(args, new NetworkCard("Test", 1)));
+            foreach (var op in Policy.Actions.Where(a => !a.ConfirmOnly)) p.Modes[op.Key] = Mode.Allow;
+            p.Modes["retire"] = Mode.Ask;
+            Check(p.Modes[command] == Mode.Deny, "cleanup starts denied even with retire and apply");
+            Reject<UnauthorizedAccessException>(() => request.NeedsConfirmation(p, 0));
+            p.Modes[command] = Mode.Ask;
+            p.Modes["apply"] = Mode.Deny;
+            foreach (var op in Policy.Actions.Where(a => a.Field)) p.Modes[op.Key] = Mode.Deny;
+            Check(request.NeedsConfirmation(p, 0) && request.NeedsConfirmation(Policy.Decode(p.Encode()), 1),
+                "cleanup always asks, without requiring apply or field grants");
+            Reject<UnauthorizedAccessException>(() => request.NeedsConfirmation(p.ForPlc("Line"), 0));
+            foreach (var op in request.Required)
+            {
+                var previous = p.Modes[op.Key];
+                p.Modes[op.Key] = Mode.Deny;
+                Reject<UnauthorizedAccessException>(() => request.NeedsConfirmation(p, 0));
+                p.Modes[op.Key] = previous;
+            }
+            p.Modes[command] = Mode.Allow;
+            Check(p.Effective(request.Required[0], 0) == Mode.Deny, "forced cleanup grant cannot become effective");
+            Reject<InvalidDataException>(() => request.NeedsConfirmation(p, 0));
+            Reject<InvalidDataException>(() => p.Encode());
+            p.Modes[command] = Mode.Ask;
+            p.RequireReview();
+            Check(p.Modes[command] == Mode.Deny && p.Modes["retire"] == Mode.Deny, "review clears both deletion grants");
+            p.Modes[command] = p.Modes["retire"] = Mode.Ask;
+            Reject<UnauthorizedAccessException>(() => request.NeedsConfirmation(p, 0));
+        }
+
         private static void CheckRetireRequest(Policy p)
         {
             const string trial = "trial", download = "trial-download", retire = "--retire", review = "--review-retire";
@@ -211,7 +353,7 @@ namespace OpennessDesk
             Reject<ArgumentException>(() => ParseFor(download, types, retire, plan, type, block));
             Reject<ArgumentException>(() => ParseFor(download, "--start", retire, plan, retire, plan));
 
-            foreach (var op in Policy.Actions.Where(a => a.Key != "retire")) p.Modes[op.Key] = Mode.Allow;
+            foreach (var op in Policy.Actions.Where(a => !a.ConfirmOnly)) p.Modes[op.Key] = Mode.Allow;
             var ordinary = ParseFor(trial, block);
             Check(p.Modes["retire"] == Mode.Deny && ordinary.RetirePath == null && !ordinary.ReviewRetire &&
                 !ordinary.NeedsConfirmation(p, 0) && !audit.NeedsConfirmation(p, 0),
@@ -299,12 +441,14 @@ namespace OpennessDesk
                 unbound.Plcs[1] }, "Main");
             Reject<UnauthorizedAccessException>(() => plain.NeedsConfirmation(unbound, 99));
 
-            string v5 = Encoding.UTF8.GetString(p.Encode()).Replace("OpennessDesk/8\n", "OpennessDesk/5\n")
-                .Replace("retire=Deny\n", "");
+            string v5 = Encoding.UTF8.GetString(p.Encode()).Replace("OpennessDesk/9\n", "OpennessDesk/5\n")
+                .Replace("retire=Deny\n", "").Replace("cleanup=Deny\n", "").Replace("pwm-apply=Deny\n", "");
             Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(v5)));
             var previous = Policy.Decode(Encoding.UTF8.GetBytes(v5.Replace("trial-download=Allow\n", "")));
             Check(previous.Modes[command] == Mode.Deny && previous.Modes["download-software"] == Mode.Allow &&
-                previous.Until == p.Until && previous.Target == p.Target, "v5 grants cannot authorize trial downloads");
+                previous.Modes["cleanup"] == Mode.Deny && previous.Modes["pwm-apply"] == Mode.Deny &&
+                previous.Until == p.Until && previous.Target == p.Target,
+                "v5 grants cannot authorize trial downloads or cleanup");
             Reject<UnauthorizedAccessException>(() => plain.NeedsConfirmation(previous, 99));
         }
     }

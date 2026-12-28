@@ -62,7 +62,7 @@ namespace OpennessDesk
             }
             if (scope == "Original")
                 message += "  用 status 核对时，请确认原界面仍打开，PID、工程与 PLC 均相同。重开不能还原当时的内存状态。结构摘要不能证明内容相同或已回滚。" +
-                    (committed > 0 && saved != "Verified" ? "已有导入事务提交，请检查是否有部分修改。" : "") +
+                    (committed > 0 && saved != "Verified" ? "已有事务提交，请检查是否有部分修改。" : "") +
                     "不要直接保存、丢弃或重试。";
             try { write(message); }
             catch (Exception) { Warn(message); }
@@ -126,7 +126,8 @@ namespace OpennessDesk
         internal void Retire<T>(RetireRun retirement, IRetireStore store, Action guard, Func<string, T> open,
             Func<T, bool> canCommit, Action<T> commit) where T : IDisposable
         {
-            if (scope != "Copy") throw new UnauthorizedAccessException("禁止在原工程中退役块。");
+            if ((scope == "Original") != retirement.Original || !retirement.CanDelete)
+                throw new UnauthorizedAccessException("禁止跨工程执行或未经完整预检的退役操作。");
             Part("Retire", guard, open, () => retirement.Delete(store, guard), canCommit, commit);
         }
 

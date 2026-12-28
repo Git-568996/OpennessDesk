@@ -32,6 +32,9 @@ namespace OpennessDesk
                 case "instances": return "读取仿真实例";
                 case "search": return "搜索 PLC";
                 case "probe": return "核对设备";
+                case "pwm-status": return "读取 PWM 硬件";
+                case "pwm-preview": return "预览 PWM 差异";
+                case "pwm-verify": return "副本核验 PWM";
                 default: return Policy.Actions.FirstOrDefault(a => a.Key == key)?.Title ?? key;
             }
         }
@@ -62,7 +65,8 @@ namespace OpennessDesk
                 case "attached": result = "连接已释放"; break;
                 case "verified": result = "已核对"; break;
                 case "project": result = "工程状态"; break;
-                case "retire": result = "副本块退役"; break;
+                case "retire": result = key == "cleanup" && detail.StartsWith("retire scope=Original ", StringComparison.Ordinal)
+                    ? "原工程清理" : "副本块退役"; break;
                 case "copy": result = "试验副本"; break;
                 case "saved":
                     result = "已保存";

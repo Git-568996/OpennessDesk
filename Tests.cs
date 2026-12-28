@@ -128,6 +128,74 @@ namespace OpennessDesk
                 Check(pair.Single(e => e.To == db.Name).From == fb.Name &&
                     pair.Single(e => e.To == fb.Name).From == db.Name,
                     "a separate access by the owner survives declaration normalization");
+
+            const string member = "Scope=Member Depth=2 Source=State/Phase/Step";
+            const string read = "Location=Network7 ReferenceLocation=Line5";
+            var inner = new RetireBlock("Stage", "FB", 11, "", null, null);
+            var leaf = new RetireBlock("Step", "FB", 12, "", null, null);
+            var fc = new RetireBlock("Convert", "FC", 10, "", null, null);
+            RetireEdge Read(RetireBlock caller, Access access = Access.Read, bool direct = true,
+                bool root = false, bool joint = true, string position = read, Peer peer = Peer.LocalBlock) =>
+                PlcRetireStore.BlockEdges(db, caller, peer, root,
+                    new[] { (ReferenceType.UsedBy, access, position, direct) }, member, joint).Single();
+            var ownerRead = Read(fb);
+            Check(ownerRead.OwnerRead && !ownerRead.Reoriented && ownerRead.From == fb.Name &&
+                ownerRead.To == db.Name && ownerRead.Evidence.Contains(member) && ownerRead.Evidence.Contains(read) &&
+                ownerRead.Evidence == Read(fb).Evidence && ownerRead.Evidence != Read(fb, position: "Location=Network8").Evidence,
+                "owner read keeps the exact incoming member location");
+            foreach (var edge in new[] { Read(fb, direct: false), Read(fb, root: true), Read(fb, joint: false),
+                Read(fb, position: ""), Read(fc), Read(inner),
+                PlcRetireStore.BlockEdges(fb, db, Peer.LocalBlock, false,
+                    new[] { (ReferenceType.Uses, Access.Read, read, true) }, member, true).Single() })
+                Check(!edge.OwnerRead && !edge.Reoriented && edge.To == db.Name,
+                    "aliases, root, ordinary FB-side uses, different callers and legacy reads still block deletion");
+            foreach (var access in Enum.GetValues(typeof(Access)).Cast<Access>().Concat(new[] { (Access)999 }))
+                Check(Read(fb, access).OwnerRead == (access == Access.Read), "only explicit read " + access);
+            foreach (Peer peer in Enum.GetValues(typeof(Peer)))
+                if (peer != Peer.LocalBlock) Reject<InvalidDataException>(() => Read(fb, peer: peer));
+            var reads = PlcRetireStore.BlockEdges(db, fb, Peer.LocalBlock, false, new[] {
+                (ReferenceType.UsedBy, Access.Read, read, true), (ReferenceType.UsedBy, Access.Read, read, true),
+                (ReferenceType.UsedBy, Access.Write, read, true) }, member, true).ToArray();
+            Check(reads.Length == 3 && reads.Count(e => e.OwnerRead) == 2 && reads.All(e => e.To == db.Name),
+                "owner read multiplicity and independent write preserved");
+            Reject<InvalidDataException>(() => PlcRetireStore.BlockEdges(db, fb, Peer.LocalBlock, false, new[] {
+                (ReferenceType.UsedBy, Access.Read, read, true), (ReferenceType.Unknown, Access.Read, read, true) },
+                member, true).ToArray());
+            Check(RetireRelations.Direct(null, "", db, db.Name, fb, fb.Name) &&
+                RetireRelations.Direct(fb, fb.Name, db, db.Name, fb, fb.Name) &&
+                !RetireRelations.Direct(null, fb.Name, db, db.Name, fb, fb.Name) &&
+                !RetireRelations.Direct(fb, "\"Control\"", db, db.Name, fb, fb.Name) &&
+                !RetireRelations.Direct(inner, fb.Name, db, db.Name, fb, fb.Name), "alias requires exact local object");
+
+            var selected = new[] { db, fb, inner, leaf, fc }.ToDictionary(b => b.Name, StringComparer.Ordinal);
+            IEnumerable<RetireBlock> Nested(RetireBlock b) => b == fb ? new[] { inner } : new[] { fb, leaf };
+            string PathFor(RetireBlock d, RetireBlock b) => RetireRelations.InstancePath(d, b, selected, Nested);
+            Check(PathFor(db, leaf) == "FB#10→FB#11→FB#12" && PathFor(db, inner) == "FB#10→FB#11" &&
+                PathFor(db, fc) == null && PathFor(db, fb) == null &&
+                RetireRelations.InstancePath(db, leaf, selected, b => new[] { fb, inner }) == null &&
+                RetireRelations.InstancePath(db, leaf, selected, b => new[] {
+                    new RetireBlock("Step", "FB", 12, "", null, null) }) == null,
+                "multi-instance path needs independently verified local FB links and terminates on cycles");
+            RetireEdge NestedEdge(RetireBlock source, RetireBlock other, ReferenceType type,
+                Access access = Access.Declaration) =>
+                PlcRetireStore.BlockEdges(source, other, Peer.LocalBlock, true,
+                    new[] { (type, access, "Location=Interface", true) }, "Scope=Root", false, PathFor).Single();
+            foreach (var edge in new[] { NestedEdge(db, leaf, ReferenceType.InstanceType),
+                NestedEdge(leaf, db, ReferenceType.TypeInstance, Access.Multiinstance) })
+                Check(!edge.Reoriented && !edge.OwnerRead && edge.From == db.Name && edge.To == leaf.Name &&
+                    edge.Evidence.Contains("Path=FB#10→FB#11→FB#12"), "verified nested DB dependency keeps direction");
+            Reject<InvalidDataException>(() => NestedEdge(db, leaf, ReferenceType.TypeInstance));
+            Reject<InvalidDataException>(() => NestedEdge(leaf, db, ReferenceType.InstanceType));
+            Reject<InvalidDataException>(() => NestedEdge(db, leaf, ReferenceType.InstanceType, Access.Read));
+            Reject<InvalidDataException>(() => NestedEdge(db, leaf, ReferenceType.Unknown));
+            Reject<InvalidDataException>(() => PlcRetireStore.BlockEdges(db, leaf, Peer.LocalBlock, false,
+                new[] { (ReferenceType.InstanceType, Access.Declaration, "Location=Interface", true) },
+                "Scope=Root Name=\"Step\"", false, PathFor).ToArray());
+            Reject<InvalidDataException>(() => PlcRetireStore.BlockEdges(db, leaf, Peer.LocalBlock, true,
+                new[] { (ReferenceType.InstanceType, Access.Declaration, "Location=Alias", false) },
+                "Scope=Root", false, PathFor).ToArray());
+            selected.Remove(inner.Name);
+            Reject<InvalidDataException>(() => NestedEdge(db, leaf, ReferenceType.InstanceType));
         }
 
         private static void CheckPasswordBinding(DirectoryInfo directory)
@@ -466,7 +534,9 @@ namespace OpennessDesk
             Reject<InvalidDataException>(() => new Policy { SourceRoot = @"C:\" }.Validate(), "drive root");
             Reject<InvalidDataException>(() => new Policy { Project = @"C:\test.ap20" }.Validate(), "wrong version");
             foreach (var op in Policy.Actions)
-                Check(p.Modes[op.Key] == (op.Field || op.Key == "retire" ? Mode.Deny : Mode.Ask), "default " + op.Key);
+                Check(p.Modes[op.Key] == (op.Field || op.Key == "retire" || op.Key == "cleanup" || op.Key == "pwm-apply"
+                    ? Mode.Deny : Mode.Ask),
+                    "default " + op.Key);
             var status = Parse("status");
             Check(status.NeedsConfirmation(p, 0), "ask");
             p.Modes["status"] = Mode.Allow;
@@ -476,14 +546,14 @@ namespace OpennessDesk
             Reject<UnauthorizedAccessException>(() => Parse("probe").NeedsConfirmation(p, 0), "probe requires a bound PLC");
 
             p.IP = "192.0.2.42"; p.Mac = "02:00:00:00:00:42"; p.Adapter = "TEST"; p.Until = 100;
-            foreach (var op in Policy.Actions) p.Modes[op.Key] = Mode.Allow;
+            foreach (var op in Policy.Actions) p.Modes[op.Key] = op.ConfirmOnly ? Mode.Ask : Mode.Allow;
             var encoded = p.Encode();
             var text = Encoding.UTF8.GetString(encoded);
-            Check(text.StartsWith("OpennessDesk/8\n", StringComparison.Ordinal), "retirement permission version");
+            Check(text.StartsWith("OpennessDesk/9\n", StringComparison.Ordinal), "cleanup permission version");
             Check(!text.Contains("\nsearch=") && !text.Contains("\nadapters=") && !text.Contains("\nprobe="),
                 "no persisted discovery or verification grants");
             foreach (var prior in new[] { "OpennessDesk/1", "OpennessDesk/2", "OpennessDesk/3" })
-                Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(text.Replace("OpennessDesk/8", prior))),
+                Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(text.Replace("OpennessDesk/9", prior))),
                     "reject old authorization format " + prior);
             var loaded = Policy.Decode(encoded);
             loaded.Plcs[0].CpuType = "";
@@ -586,6 +656,7 @@ namespace OpennessDesk
             CheckConfirmations();
             CheckImportPlan(root.FullName);
             CheckRetirement(root.FullName);
+            CheckRetireTags();
             CheckReferenceTypes();
             CheckPermissions(root);
             foreach (var cmd in new[] { "start", "stop", "unknown", "apply", "compile --force",

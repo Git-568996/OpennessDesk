@@ -51,7 +51,7 @@ namespace OpennessDesk
             if (!string.Equals(Path.GetExtension(parts.Last()), ".tsv", StringComparison.OrdinalIgnoreCase) ||
                 parts.Any(s => Regex.IsMatch(s, @"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)",
                     RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)))
-                throw new ArgumentException("退役清单须为源文件根目录内的 .tsv 文件。");
+                throw new ArgumentException("清单须为源文件根目录内的 .tsv 文件。");
             return parts;
         }
 
@@ -100,6 +100,8 @@ namespace OpennessDesk
                     if (raw.Length != length) throw new IOException("退役清单读取不完整。");
                     batch.Retirement = RetirePlan.Parse(request, raw,
                         batch.items.Where(i => i.Category == "block").Select(i => i.Name));
+                    if (batch.Retirement.HasTags && batch.items.Any(i => i.Kind == "tags"))
+                        throw new InvalidDataException("包含单个标签退役的操作不能同时导入变量表。");
                     foreach (var item in batch.items.Where(i => i.BlockSlot != null))
                         if (batch.Retirement.Rows.Any(r => r.Slot == item.BlockSlot))
                             throw new InvalidDataException("导入 XML 与退役块编号冲突 " + item.BlockSlot);
@@ -108,7 +110,7 @@ namespace OpennessDesk
             return batch;
         }
 
-        private static string InputPath(DirectoryInfo root, string[] parts)
+        internal static string InputPath(DirectoryInfo root, string[] parts)
         {
             string path = root.FullName;
             Paths.RejectLink(path);
