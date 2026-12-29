@@ -362,7 +362,7 @@ namespace OpennessDesk
             foreach (TabPage page in tabs.TabPages)
             {
                 int index = tabs.TabPages.IndexOf(page);
-                string group = index == 0 ? "工作区" : index == 3 ? "现场管理" : index == 5 ? "系统" : null;
+                string group = index == 0 ? "工作区" : index == 2 ? "权限与目标" : index == 4 ? "系统" : null;
                 if (group != null)
                 {
                     rail.Controls.Add(new Label { Text = group, Font = Section, ForeColor = Muted, AutoSize = true });
@@ -459,8 +459,8 @@ namespace OpennessDesk
         }
 
         private static readonly Color[] Tiles = {
-            Color.FromArgb(37, 174, 108), Color.FromArgb(0, 135, 250), Color.FromArgb(100, 91, 221),
-            Color.FromArgb(0, 162, 183), Color.FromArgb(247, 135, 22), Color.FromArgb(163, 86, 215), Color.FromArgb(116, 126, 146)
+            Color.FromArgb(37, 174, 108), Color.FromArgb(0, 135, 250), Color.FromArgb(247, 135, 22),
+            Color.FromArgb(0, 162, 183), Color.FromArgb(163, 86, 215), Color.FromArgb(116, 126, 146)
         };
 
         // Small line symbols on a 24-point grid, independent of the Windows icon font version.
@@ -481,9 +481,11 @@ namespace OpennessDesk
                         g.DrawLine(p, 5, 10, 19, 10);
                         break;
                     case 2:
-                        g.DrawPolygon(p, new[] { new Point(5, 8), new Point(12, 4), new Point(19, 8), new Point(19, 16), new Point(12, 20), new Point(5, 16) });
-                        g.DrawLines(p, new[] { new Point(5, 8), new Point(12, 12), new Point(19, 8) });
-                        g.DrawLine(p, 12, 12, 12, 20);
+                        g.DrawArc(p, 8, 4, 8, 10, 180, 180);
+                        g.DrawLine(p, 8, 9, 8, 11);
+                        g.DrawLine(p, 16, 9, 16, 11);
+                        g.DrawRectangle(p, 6, 11, 12, 8);
+                        g.DrawLine(p, 12, 14, 12, 16);
                         break;
                     case 3:
                         g.DrawRectangle(p, 9, 4, 6, 5);
@@ -493,20 +495,13 @@ namespace OpennessDesk
                         g.DrawRectangle(p, 16, 15, 4, 4);
                         break;
                     case 4:
-                        g.DrawArc(p, 8, 4, 8, 10, 180, 180);
-                        g.DrawLine(p, 8, 9, 8, 11);
-                        g.DrawLine(p, 16, 9, 16, 11);
-                        g.DrawRectangle(p, 6, 11, 12, 8);
-                        g.DrawLine(p, 12, 14, 12, 16);
-                        break;
-                    case 5:
                         foreach (int y in new[] { 7, 12, 17 })
                         {
                             g.FillEllipse(Brushes.White, 4, y - 1, 2.5f, 2.5f);
                             g.DrawLine(p, 9, y, 19, y);
                         }
                         break;
-                    case 6:
+                    case 5:
                         g.DrawArc(p, 5, 5, 14, 14, 215, 285);
                         g.DrawLines(p, new[] { new Point(6, 5), new Point(6, 10), new Point(11, 10) });
                         break;

@@ -12,25 +12,22 @@
 2. 生成使用者时，上游类型若已改变、嵌套的 UDT 还需要编译，`GenerateBlocksFromSource` 可能先失败，后面的全软件编译没有机会执行。西门子说明了[外部源生成失败时的行为](https://docs.tia.siemens.cloud/r/en-us/v21/tia-portal-openness-api-for-automation-of-engineering-workflows/tia-portal-openness-api/functions-for-accessing-the-data-of-a-plc-device/blocks/generating-from-source-of-known-source-format)。还原会话与既有界面会话的依赖状态可能不同，现有证据不能确定具体差异、缓存行为或修改者。
 3. V21 的[事务规则](https://docs.tia.siemens.cloud/r/fr-fr/v21/tia-portal-openness-api-pour-l-automatisation-du-workflow-d-ingenierie/tia-portal-openness-api/fonctions-generales/traitement-des-transactions)禁止在事务内编译或保存。生成异常发生在请求提交前，正常释放时按事务规则撤销该事务内的修改。旧提示“未自动回滚”没有区分事务释放和主动用归档还原。未请求提交、事务已释放、工程是否标为已修改、是否写入磁盘分别核实。任何一个都不能代替其他三个。
 
-## 1.7.0 的导入权限
+## 2.0.0 的导入权限
 
-需要 AI 直接修改当前离线工程时，可用[直接导入](bridge.md)。`import` 只按输入内容申请对应的修改权限，默认不编译、不保存。附加 `--save` 另需工程保存权限，且开始时不得有未保存修改。以下说明适用于选择副本验证的流程。
+用 `permissions` 核对当前工程、PLC 和源文件根目录。`inspect` 只检查输入文件，不连接博图，也不需要操作权限。[直接导入](bridge.md)的 `import` 默认不编译、不保存。附加 `--save` 沿用本次导入权限，开始时不得有未保存修改。
 
-用 `permissions` 核对当前工程、PLC 和源文件根目录。`inspect` 只检查输入文件，不连接博图。只运行带导入文件的 `trial` 时，需要工程归档 `archive`、副本验证 `trial` 和副本修改 `copy-edit`，无需原工程修改或编译权限。
-
-`apply` 先验证副本再写回，除上述三项外，还需要编译原工程 `compile`、工程保存 `save` 以及本批输入对应的权限。
-
-| 导入内容 | 原工程修改权限 |
+普通 `trial` 在副本验证，`apply` 先验证副本再写回原工程。两者都实际编译，均需要离线编译下载 `deploy`，有输入时还需下表中的对应权限。副本和原工程共用离线权限，授权后请按任务选对命令。另有[按已绑定目标试编副本](bridge.md#按已绑定目标试编副本)，使用仿真或实机权限。
+| 导入内容 | 离线修改权限 |
 | --- | --- |
-| 程序块、类型或变量表（`scl`、`udt`、`block`、`type`、`tags`） | 代码修改 `code-edit` |
-| 仅 OPC UA 接口（`ua`） | 组态配置 `configure` |
-| 两类混合 | `code-edit` 和 `configure` |
+| 程序块、类型或变量表（`scl`、`udt`、`block`、`type`、`tags`） | 代码修改 `program` |
+| 仅 OPC UA 接口（`ua`） | 硬件组态 `hardware` |
+| 两类混合 | `program` 和 `hardware` |
 
-任一必需项被禁止即中止。全部直接授权时工具不再要求确认，包括分段导入及组态配置。若有权限设为“每次确认”，同一请求合并确认一次。`apply` 不接受退役选项。删除可按任务选择[直接删除](bridge.md)或[受审清单流程](retire.md)。
+任一必需项被禁止即中止。全部直接授权时工具不再要求确认，包括分段导入及硬件组态。若有权限设为“每次确认”，同一请求合并确认一次。`apply` 不接受退役选项。删除可按任务选择[直接删除](bridge.md)或[受审清单流程](retire.md)。
 
 ## 可选的类型编译
 
-按[输入示例](../README.md#引用的-udt-需要先编译)使用 `--compile-types`。该选项仅用于 `inspect`、`trial` 和 `apply`。分段写回包含类型导入，因此必需 `code-edit`。若后段还包含 `ua`，另需 `configure`。分段写回分两次提交，后段失败时，前段改动可能已留在原工程。普通导入仍用一个事务。
+按[输入示例](../README.md#引用的-udt-需要先编译)使用 `--compile-types`。该选项仅用于 `inspect`、`trial` 和 `apply`。分段写回包含类型导入，因此需要 `program` 和 `deploy`。若后段还包含 `ua`，另需 `hardware`。分段写回分两次提交，后段失败时，前段改动可能已留在原工程。普通导入仍用一个事务。
 
 - 副本和原工程都使用同一输入快照、相同编号及顺序。先在一个事务中导入连续的前置类型，正常提交并释放后调用 [V21 支持的 PLC 类型组编译](https://docs.tia.siemens.cloud/r/zh-cn/v21/tia-portal-openness-%E7%94%A8%E4%BA%8E%E5%B7%A5%E7%A8%8B%E7%BB%84%E6%80%81%E5%B7%A5%E4%BD%9C%E6%B5%81%E8%87%AA%E5%8A%A8%E5%8C%96%E7%9A%84-api/tia-portal-openness-api/%E9%A1%B9%E7%9B%AE%E5%92%8C%E9%A1%B9%E7%9B%AE%E6%95%B0%E6%8D%AE%E7%9A%84%E5%8A%9F%E8%83%BD/%E7%BC%96%E8%AF%91%E9%A1%B9%E7%9B%AE)，检查错误、警告和类型一致性。再在第二个事务中导入其余对象。两段各自检查已有块的身份，在同一次工程独占访问内执行。
 - 两段间不调用保存。最终仍须通过全软件编译、对象一致性检查和副本验证。副本重开复编通过才进入原工程。原工程编译后再与副本核对清单，符合要求才调用保存并复核、生成最终归档。
@@ -50,13 +47,11 @@
 | `Save=NotCalled / Called / Returned / Verified` | 依次表示尚未调用、已调用但结果不明、已返回但复核未完成、已返回且复核干净。最终归档失败也可能已经保存 |
 | `Modified=True / False / Unknown` | 对应采样点有未保存改动、未标为已修改、无法核实。正常写回的中间阶段可能为 True |
 
-对失败后的原工程，在现有权限允许时用 `status` 只读复核。核对界面进程 PID、工程路径和 PLC，确认仍是原会话。若看到 `Open offline in private TIA` 或 PID 变化，不能用重开后的状态推断之前的内存内容。1.7.0 可以用 `export --plc Lab --current` 在不保存的情况下导出当前界面会话的快照。须有 `export` 权限。请勿仅为解除普通导出的限制而保存。
+对失败后的原工程，用 `status` 只读复核。核对界面进程 PID、工程路径和 PLC，确认仍是原会话。若看到 `Open offline in private TIA` 或 PID 变化，不能用重开后的状态推断之前的内存内容。也可用 `export --plc Lab --current` 在不保存的情况下导出当前界面会话的快照。请勿仅为解除普通导出的限制而保存。
 
 `StructureSHA256` 是按类别、编号、名称和一致性排序的块与 UDT 元数据摘要。比较同一 PLC、同一版本输出。它不覆盖源码、XML、组路径、变量表、硬件或其他 PLC。摘要相同不能证明回滚完成，摘要不同也不能据此认定修改者。原工程仍为 `Modified=True` 或结果不明时，保留现场，由操作者对照归档检查来源和范围，决定如何处理。工具不会主动保存、关闭已附加的工程、执行撤销或用归档覆盖。
 
 ## 离线验证与剩余实测
-
-使用合成类型和块、模拟事务及权限执行回归。本地 SDK 构建通过 739 项离线检查，仓库缓存组件构建通过 528 项托管检查。两次各通过 150 项隐藏窗口检查，构建产物哈希相同。检查项存在重叠。
 
 模拟模型特意让副本的依赖已就绪、原工程的依赖未就绪，验证默认方式失败后没有请求提交或保存，分段方式依次释放事务、编译类型、导入后段、最终编译及保存一次。另覆盖提交被拒、事务释放异常、警告、撤权、清单不符、记录异常、保存结果未知及最终归档失败。模拟验证了工具的调用顺序，不能证明真实博图的依赖状态或脏标记来源。
 

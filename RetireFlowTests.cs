@@ -56,6 +56,41 @@ namespace OpennessDesk
                 RetirePlan.Parse(request, Encoding.UTF8.GetBytes(text), Array.Empty<string>());
             RetireRun Preview(string text) => new RetireRun(Parse(review, text), review, copy, "Lab", log.Add);
 
+            // Fake getters only. Calling the real getter on an unavailable
+            // reference could terminate the remote process before we can catch.
+            int reads = 0;
+            object proxy = new object();
+            object Map() { ++reads; return proxy; }
+            var valid = ("Uses", "Read", "", "@Reader ▶ Ln: 3 Cl: 4");
+            var missing = ("TypeInstance", "Declaration", "", "[Location not available]");
+            foreach (var device in new[] { null, "", " ", "[Device not available]" })
+                Reject<InvalidDataException>(() => CrossReferenceGuard.Read("Sample", device, "Reader", new[] { valid }, Map));
+            foreach (var name in new[] { null, "", "[对象不可用]", " [Object not available] ", "[nicht verfügbar]" })
+                Reject<InvalidDataException>(() => CrossReferenceGuard.Read("Sample", "Lab", name, new[] { valid }, Map));
+            Reject<InvalidDataException>(() => CrossReferenceGuard.Read("Sample", "Lab", "Reader", null, Map));
+            Reject<InvalidDataException>(() => CrossReferenceGuard.Read("Sample", "Lab", "Reader",
+                Array.Empty<(string, string, string, string)>(), Map));
+            foreach (var bad in new[] { missing, ("UsedBy", "Read", "[位置不可用]", ""), ("UsedBy", "Write", "", "") })
+                Reject<InvalidDataException>(() => CrossReferenceGuard.Read("Sample", "Lab", "Reader",
+                    new[] { valid, bad }, Map));
+            var unavailable = TypeGraph();
+            unavailable.Locations = name => {
+                if (name == "Sample")
+                    CrossReferenceGuard.Read(name, "", "[对象不可用]", new[] { valid, missing }, Map);
+                return Array.Empty<RetireEdge>();
+            };
+            var blocked = Preview(selection);
+            Reject<InvalidDataException>(() => blocked.Inspect(unavailable, false));
+            Check(reads == 0 && !blocked.CanDelete && unavailable.Deleted.Count == 0 &&
+                log.Any(s => s.Contains("Check=Rejected Query=UDT#Sample") && s.Contains("Peer=Unresolved") &&
+                    s.Contains("Underlying=NotRead") && s.Contains("Locations=2") && s.Contains("ReferenceType=Uses") &&
+                    s.Contains("ReferenceType=TypeInstance Access=Declaration") && s.Contains(Uri.EscapeDataString(missing.Item4))),
+                "unavailable type instance fails closed with evidence before any proxy access");
+            Reject<InvalidOperationException>(() => blocked.PublishReview(dest));
+            Check(CrossReferenceGuard.Read("Sample", "Lab", "Reader", new[] { valid }, Map) == proxy && reads == 1,
+                "ordinary metadata permits exactly one mapping");
+            log.Clear();
+
             var retained = TypeGraph();
             retained.Edges.Add(("Ledger", "Buffer"));
             retained.Edges.Add(("Shared", "Sample"));

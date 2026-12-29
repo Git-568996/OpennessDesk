@@ -135,7 +135,7 @@ namespace OpennessDesk
             }
         }
 
-        private static IEnumerable<DeviceItem> Walk(DeviceItem item) =>
+        internal static IEnumerable<DeviceItem> Walk(DeviceItem item) =>
             new[] { item }.Concat(item.DeviceItems.SelectMany(Walk));
 
         internal static TargetForSoftwareSelections SoftwareTarget(BindingKind kind)

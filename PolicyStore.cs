@@ -15,10 +15,10 @@ namespace OpennessDesk
     {
         private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
         private const string V7 = "OpennessDesk/7\n", V8 = "OpennessDesk/8\n", V9 = "OpennessDesk/9\n",
-            V10 = "OpennessDesk/10\n", Current = Policy.Format + "\n";
+            V10 = "OpennessDesk/10\n", V11 = "OpennessDesk/11\n", Current = Policy.Format + "\n";
         private static readonly byte[] Header = Utf8.GetBytes(Current);
         private static readonly byte[] Prefix = Utf8.GetBytes("OpennessDesk/");
-        private static readonly string[] Formats = { Current, V10, V9, V8, V7 };
+        private static readonly string[] Formats = { Current, V11, V10, V9, V8, V7 };
         private readonly string file, exe, home;
 
         internal PolicyStore(string file, string exe)
@@ -146,7 +146,8 @@ namespace OpennessDesk
             var lines = Utf8.GetString(grants).Split('\n');
             const int offset = 6;
             var actions = format == V7 ? Policy.BeforeRetire : format == V8 ? Policy.V8Actions :
-                format == V9 ? Policy.V9Actions : format == V10 ? Policy.V10Actions : Policy.Actions;
+                format == V9 ? Policy.V9Actions : format == V10 ? Policy.V10Actions :
+                format == V11 ? Policy.V11Actions : Policy.Actions;
             Require(lines.Length == offset + actions.Length && Regex.IsMatch(lines[0], @"\A[0-9a-f]{32}\z"));
             string id = lines[0];
             var project = Load(Project(id));

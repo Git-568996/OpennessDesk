@@ -8,12 +8,12 @@
 
 | 命令示例 | 工具权限 | 行为 |
 | --- | --- | --- |
-| `& $desk pwm-status --plc Bench` | `status`、`export` | 读取原工程，输出字段、来源、缺失项及原始证据。返回 0 仅表示已生成报告 |
-| `& $desk pwm-preview --plc Bench Pwm.tsv` | 同上 | 对比当前值和目标值，列出缺失项、冲突及不允许的变化，不归档、不编译 |
-| `& $desk pwm-verify --plc Bench Pwm.tsv` | `status`、`export`、`archive`、`trial` | 归档，在全新还原副本编译硬件与软件、保存、关闭、重开，逐项核对。不会把清单写入副本 |
-| `& $desk pwm-apply --plc Bench Pwm.tsv` | 核验的全部权限及 `configure`、`compile` | 要求原工程界面已打开。本版没有可验证的 G2 写入映射，即使授权也只预检，返回非零，不开启写事务 |
+| `& $desk pwm-status --plc Bench` | 无 | 读取原工程，输出字段、来源、缺失项及原始证据。返回 0 仅表示已生成报告 |
+| `& $desk pwm-preview --plc Bench Pwm.tsv` | 无 | 对比当前值和目标值，列出缺失项、冲突及不允许的变化，不归档、不编译 |
+| `& $desk pwm-verify --plc Bench Pwm.tsv` | 离线编译下载 `deploy` | 归档，在全新还原副本编译硬件与软件、保存、关闭、重开，逐项核对。不会把清单写入副本 |
+| `& $desk pwm-apply --plc Bench Pwm.tsv` | 离线硬件组态 `hardware` 和编译下载 `deploy` | 要求原工程界面已打开。本版没有可验证的 G2 写入映射，即使授权也只预检，返回非零，不开启写事务 |
 
-`pwm-apply` 归入“组态配置”权限 `configure`，默认禁止。1.7.0 支持直接授权，全部依赖为 `Allow` 时工具不再弹窗，有 `Ask` 时同一请求合并确认一次。授权不会增加已核实的硬件字段。**仅核对 PWM 时无需开放组态配置、代码修改、副本修改、原工程编译或保存权限。** `pwm-verify` 在副本内的编译与保存由“副本验证”权限 `trial` 覆盖。
+2.0.0 没有单独的 PWM 权限。只读取证据或预览差异时可保持九项操作权限全部禁止。`pwm-verify` 会在还原副本内编译，需 `deploy`。`pwm-apply` 即使获准也无法补齐缺失的参数映射，仍会中止。其他公开接口的可用范围见[硬件组态](hardware.md)。
 
 全部命令只选一台已绑定 PLC。不接受用户提供的工程、副本、设备属性名、导入、清理、下载或启停参数。不会改动用户程序、就绪标志或其他输出逻辑。没有调用内部接口或操作博图界面。
 

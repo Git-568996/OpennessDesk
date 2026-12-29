@@ -425,7 +425,7 @@ namespace OpennessDesk
                     !Policy.Actions.Any(a => a.Key == request.Command), "no discovery permission " + request.Command);
             }
             Check(!adapters.NeedsConfirmation(p, 0), "adapter listing independent of status confirmation");
-            p.Modes["status"] = Mode.Deny;
+            Check(!Parse("status").NeedsConfirmation(p, 0), "offline read without mutation rights");
             Check(!adapters.NeedsConfirmation(p, 0), "adapter listing independent of status denial");
             Reject<InvalidDataException>(() => search.NeedsConfirmation(p, 0), "search needs selected adapter");
             var card = new NetworkCard("Draft", 4);
@@ -441,13 +441,15 @@ namespace OpennessDesk
             Reject<InvalidDataException>(p.Validate, "search needs a PLC name");
             p.Plcs[0].Name = "ExampleController";
             p.Until = 100;
+            p.Modes["physical-deploy"] = Mode.Allow;
             var loaded = Policy.Decode(p.Encode());
             Check(search.SearchCard(loaded).Matches("TEST", 2) && !search.NeedsConfirmation(loaded, 99),
                 "search by interface without IP, MAC or CPU type");
             foreach (var op in Policy.Actions.Where(a => a.Field))
             {
                 loaded.Modes[op.Key] = Mode.Ask;
-                Reject<InvalidDataException>(loaded.Validate, "target required for " + op.Key);
+                loaded.Validate();
+                Reject<UnauthorizedAccessException>(() => probe.NeedsConfirmation(loaded, 99), "binding required for " + op.Key);
                 loaded.Modes[op.Key] = Mode.Deny;
             }
             loaded.IP = "192.0.2.42";
@@ -463,12 +465,12 @@ namespace OpennessDesk
             foreach (var request in new[] { adapters, search })
                 Reject<InvalidDataException>(() => request.NeedsConfirmation(loaded, 99), "project required for " + request.Command);
             loaded.Project = project;
-            Check(!probe.NeedsConfirmation(loaded, 99), "bound target can be verified with all field grants denied");
-            foreach (var cmd in new[] { "status", "download-changes", "download-software", "download-all" })
-                Reject<UnauthorizedAccessException>(() => Parse(cmd).NeedsConfirmation(loaded, 99), "discovery does not grant " + cmd);
-            loaded.Modes["download-all"] = Mode.Allow;
-            Check(!search.NeedsConfirmation(loaded, 100) && !adapters.NeedsConfirmation(loaded, 100) &&
-                !probe.NeedsConfirmation(loaded, 100), "discovery and verification unaffected by field expiry");
+            Reject<UnauthorizedAccessException>(() => probe.NeedsConfirmation(loaded, 99), "bound target still needs deploy");
+            loaded.Modes["physical-deploy"] = Mode.Allow;
+            Check(!probe.NeedsConfirmation(loaded, 99), "bound deploy");
+            Check(!adapters.NeedsConfirmation(loaded, 100), "offline reads outlive online grants");
+            foreach (var req in new[] { probe, search, Parse("download-all") })
+                Reject<UnauthorizedAccessException>(() => req.NeedsConfirmation(loaded, 100), "expired field authorization");
         }
 
         private static void CheckPlcs(string project)
@@ -497,6 +499,7 @@ namespace OpennessDesk
             var search = Parse("search", "--plc", "Main");
             Check(!Parse("adapters", "--plc", "Main").NeedsConfirmation(main, 0), "list adapters for a second PLC");
             Reject<InvalidDataException>(() => search.NeedsConfirmation(main, 0), "cannot borrow default adapter");
+            p.Modes["physical-deploy"] = Mode.Allow;
             var preview = new Request(new[] { "search", "--plc", "Main" }, new NetworkCard("Draft", 4));
             Reject<UnauthorizedAccessException>(() => preview.NeedsConfirmation(p, 0), "draft adapter still requires the selected PLC");
             Check(!preview.NeedsConfirmation(main, 0) && preview.SearchCard(main).Matches("Draft", 4) &&
@@ -508,7 +511,6 @@ namespace OpennessDesk
                 "download-all --stop --plc Main", "apply --plc Main", "trial scl:examples/Echo.scl --plc Sub" })
                 Reject<ArgumentException>(() => Parse(text.Split(' ')), text);
 
-            main.Modes["status"] = Mode.Allow;
             Check(!status.NeedsConfirmation(main, 0) && !Parse("status").NeedsConfirmation(p, 0),
                 "offline permission shared before binding addresses");
             p.IP = "192.0.2.42";
@@ -517,10 +519,8 @@ namespace OpennessDesk
             Check(!status.NeedsConfirmation(main, 0), "unbound PLC still supports offline work");
             Reject<UnauthorizedAccessException>(() => Parse("probe", "--plc", "Main").NeedsConfirmation(main, 0),
                 "no implicit use of default target");
-            p.Modes["archive"] = p.Modes["stop"] = Mode.Allow;
             foreach (var key in new[] { "download-changes", "download-software", "download-all" })
             {
-                p.Modes[key] = Mode.Allow;
                 var download = Parse(key, "--plc", "Main", "--stop");
                 Check(download.PlcName == "Main" && download.Includes("stop") && download.VerifyTarget &&
                     download.Includes("archive"), "explicit PLC preserves download dependencies");
@@ -557,7 +557,7 @@ namespace OpennessDesk
             var request = Parse("download-all", "--plc", "Main", "--stop");
             Check(!request.NeedsConfirmation(selected, 99), "shared grants apply to bound second PLC");
             Reject<UnauthorizedAccessException>(() => request.NeedsConfirmation(selected, 100), "shared expiry");
-            restored.Modes["stop"] = Mode.Deny;
+            restored.Modes["physical-deploy"] = Mode.Deny;
             Reject<UnauthorizedAccessException>(() => request.NeedsConfirmation(selected, 99), "shared revocation");
         }
 
@@ -579,23 +579,22 @@ namespace OpennessDesk
             Reject<InvalidDataException>(() => new Policy { SourceRoot = @"C:\" }.Validate(), "drive root");
             Reject<InvalidDataException>(() => new Policy { Project = @"C:\test.ap20" }.Validate(), "wrong version");
             foreach (var op in Policy.Actions)
-                Check(p.Modes[op.Key] == (op.Field || op.Key == "copy-edit" || op.Key == "code-edit" ||
-                    op.Key == "configure" || op.Key == "save"
-                    ? Mode.Deny : Mode.Ask),
-                    "default " + op.Key);
+                Check(p.Modes[op.Key] == Mode.Deny, "default " + op.Key);
             var status = Parse("status");
-            Check(status.NeedsConfirmation(p, 0), "ask");
-            p.Modes["status"] = Mode.Allow;
-            Check(!status.NeedsConfirmation(p, 0), "allow");
-            p.Modes["status"] = Mode.Deny;
-            Reject<UnauthorizedAccessException>(() => status.NeedsConfirmation(p, 0), "deny");
+            Check(!status.NeedsConfirmation(p, 0), "offline status");
+            p.Modes["deploy"] = Mode.Ask;
+            Check(Parse("compile").NeedsConfirmation(p, 0), "ask");
+            p.Modes["deploy"] = Mode.Allow;
+            Check(!Parse("compile").NeedsConfirmation(p, 0), "allow");
+            p.Modes["deploy"] = Mode.Deny;
+            Reject<UnauthorizedAccessException>(() => Parse("compile").NeedsConfirmation(p, 0), "deny");
             Reject<UnauthorizedAccessException>(() => Parse("probe").NeedsConfirmation(p, 0), "probe requires a bound PLC");
 
             p.IP = "192.0.2.42"; p.Mac = "02:00:00:00:00:42"; p.Adapter = "TEST"; p.Until = 100;
             foreach (var op in Policy.Actions) p.Modes[op.Key] = Mode.Allow;
             var encoded = p.Encode();
             var text = Encoding.UTF8.GetString(encoded);
-            Check(text.StartsWith("OpennessDesk/11\n", StringComparison.Ordinal), "independent save permission version");
+            Check(text.StartsWith("OpennessDesk/12\n", StringComparison.Ordinal), "target matrix version");
             Check(!text.Contains("\nsearch=") && !text.Contains("\nadapters=") && !text.Contains("\nprobe="),
                 "no persisted discovery or verification grants");
             foreach (var prior in new[] { "OpennessDesk/1", "OpennessDesk/2", "OpennessDesk/3", "OpennessDesk/8",
@@ -604,7 +603,7 @@ namespace OpennessDesk
                     "reject old authorization format " + prior);
             var loaded = Policy.Decode(encoded);
             loaded.Plcs[0].CpuType = "";
-            Reject<InvalidDataException>(loaded.Validate, "field requires CPU identity");
+            Reject<UnauthorizedAccessException>(() => Parse("probe").NeedsConfirmation(loaded, 1), "field requires CPU identity");
             loaded.Plcs[0].CpuType = p.CpuType;
             Check(loaded.Target == p.Target && loaded.Until == 100 && loaded.Project == p.Project &&
                 loaded.PlcName == p.PlcName && loaded.CpuType == p.CpuType && loaded.SourceRoot == p.SourceRoot,
@@ -622,20 +621,21 @@ namespace OpennessDesk
                 var plain = Parse(key);
                 Check(plain.VerifyTarget && plain.Required.Length == 2 && plain.Includes(key) &&
                     plain.Includes("archive"), "plain download verifies target with only download and archive grants");
-                loaded.Modes["start"] = Mode.Ask;
-                Check(req.NeedsConfirmation(loaded, 99), "dependent ask");
-                loaded.Modes["stop"] = Mode.Deny;
-                Reject<UnauthorizedAccessException>(() => req.NeedsConfirmation(loaded, 99), "deny overrides ask");
-                Check(!plain.NeedsConfirmation(loaded, 99), "optional start/stop");
-                loaded.Modes["stop"] = loaded.Modes["start"] = Mode.Allow;
+                loaded.Modes["physical-deploy"] = Mode.Ask;
+                Check(req.NeedsConfirmation(loaded, 99) && plain.NeedsConfirmation(loaded, 99), "one target grant with and without stop/start");
+                loaded.Modes["physical-deploy"] = Mode.Deny;
+                Reject<UnauthorizedAccessException>(() => req.NeedsConfirmation(loaded, 99), "deploy denied");
+                Reject<UnauthorizedAccessException>(() => plain.NeedsConfirmation(loaded, 99), "plain deploy denied");
+                loaded.Modes["physical-deploy"] = Mode.Allow;
             }
             Check(!status.NeedsConfirmation(loaded, 101), "offline unaffected by expiry");
             var apply = Parse("apply", "scl:examples/Echo.scl");
             Check(apply.Sources.Length == 1 && apply.Required.Select(a => a.Key).SequenceEqual(
                 new[] { "code-edit", "copy-edit", "trial", "compile", "archive", "save" }), "apply prerequisites");
-            loaded.Modes["archive"] = Mode.Deny;
-            foreach (var req in new[] { apply, Parse("trial"), Parse("compile"), Parse("download-all") })
-                Reject<UnauthorizedAccessException>(() => req.NeedsConfirmation(loaded, 99), "archive required");
+            loaded.Modes["deploy"] = Mode.Deny;
+            foreach (var req in new[] { apply, Parse("trial"), Parse("compile") })
+                Reject<UnauthorizedAccessException>(() => req.NeedsConfirmation(loaded, 99), "offline compile required");
+            Check(!Parse("download-all").NeedsConfirmation(loaded, 99), "independent field grant");
             foreach (var ip in new[] { "", "192.0.2.999", "127.0.0.1", "::1", "224.1.2.3", "0.0.0.0", "192.0.002.1" })
                 Reject<InvalidDataException>(() => { loaded.IP = ip; loaded.Validate(); }, ip);
             loaded.IP = p.IP;
@@ -687,6 +687,18 @@ namespace OpennessDesk
 
         public static int Main(string[] args)
         {
+            try { return RunSuite(args); }
+            catch (Exception failure)
+            {
+                // A missing dependency may prevent the CLR from formatting a stack trace.
+                for (var ex = failure; ex != null; ex = ex.InnerException)
+                    Console.Error.WriteLine(ex.GetType().Name + " " + ex.Message);
+                try { Console.Error.WriteLine(failure.StackTrace); } catch (Exception) { }
+                return 1;
+            }
+        }
+        private static int RunSuite(string[] args)
+        {
             if (args.Length != 1 || !Path.IsPathRooted(args[0])) throw new ArgumentException("Expected an absolute test directory");
             var root = new DirectoryInfo(args[0]);
             if (!root.Exists || (root.Attributes & FileAttributes.ReparsePoint) != 0 ||
@@ -697,12 +709,14 @@ namespace OpennessDesk
             CheckPasswordBinding(root);
             CheckSessionSelection(root);
             CheckTargets();
-            CheckBindings(root.FullName);
             CheckUpgrade(root.FullName);
             CheckSplit(root.FullName);
             CheckConfirmations();
             CheckImportPlan(root.FullName);
             CheckBridge(root.FullName);
+            CheckHardwareOps();
+            CheckRuntimeOps();
+            CheckProgramOps(root.FullName);
             CheckDirectDelete();
             CheckRetirement(root.FullName);
             CheckRetireTags();
@@ -713,6 +727,7 @@ namespace OpennessDesk
                 "probe --start", "status --yes", "download-software --yes", "download-all --stop --stop" })
                 Reject<ArgumentException>(() => Parse(cmd.Split(' ')), cmd);
             CheckImports(root);
+            CheckBindings(root.FullName);
             Console.WriteLine("PASS " + checks + " offline checks");
             return 0;
         }

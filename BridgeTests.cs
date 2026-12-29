@@ -44,30 +44,30 @@ namespace OpennessDesk
                     p.Modes[grant] = Mode.Allow;
                 }
                 Reject<UnauthorizedAccessException>(() => req.NeedsConfirmation(p.ForPlc("Local"), 1));
-                Check(Program.ConfirmationTitle(req) == req.Bridge.Title && req.Bridge.Save == grants.Contains("save"),
+                Check(Program.ConfirmationTitle(req) == req.Bridge.Title && req.Bridge.Save == (req.Command == "save" || input.Contains(" --save")),
                     "bridge confirmation matches requested effect");
                 return req;
             }
-            var remove = Direct("delete --plc Bench --object FB:1:Old --object UDT:Line", "code-edit");
+            var remove = Direct("delete --plc Bench --object FB:1:Old --object UDT:Line", "program");
             var snapshot = new Request(new[] { "export", "--plc", "Bench", "--current" });
             Check(snapshot.ExportCurrent && !new Request(new[] { "export" }).ExportCurrent &&
-                !snapshot.NeedsConfirmation(Grants(real, "export"), 1), "read current session with export permission");
-            Reject<UnauthorizedAccessException>(() => snapshot.NeedsConfirmation(Grants(real, "status"), 1));
-            var persist = Direct("delete --plc Bench --save --object FC:9", "code-edit", "save");
-            var read = Direct("references --plc Bench --object Tag:Group/Table:Ready", "status");
+                !snapshot.NeedsConfirmation(Grants(real), 1), "read current session without separate permission");
+            Check(!snapshot.RequiredFor(Grants(real)).Any(), "read without grant");
+            var persist = Direct("delete --plc Bench --save --object FC:9", "program");
+            var read = Direct("references --plc Bench --object Tag:Group/Table:Ready");
             Check(remove.Bridge.Summary.Contains("FB:1:Old") && read.Bridge.Summary.Contains("Group/Table:Ready") &&
                 !read.Bridge.Summary.Contains("直接删除"), "summary distinguishes references from mutation");
             remove.Bridge.ValidateStart(true, null);
             Reject<InvalidOperationException>(() => persist.Bridge.ValidateStart(true, null));
             persist.Bridge.ValidateStart(false, null);
-            Direct("save --plc Bench", "save").Bridge.ValidateStart(true, null);
-            Check(Direct("compile-only --plc Bench", "compile").Bridge.CompileScope == "PlcSoftware" &&
-                Direct("compile-only --plc Bench --types", "compile").Bridge.CompileScope == "TypeGroup" &&
-                Direct("compile-only --plc Bench --save --hardware", "compile", "save").Bridge.CompileScope == "CPU.DeviceItem",
+            Direct("save --plc Bench", "hardware", "program").Bridge.ValidateStart(true, null);
+            Check(Direct("compile-only --plc Bench", "deploy").Bridge.CompileScope == "PlcSoftware" &&
+                Direct("compile-only --plc Bench --types", "deploy").Bridge.CompileScope == "TypeGroup" &&
+                Direct("compile-only --plc Bench --save --hardware", "deploy").Bridge.CompileScope == "CPU.DeviceItem",
                 "select compiler without implicit archive, save or copy");
-            Direct("import --plc Bench ua:Page.xml:Port", "configure");
-            Direct("import --plc Bench --save scl:Echo.scl ua:Page.xml:Port tags:Table.xml", "code-edit", "configure", "save");
-            var import = Direct("import --plc Bench scl:Echo.scl", "code-edit");
+            Direct("import --plc Bench ua:Page.xml:Port", "hardware");
+            Direct("import --plc Bench --save scl:Echo.scl ua:Page.xml:Port tags:Table.xml", "hardware", "program");
+            var import = Direct("import --plc Bench scl:Echo.scl", "program");
             File.WriteAllText(Path.Combine(root.FullName, "Echo.scl"), "FUNCTION_BLOCK \"Echo\"\r\nBEGIN\r\nEND_FUNCTION_BLOCK", Encoding.UTF8);
             var inputs = Imports.Load(import, root);
             import.Bridge.ValidateStart(true, inputs);
@@ -75,6 +75,9 @@ namespace OpennessDesk
             Reject<UnauthorizedAccessException>(() => import.Bridge.ValidateStart(true, null));
             Reject<UnauthorizedAccessException>(() => inputs.RequirePermissions(
                 new Request(new[] { "import", "--plc", "Bench", "ua:Page.xml:Port" })));
+            foreach (var command in new[] { "trial --plc Bench", "trial --plc Bench --bound", "trial-download --plc Local" })
+                Reject<UnauthorizedAccessException>(() => inputs.RequirePermissions(
+                    new Request((command + " ua:Page.xml:Port").Split(' '))));
             foreach (string invalid in new[] { "export --current", "archive --plc Bench --current", "export --plc Bench --current --save",
                 "delete --object OB:1", "save", "save --plc Bench --save",
                 "import --plc Bench", "import --plc Bench --retire Plan.tsv", "import --plc Bench --compile-types udt:Record.udt",
@@ -89,8 +92,8 @@ namespace OpennessDesk
                 foreach (var target in new[] { soft, tcp, real })
                 {
                     var request = new Request(new[] { key, "--plc", target.Name, "--stop", "--start" });
-                    var physical = new[] { key, "stop", "start", "archive" };
-                    var virtualOnly = new[] { "sim-download", "sim-stop", "sim-start", "archive" };
+                    var physical = new[] { "physical-deploy" };
+                    var virtualOnly = new[] { "sim-deploy" };
                     var granted = Grants(target, target == real ? physical : virtualOnly);
                     var wrong = Grants(target, target != real ? physical : virtualOnly);
                     Check(!request.NeedsConfirmation(granted, 1), "grant follows target binding " + target.Kind);

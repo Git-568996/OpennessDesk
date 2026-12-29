@@ -200,8 +200,8 @@ namespace OpennessDesk
 
         internal const string StorageNotice = "工程路径、源目录和 PLC 绑定保留在本机明文 XML 中。请限制配置目录的读取权限。" +
             "密码按当前用户和目标单独加密，操作权限独立保护。";
-        private const string UpgradeScope = "更新期间请暂停命令。升级后下载（含副本）和启停一律禁止。核对 PLC 绑定后，请在“现场权限”重新选择并保存。" +
-            "仿真和真实设备分别授权。副本修改、代码修改、组态配置和工程保存已禁止。其他离线直接授权改为每次确认，禁止项保持禁止。";
+        private const string UpgradeScope = "更新期间请暂停命令。升级后九项权限全部禁止。核对 PLC 绑定后，请在“操作权限”按离线、仿真、实机分别选择并保存。" +
+            "硬件组态、代码修改和编译下载分别授权。代码修改包含删除，直接授权后执行时不再确认。";
         private const string UpgradeReview = "重启后先运行 doctor 和 permissions，单独核对博图允许列表。";
         private const string UpgradeBackup = "请保留旧程序的 OpennessDesk-v*.bak。首次打开设置时由原 Windows 用户自动迁移可解密的旧包，并保留加密备份。失败时请勿覆盖。";
 

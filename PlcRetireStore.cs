@@ -148,7 +148,7 @@ namespace OpennessDesk
         private static IEnumerable<(SourceObject Source, int Depth, string Path, bool Identified)> Descendants(
             SourceObject source, object target, string plc, int depth = 0, string parent = null, bool identified = true)
         {
-            var underlying = source.UnderlyingObject;
+            var underlying = CrossReferenceGuard.Source(source);
             identified &= (string.IsNullOrEmpty(source.Device) || source.Device == plc) &&
                 !string.IsNullOrWhiteSpace(source.Name) &&
                 (underlying == null || target.Equals(underlying) ||
@@ -269,8 +269,9 @@ namespace OpennessDesk
                 ((PlcBlock)target).GetService<CrossReferenceService>()) ??
                 throw new InvalidDataException("缺少交叉引用服务 " + name);
             var result = service.GetCrossReferences(CrossReferenceFilter.AllObjects);
-            if (result?.Sources == null || result.Sources.Count != 1 || !target.Equals(result.Sources[0].UnderlyingObject) ||
-                ((plan.Extended || typeStore != null) && result.Sources[0].Name != name))
+            if (result?.Sources == null || result.Sources.Count != 1 ||
+                ((plan.Extended || typeStore != null) && result.Sources[0].Name != name) ||
+                !target.Equals(CrossReferenceGuard.Source(result.Sources[0])))
                 throw new InvalidDataException("交叉引用根对象缺失或不符 " + name);
             return result.Sources[0];
         }
@@ -282,12 +283,12 @@ namespace OpennessDesk
             if (!(target is FB) || !target.IsConsistent)
                 throw new InvalidDataException("无法确认多重实例声明所属 FB " + fb.Name);
             var found = new HashSet<RetireBlock>();
-            foreach (var (source, _, _, identified) in Descendants(Query(fb.Name), target, Plc))
+            foreach (var (source, _, path, identified) in Descendants(Query(fb.Name), target, Plc))
             {
-                if (!identified) continue;
                 foreach (var reference in source.References)
                 {
-                    if (!(reference.UnderlyingObject is FB child) || Resolve(child) != Peer.LocalBlock || reference.Device != Plc ||
+                    if (!(CrossReferenceGuard.Peer(reference, path, identified) is FB child) ||
+                        Resolve(child) != Peer.LocalBlock || reference.Device != Plc ||
                         reference.Name != child.Name || !selectedBlocks.TryGetValue(child.Name, out var local) ||
                         !child.IsConsistent) continue;
                     if (reference.Locations.Any(l => l.ReferenceType == ReferenceType.InstanceType &&
@@ -302,13 +303,23 @@ namespace OpennessDesk
         private string InstancePath(RetireBlock db, RetireBlock nested) =>
             RetireRelations.InstancePath(db, nested, selectedBlocks, Declarations);
 
-        private bool Ownership(SourceObject root, RetireBlock db, RetireBlock fb) =>
-            root.Name == db.Name && (string.IsNullOrEmpty(root.Device) || root.Device == Plc) && db.IsInstanceOf(fb) &&
-            root.References.Any(r => r.Name == fb.Name && r.Device == Plc &&
-                blocks[fb.Name].Equals(r.UnderlyingObject) && r.Locations.Any(l =>
+        private bool Ownership(SourceObject root, RetireBlock db, RetireBlock fb)
+        {
+            if (root.Name != db.Name || (!string.IsNullOrEmpty(root.Device) && root.Device != Plc) ||
+                !db.IsInstanceOf(fb)) return false;
+            bool found = false;
+            foreach (var r in root.References)
+            {
+                bool candidate = r.Name == fb.Name && r.Device == Plc;
+                var peer = CrossReferenceGuard.Peer(r, Field(db.Name), candidate);
+                if (candidate && blocks[fb.Name].Equals(peer) && r.Locations.Any(l =>
                     l.ReferenceType == ReferenceType.InstanceType &&
                     (l.Access == Access.InstanceDB || l.Access == Access.Declaration) &&
-                    RetireRelations.Direct(l.ReferencedAs, l.ReferencedAsName, blocks[db.Name], db.Name, blocks[fb.Name], fb.Name)));
+                    RetireRelations.Direct(l.ReferencedAs, l.ReferencedAsName, blocks[db.Name], db.Name, blocks[fb.Name], fb.Name)))
+                    found = true;
+            }
+            return found;
+        }
 
         private RetireProjection Projection(RetireBlock db, RetireBlock fb)
         {
@@ -418,7 +429,7 @@ namespace OpennessDesk
             foreach (var (source, depth, path, identified) in Descendants(query, target, Plc))
                 foreach (var reference in source.References)
                 {
-                    var underlying = reference.UnderlyingObject;
+                    var underlying = CrossReferenceGuard.Peer(reference, path);
                     var peer = Resolve(underlying);
                     if (peer == Peer.Other || peer == Peer.Missing)
                     {
@@ -447,8 +458,6 @@ namespace OpennessDesk
                     if (other != null && (!string.IsNullOrEmpty(reference.Device) && reference.Device != Plc ||
                         !string.IsNullOrEmpty(source.Device) && source.Device != Plc))
                         throw new InvalidDataException($"交叉引用的 PLC 不一致 {item.Key} SourceDevice={Field(source.Device)} {context}");
-                    if (reference.Locations.Count == 0)
-                        throw new InvalidDataException($"交叉引用缺少位置 {name} Peer={peer} {context}");
                     foreach (var l in reference.Locations)
                     {
                         var alias = l.ReferencedAs;

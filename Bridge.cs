@@ -19,10 +19,13 @@ namespace OpennessDesk
         internal readonly bool Save;
         internal readonly string[] Inputs = Array.Empty<string>();
         internal readonly DirectDelete Selection;
+        internal readonly HardwareOps Hardware;
+        internal readonly ProgramOps ProgramEdit;
         internal readonly string[] Permissions;
 
         internal static bool Supports(string command) => command == "import" || command == "delete" ||
-            command == "compile-only" || command == "save" || command == "references";
+            command == "compile-only" || command == "save" || command == "references" ||
+            HardwareOps.Handles(command) || ProgramOps.Handles(command);
 
         internal BridgeRequest(string command, string plc, string[] args)
         {
@@ -56,9 +59,15 @@ namespace OpennessDesk
                     Title = "直接删除原工程对象";
                     break;
                 case "compile-only":
-                    if (args.Length > 1 || (args.Length == 1 && args[0] != "--hardware" && args[0] != "--types"))
-                        throw new ArgumentException("compile-only --plc <名称> [--save] [--types | --hardware]");
-                    CompileScope = args.Length == 0 ? "PlcSoftware" : args[0] == "--types" ? "TypeGroup" : "CPU.DeviceItem";
+                    if (args.Length == 2 && args[0] == "--object" && !args[1].StartsWith("Tag:", StringComparison.Ordinal))
+                    {
+                        Selection = DirectDelete.Parse(args);
+                        CompileScope = "Object";
+                    }
+                    else if (args.Length == 0) CompileScope = "PlcSoftware";
+                    else if (args.Length == 1 && args[0] == "--hardware") CompileScope = "CPU.DeviceItem";
+                    else if (args.Length == 1 && args[0] == "--types") CompileScope = "TypeGroup";
+                    else throw new ArgumentException("compile-only --plc <名称> [--save] [--types | --hardware | --object 块或类型]");
                     required.Add("compile");
                     Title = "原工程编译 " + CompileScope;
                     break;
@@ -66,14 +75,24 @@ namespace OpennessDesk
                     if (args.Length != 0) throw new ArgumentException("save --plc <名称> 不接受额外选项。");
                     Title = "保存整个原工程";
                     break;
-                default: throw new ArgumentException("未知的直接命令。");
+                default:
+                    if (HardwareOps.Handles(command)) Hardware = HardwareOps.Parse(command, args);
+                    else if (ProgramOps.Handles(command)) ProgramEdit = ProgramOps.Parse(command, args);
+                    else throw new ArgumentException("未知的直接命令。");
+                    bool writes = Hardware?.Writes ?? ProgramEdit.Writes;
+                    if (!writes && Save) throw new ArgumentException("只读命令不接受 --save。");
+                    if (writes) required.Add(Hardware == null ? "code-edit" : "configure");
+                    Title = (writes ? "修改" : "读取") + (Hardware == null ? "程序对象" : "硬件组态") + " " + command;
+                    break;
             }
             if (Save) required.Add("save");
             Permissions = required.ToArray();
             Summary = Title + (command == "references" ? "\r\n只读取，不修改。\r\n" + Selection.Objects :
                 command == "save" ? "\r\n保存此工程中所有未保存的修改，包括其他 PLC 和手动编辑。" :
                 (Save ? "\r\n成功后保存整个工程。开始时如有未保存的修改则停止。" : "\r\n操作当前打开的原工程，不保存。") +
-                "\r\n不自动归档、试编副本或下载。" + (Selection == null ? "" : "\r\n" + Selection.Summary));
+                "\r\n不自动归档、试编副本或下载。" + (Selection == null ? "" : "\r\n" +
+                    (command == "delete" ? Selection.Summary : Selection.Objects))) +
+                (Hardware == null && ProgramEdit == null ? "" : "\r\n" + (Hardware?.Summary ?? ProgramEdit.Summary));
         }
 
         internal void ValidateStart(bool modified, Imports batch)
@@ -112,7 +131,14 @@ namespace OpennessDesk
                 switch (plan.Command)
                 {
                     case "references":
-                        plan.Selection.Visit(sw, Guard, (id, obj) => PrintReferences(id, obj, Guard));
+                        plan.Selection.Visit(sw, Guard, (id, obj) => {
+                            try { PrintReferences(id, obj, Guard); }
+                            catch (InvalidDataException ex)
+                            {
+                                Report($"Query={Uri.EscapeDataString(id)} Complete=False Check=Rejected {ex.Message}");
+                                throw;
+                            }
+                        });
                         break;
                     case "delete":
                         run.DirectDelete(Guard, part => access.Transaction(project, "OpennessDesk " + part),
@@ -128,7 +154,13 @@ namespace OpennessDesk
                     case "compile-only":
                         run.Stage = "Compile";
                         Guard();
-                        var compiler = plan.CompileScope == "TypeGroup" ? TypeCompiler() :
+                        ICompilable compiler = null;
+                        if (plan.Selection != null)
+                            plan.Selection.Visit(sw, Guard, (id, obj) => {
+                                Report("CompileTarget=" + id);
+                                compiler = (obj as IEngineeringServiceProvider)?.GetService<ICompilable>();
+                            });
+                        else compiler = plan.CompileScope == "TypeGroup" ? TypeCompiler() :
                             plan.CompileScope == "CPU.DeviceItem" ? cpu.GetService<ICompilable>() :
                             sw.GetService<ICompilable>();
                         if (compiler == null) throw new InvalidOperationException("缺少编译服务 " + plan.CompileScope);
@@ -140,7 +172,18 @@ namespace OpennessDesk
                             throw new InvalidOperationException("编译失败，未调用保存。");
                         break;
                     case "save": break;
-                    default: throw new UnauthorizedAccessException("直接命令无效。");
+                    default:
+                        void Execute()
+                        {
+                            if (plan.Hardware != null) plan.Hardware.Execute(sw, cpu, devices, project, Guard);
+                            else if (plan.ProgramEdit != null) plan.ProgramEdit.Execute(sw, Guard, Report);
+                            else throw new UnauthorizedAccessException("直接命令无效。");
+                        }
+                        if (plan.Hardware?.Writes == true || plan.ProgramEdit?.Writes == true)
+                            run.DirectEdit(request.Command, Guard, part => access.Transaction(project, "OpennessDesk " + part),
+                                Execute, tx => tx.CanCommit, tx => tx.CommitOnDispose());
+                        else Execute();
+                        break;
                 }
                 Guard();
                 if (plan.Save)
@@ -167,7 +210,7 @@ namespace OpennessDesk
                 ((PlcBlock)obj).GetService<CrossReferenceService>();
             if (service == null) throw new InvalidOperationException("缺少交叉引用服务 " + id);
             var roots = service.GetCrossReferences(CrossReferenceFilter.AllObjects)?.Sources;
-            if (roots == null || roots.Count != 1 || !obj.Equals(roots[0].UnderlyingObject))
+            if (roots == null || roots.Count != 1 || !obj.Equals(CrossReferenceGuard.Source(roots[0])))
                 throw new InvalidDataException("交叉引用根对象不唯一或与目标不符 " + id);
             string F(string value) => Uri.EscapeDataString(value ?? "");
             string query = "Query=" + F(id);
@@ -177,10 +220,10 @@ namespace OpennessDesk
                 string path = parent + F(source.Name);
                 foreach (var peer in source.References)
                 {
+                    var underlying = CrossReferenceGuard.Peer(peer, path);
                     count++;
                     string head = $"{query} Source={path} SourceDevice={F(source.Device)} Device={F(peer.Device)} " +
-                        $"Name={F(peer.Name)} TypeName={F(peer.TypeName)} Underlying={peer.UnderlyingObject?.GetType().Name ?? "-"}";
-                    if (peer.Locations.Count == 0) Console.WriteLine(head + " Locations=0");
+                        $"Name={F(peer.Name)} TypeName={F(peer.TypeName)} Underlying={underlying?.GetType().Name ?? "-"}";
                     foreach (var l in peer.Locations)
                     {
                         locations++;

@@ -6,6 +6,61 @@ using Siemens.Engineering.CrossReference;
 
 namespace OpennessDesk
 {
+    // V21 can terminate the owning process while mapping an unavailable
+    // ReferenceObject. Never probe that getter to find out whether it works.
+    internal static class CrossReferenceGuard
+    {
+        private static string Field(string s) => Uri.EscapeDataString(s ?? "");
+        private static bool Placeholder(string s)
+        {
+            s = s?.Trim();
+            return !string.IsNullOrEmpty(s) && ((s[0] == '[' && s[s.Length - 1] == ']') ||
+                s == "对象不可用" || s == "位置不可用" ||
+                string.Equals(s, "Object not available", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s, "Location not available", StringComparison.OrdinalIgnoreCase));
+        }
+
+        // Source nodes can be text-only members without their own device.
+        internal static object Source(SourceObject source)
+        {
+            if (source == null || string.IsNullOrWhiteSpace(source.Name) || Placeholder(source.Name) ||
+                Placeholder(source.Device))
+                throw new InvalidDataException("交叉引用源不可用 Source=" + Field(source?.Name) + " Underlying=NotRead");
+            return source.UnderlyingObject;
+        }
+
+        internal static object Peer(ReferenceObject peer, string path, bool resolve = true)
+        {
+            if (peer == null) throw new InvalidDataException("交叉引用对端缺失 Source=" + path);
+            var locations = peer.Locations;
+            return Read(path, peer.Device, peer.Name, locations?.Select(l =>
+                (l.ReferenceType.ToString(), l.Access.ToString(), l.Name, l.ReferenceLocation)),
+                () => resolve ? peer.UnderlyingObject : null);
+        }
+
+        // Inspect every location before accessing either the peer or an alias.
+        // A later unresolved inbound declaration must not be masked by a valid use.
+        internal static object Read(string path, string device, string name,
+            IEnumerable<(string Direction, string Access, string Label, string Position)> locations, Func<object> read)
+        {
+            var rows = locations?.ToArray();
+            string reason = string.IsNullOrWhiteSpace(device) || Placeholder(device) ? "Device" :
+                string.IsNullOrWhiteSpace(name) || Placeholder(name) ? "Name" :
+                rows == null || rows.Length == 0 ? "Locations" :
+                rows.Any(l => Placeholder(l.Label) || Placeholder(l.Position) ||
+                    (string.IsNullOrWhiteSpace(l.Label) && string.IsNullOrWhiteSpace(l.Position))) ? "Location" : null;
+            if (reason != null)
+            {
+                string evidence = rows == null ? "" : string.Join(" | ", rows.Select(l =>
+                    $"ReferenceType={l.Direction} Access={l.Access} Location={Field(l.Label)} ReferenceLocation={Field(l.Position)}"));
+                throw new InvalidDataException(
+                    $"交叉引用对端无法定位，保留未核实的引用 Peer=Unresolved Underlying=NotRead Missing={reason} " +
+                    $"Source={path} Device={Field(device)} Name={Field(name)} Locations={rows?.Length ?? 0} {evidence}");
+            }
+            return read();
+        }
+    }
+
     internal static class RetireRelations
     {
         // A display name is not an alias resolution. If ReferencedAs is present,

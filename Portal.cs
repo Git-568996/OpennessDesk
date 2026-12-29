@@ -367,7 +367,7 @@ namespace OpennessDesk
             }
         }
 
-        private static DirectoryInfo OutputRoot(string category)
+        internal static DirectoryInfo OutputRoot(string category)
         {
             Paths.RejectLink(Paths.Documents);
             var root = Directory.CreateDirectory(Path.Combine(Paths.Documents, "OpennessDesk"));
@@ -483,6 +483,12 @@ namespace OpennessDesk
             if (req.Command == "status") { Status(); return; }
             trace?.RequireClean("ControllerSelected");
             Offline(!req.ExportCurrent);
+            if (req.Runtime != null)
+            {
+                OriginalReady();
+                req.Runtime.Execute(cpu, policy, OriginalReady);
+                return;
+            }
             if (req.Command == "probe") { Field.Run(cpu, req, policy, check, trace, OriginalReady); return; }
             string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N").Substring(0, 6);
             if (req.Pwm)
@@ -512,12 +518,10 @@ namespace OpennessDesk
             string note = req.TrialDownload
                 ? "\r\n已独占锁定已保存的原工程。将分别归档原工程和验证后的副本，仅向上述本机 Softbus 实例下载副本的全部软件。请核实输入及仿真隔离。"
                 : "\r\n已独占锁定已保存的工程。下载可能立即影响设备。请核实目标、程序版本及现场安全条件。";
-            bool askArchive = policy.Modes["archive"] == Mode.Ask;
             if (req.Download)
             {
                 if (policy.Kind != BindingKind.Physical) CheckSimulation();
                 Consistent();
-                if (askArchive) authorize(note + "\r\n将先生成工程归档，再核对设备并下载。");
             }
             check();
             var parent = OutputRoot("Archives");
@@ -531,7 +535,7 @@ namespace OpennessDesk
             if (req.Command == "archive") return;
             if (req.Download)
             {
-                if (!askArchive) authorize(note + "\r\n本次归档  " + before.FullName + "\r\nSHA-256  " + digest);
+                authorize(note + "\r\n本次归档  " + before.FullName + "\r\nSHA-256  " + digest);
                 trace.RequireClean("DownloadAuthorized");
                 OriginalReady();
                 if (req.TrialDownload)

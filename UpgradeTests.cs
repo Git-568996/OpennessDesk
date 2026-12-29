@@ -81,18 +81,21 @@ namespace OpennessDesk
                 "\ncopy-edit=Deny\ncompile=Deny\ncode-edit=Deny\nconfigure=Deny");
             string v11 = v10.Replace("OpennessDesk/10", "OpennessDesk/11").Replace("\nconfigure=Deny",
                 "\nconfigure=Deny\nsave=Deny").Replace("\nstart=Allow", "\nstart=Allow\nsim-download=Deny\nsim-stop=Deny\nsim-start=Deny");
-            string[] editKeys = { "copy-edit", "code-edit", "configure", "save", "sim-download", "sim-stop", "sim-start" };
-            Check(Encoding.UTF8.GetString(decoded.Encode()) == v11, "legacy decoder recognizes old grants before review");
+            string[] editKeys = { "hardware", "program", "deploy", "sim-hardware", "sim-program", "sim-deploy",
+                "physical-hardware", "physical-program", "physical-deploy" };
+            string v12 = string.Join("\n", new[] { "OpennessDesk/12", original.Project, original.SourceRoot, "Local", "0" }
+                .Concat(editKeys.Select(key => key + "=Deny")).Concat(v5.Split('\n').Skip(16)));
+            Check(Encoding.UTF8.GetString(decoded.Encode()) == v12, "all legacy grants reset before review");
             foreach (string previous in new[] { v5, v6, v8.Replace("retire=Deny", "retire=Ask"),
                 v9.Replace("retire=Deny", "retire=Ask").Replace("cleanup=Deny", "cleanup=Ask")
                     .Replace("pwm-apply=Deny", "pwm-apply=Ask").Replace("\napply=Ask", "\napply=Allow"),
                 v10.Replace("copy-edit=Deny", "copy-edit=Allow").Replace("code-edit=Deny", "code-edit=Allow")
-                    .Replace("configure=Deny", "configure=Ask") })
+                    .Replace("configure=Deny", "configure=Ask"), v11.Replace("=Deny", "=Allow") })
             {
                 var previousPolicy = Policy.Decode(Encoding.UTF8.GetBytes(previous));
                 Check(editKeys.All(k => previousPolicy.Modes[k] == Mode.Deny) &&
-                    Encoding.UTF8.GetString(previousPolicy.Encode()) == v11,
-                    "old apply and per-command permissions do not authorize any new edit category");
+                    Encoding.UTF8.GetString(previousPolicy.Encode()) == v12 && previousPolicy.FieldReview,
+                    "old and per-command permissions do not authorize any new category");
                 foreach (string key in editKeys)
                     Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(
                         previous.Replace("\ncompile=", "\n" + key + "=Ask\ncompile="))));
@@ -110,12 +113,10 @@ namespace OpennessDesk
                 v10.Replace("code-edit=Deny", "apply=Ask"))));
             Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(
                 v6.Replace("\ncompile=", "\nretire=Allow\ncompile="))));
-            var software = Policy.Actions.Single(a => a.Key == "download-software");
-            Check(decoded.Until == original.Until && decoded.Effective(software, decoded.Until - 1) == Mode.Allow &&
-                decoded.Effective(software, decoded.Until) == Mode.Deny, "original expiry remains enforced");
+            Check(decoded.Until == 0 && Policy.Actions.All(a => decoded.Effective(a, 0) == Mode.Deny),
+                "neither old expiry nor grants survive a permission model change");
             Check(read.FieldReview && read.NeedsUpgrade && read.Until == 0 &&
-                Policy.Actions.Where(a => a.Field).All(a => read.Modes[a.Key] == Mode.Deny) &&
-                read.Modes["status"] == Mode.Ask && read.Modes["compile"] == Mode.Deny, "legacy grants held for review");
+                read.Modes.Values.All(mode => mode == Mode.Deny), "legacy grants held for review");
             string current = Path.Combine(root, "current.dat");
             File.WriteAllBytes(current, Protect(v6));
             Check(new PolicyStore(current, exe).Read(PolicyPhase.AfterSave).Encode().SequenceEqual(read.Encode()),
@@ -156,7 +157,7 @@ namespace OpennessDesk
             var reset = new Policy { Project = original.Project };
             reset.SetPlcs(original.Plcs.Select(x => new PlcInfo(x.Name, x.CpuType)).ToArray(), original.PlcName);
             Check(reset.Plcs.All(p => !p.HasTarget && p.PasswordBlob == "") && reset.Until == 0 &&
-                Policy.Actions.All(a => reset.Modes[a.Key] == (a.DefaultDeny ? Mode.Deny : Mode.Ask)),
+                reset.Modes.Values.All(mode => mode == Mode.Deny),
                 "reselecting the same names does not restore grants or credentials");
             File.WriteAllText(exe, "version A");
             File.SetLastWriteTimeUtc(exe, stamp);
@@ -225,7 +226,7 @@ namespace OpennessDesk
                 converted.Until == 0 && Policy.Actions.Where(a => a.Field).All(a => converted.Modes[a.Key] == Mode.Deny),
                 "v6 backup migration retains all targets and encrypted credentials without field grants");
             var approved = Policy.Decode(converted.Encode());
-            approved.Modes["download-software"] = approved.Modes["start"] = Mode.Allow;
+            approved.Modes["physical-deploy"] = approved.Modes["sim-deploy"] = approved.Modes["program"] = Mode.Allow;
             var allowed = upgrade.Save(approved, converted.Revision);
             File.WriteAllText(exe, "version D");
             var reviewed = upgrade.Migrate(upgrade.ReadForEdit());
@@ -233,7 +234,7 @@ namespace OpennessDesk
                 Panel.SamePlcs(reviewed.Plcs, original.Plcs), "subsequent upgrade reuses verified project and vault");
             File.WriteAllText(exe, "version C");
             File.SetLastWriteTimeUtc(exe, versionC);
-            Check(upgrade.Read().Modes["start"] == Mode.Deny, "prior grants cannot reappear on rollback");
+            Check(upgrade.Read().Modes.Values.All(mode => mode == Mode.Deny), "prior grants cannot reappear on rollback");
         }
     }
 }

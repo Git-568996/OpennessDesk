@@ -261,7 +261,7 @@ namespace OpennessDesk
             var sources = service.GetCrossReferences(CrossReferenceFilter.AllObjects)?.Sources;
             var root = sources?.Count == 1 ? sources[0] : null;
             RetireTagRules.RequireIdle(name, sources?.Count ?? 0,
-                root != null && root.Name == name && tag.Equals(root.UnderlyingObject), References(root, null));
+                root != null && root.Name == name && tag.Equals(CrossReferenceGuard.Source(root)), References(root, null));
         }
 
         internal void Delete(RetirePlan.Row row)

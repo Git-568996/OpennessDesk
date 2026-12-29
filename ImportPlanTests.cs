@@ -45,9 +45,9 @@ namespace OpennessDesk
 
             var p = new Policy { Project = Path.Combine(root.FullName, "Example.ap21"), SourceRoot = root.FullName };
             p.SetPlcs(new[] { new PlcInfo("Lab", "Example CPU") }, "Lab");
-            var grants = new[] { "code-edit", "copy-edit", "trial", "compile", "archive", "save" };
+            var grants = new[] { "program", "deploy" };
             Check(trial.Required.Select(op => op.Key).SequenceEqual(new[] { "trial", "copy-edit", "archive" }) &&
-                apply.Required.Select(op => op.Key).SequenceEqual(grants) && normal.Required.SequenceEqual(apply.Required),
+                apply.RequiredFor(p).Select(op => op.Key).SequenceEqual(grants) && normal.Required.SequenceEqual(apply.Required),
                 "writeback requires original and copy software changes");
             foreach (string key in grants) p.Modes[key] = Mode.Allow;
             Check(!trial.NeedsConfirmation(p, 0) && !normal.NeedsConfirmation(p, 0) &&
@@ -57,10 +57,10 @@ namespace OpennessDesk
             {
                 p.Modes[key] = Mode.Deny;
                 Reject<UnauthorizedAccessException>(() => apply.NeedsConfirmation(p, 0));
-                if (trial.Includes(key)) Reject<UnauthorizedAccessException>(() => trial.NeedsConfirmation(p, 0));
+                if (trial.RequiredFor(p).Any(o => o.Key == key)) Reject<UnauthorizedAccessException>(() => trial.NeedsConfirmation(p, 0));
                 p.Modes[key] = Mode.Ask;
                 Check(apply.NeedsConfirmation(p, 0) && normal.NeedsConfirmation(p, 0), "writeback asks for " + key);
-                Check(trial.NeedsConfirmation(p, 0) == trial.Includes(key), "trial permission " + key);
+                Check(trial.NeedsConfirmation(p, 0) == trial.RequiredFor(p).Any(o => o.Key == key), "trial permission " + key);
                 p.Modes[key] = Mode.Allow;
             }
 
@@ -82,19 +82,19 @@ namespace OpennessDesk
                 Check(!code.NeedsConfirmation(p, 0), "allow code with configure denied " + spec);
                 Reject<UnauthorizedAccessException>(() => mixed.NeedsConfirmation(p, 0));
                 Reject<UnauthorizedAccessException>(() => uaOnly.NeedsConfirmation(p, 0));
-                p.Modes["configure"] = Mode.Ask;
+                p.Modes["hardware"] = Mode.Ask;
                 Check(mixed.NeedsConfirmation(p, 0), "configuration prompts even in a mixed write " + spec);
-                p.Modes["code-edit"] = Mode.Deny;
+                p.Modes["program"] = Mode.Deny;
                 Check(uaOnly.NeedsConfirmation(p, 0), "OPC UA needs only configuration permission on original");
                 Reject<UnauthorizedAccessException>(() => code.NeedsConfirmation(p, 0));
                 Reject<UnauthorizedAccessException>(() => reversed.NeedsConfirmation(p, 0));
-                p.Modes["configure"] = Mode.Allow;
+                p.Modes["hardware"] = Mode.Allow;
                 Check(!uaOnly.NeedsConfirmation(p, 0), "direct OPC UA configuration independent of code grant");
                 Reject<UnauthorizedAccessException>(() => mixed.NeedsConfirmation(p, 0));
-                p.Modes["code-edit"] = Mode.Allow;
+                p.Modes["program"] = Mode.Allow;
                 Check(!mixed.NeedsConfirmation(p, 0) && !reversed.NeedsConfirmation(p, 0),
                     "direct mixed grants independent of input order " + spec);
-                p.Modes["configure"] = Mode.Deny;
+                p.Modes["hardware"] = Mode.Deny;
             }
 
             var batch = Imports.Load(apply.Sources, root, apply.CompileTypes);

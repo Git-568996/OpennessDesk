@@ -29,13 +29,11 @@ namespace OpennessDesk
             var descriptors = draft.Plcs.Select(x => x.Copy()).ToArray();
             string sample = Guid.NewGuid().ToString("N");
             foreach (var plc in draft.Plcs) plc.PasswordBlob = PlcPassword.Seal(draft.ForPlc(plc.Name), sample);
-            draft.Modes["status"] = draft.Modes["download-software"] = Mode.Allow;
-            draft.Modes["trial-download"] = draft.Modes["start"] = Mode.Ask;
-            draft.Modes["copy-edit"] = draft.Modes["code-edit"] = Mode.Allow;
-            draft.Modes["configure"] = draft.Modes["save"] = Mode.Allow;
-            draft.Modes["sim-download"] = draft.Modes["sim-stop"] = Mode.Allow;
-            draft.Modes["sim-start"] = Mode.Ask;
-            draft.Modes["compile"] = Mode.Deny;
+            draft.Modes["hardware"] = draft.Modes["program"] = Mode.Allow;
+            draft.Modes["deploy"] = draft.Modes["sim-hardware"] = Mode.Ask;
+            draft.Modes["sim-program"] = draft.Modes["sim-deploy"] = Mode.Allow;
+            draft.Modes["physical-program"] = Mode.Ask;
+            draft.Modes["physical-deploy"] = Mode.Allow;
             var saved = store.Save(draft, Policy.NoFile);
             string xml = Directory.GetFiles(root, "project-*.xml").Single();
             string passwords = Directory.GetFiles(root, "passwords-*.bin").Single();
@@ -49,10 +47,10 @@ namespace OpennessDesk
             var bare = ProjectXml.Decode(projectBytes);
             Check(bare.Project == draft.Project && bare.SourceRoot == draft.SourceRoot && bare.PlcName == "Local" &&
                 Panel.SamePlcs(bare.Plcs, descriptors) && bare.Until == 0 &&
-                Policy.Actions.All(a => bare.Modes[a.Key] == (a.DefaultDeny ? Mode.Deny : Mode.Ask)),
+                bare.Modes.Values.All(mode => mode == Mode.Deny),
                 "project XML round trip retains descriptors only");
             Check(draft.Plcs.All(p => !text.Contains(p.PasswordBlob)) &&
-                !new[] { sample, "PasswordBlob=", "Until=", "trial-download", "download-software", "copy-edit=", "code-edit=", "configure=", "save=", "sim-download=", "Revision=" }
+                !new[] { sample, "PasswordBlob=", "Until=", "hardware=", "program=", "deploy=", "Revision=" }
                     .Any(text.Contains), "no secrets or authorization in XML");
             Reject<InvalidDataException>(() => ProjectXml.Encode(new Policy()));
             Reject<InvalidDataException>(() => ProjectXml.Decode(Encoding.Unicode.GetBytes(text)));
@@ -107,7 +105,8 @@ namespace OpennessDesk
                 }
             }
             RejectHeader(grants, "OpennessDesk/".Length, 'X');
-            RejectHeader(grants, "OpennessDesk/1".Length, '2');
+            RejectHeader(grants, "OpennessDesk/1".Length, '3');
+            RejectHeader(grants, "OpennessDesk/1".Length, '1');
             RejectHeader(grants, "OpennessDesk/1".Length, '0');
             RejectHeader(grants, 0, 'X');
             RejectHeader(grants, 5, 'X');
@@ -128,23 +127,25 @@ namespace OpennessDesk
                     Encoding.UTF8.GetBytes(version + exe.ToUpperInvariant() + "\npermissions"),
                     DataProtectionScope.CurrentUser)).ToArray();
             const string version7 = "OpennessDesk/7\n", version8 = "OpennessDesk/8\n", version9 = "OpennessDesk/9\n",
-                version10 = "OpennessDesk/10\n", currentVersion = "OpennessDesk/11\n";
+                version10 = "OpennessDesk/10\n", version11 = "OpennessDesk/11\n", currentVersion = "OpennessDesk/12\n";
             string v8 = v7.Replace("compile=", "retire=Ask\ncompile=");
             string v9 = v8.Replace("compile=", "cleanup=Ask\npwm-apply=Ask\ncompile=");
             string v10 = v7.Replace("compile=Allow\napply=Allow",
                 "copy-edit=Allow\ncompile=Allow\ncode-edit=Allow\nconfigure=Ask");
             string v11 = v10.Replace("configure=Ask", "configure=Allow\nsave=Allow") +
                 "\nsim-download=Allow\nsim-stop=Deny\nsim-start=Ask";
-            string[] editKeys = { "copy-edit", "code-edit", "configure", "save" };
-            File.WriteAllBytes(priorFile, Pack(v11, currentVersion));
+            string v12 = string.Join("\n", v7.Split('\n').Take(6)) +
+                "\nhardware=Allow\nprogram=Ask\ndeploy=Deny\nsim-hardware=Deny\nsim-program=Allow\nsim-deploy=Ask" +
+                "\nphysical-hardware=Ask\nphysical-program=Deny\nphysical-deploy=Allow";
+            File.WriteAllBytes(priorFile, Pack(v12, currentVersion));
             var current = oldStore.Read();
-            Check(!current.NeedsUpgrade && !current.FieldReview && current.Modes["copy-edit"] == Mode.Allow &&
-                current.Modes["code-edit"] == Mode.Allow && current.Modes["configure"] == Mode.Allow &&
-                current.Modes["save"] == Mode.Allow && current.Modes["sim-download"] == Mode.Allow &&
-                current.Modes["sim-stop"] == Mode.Deny && current.Modes["sim-start"] == Mode.Ask &&
-                current.Modes["stop"] == Mode.Ask && current.Modes["start"] == Mode.Allow &&
-                !new[] { "apply", "retire", "cleanup", "pwm-apply" }.Any(current.Modes.ContainsKey),
-                "v11 separates save, configuration and simulation from hardware grants");
+            Check(!current.NeedsUpgrade && !current.FieldReview && current.Modes.Count == 9 &&
+                current.Modes["hardware"] == Mode.Allow && current.Modes["program"] == Mode.Ask &&
+                current.Modes["deploy"] == Mode.Deny && current.Modes["sim-hardware"] == Mode.Deny &&
+                current.Modes["sim-program"] == Mode.Allow && current.Modes["sim-deploy"] == Mode.Ask &&
+                current.Modes["physical-hardware"] == Mode.Ask && current.Modes["physical-program"] == Mode.Deny &&
+                current.Modes["physical-deploy"] == Mode.Allow,
+                "v12 persists three independent permissions for each target");
             foreach (var invalid in new[] { Pack(v8, version7), Pack(v7, version8), Pack(v9, version8),
                 Pack(v8, version9), Pack(v9.Replace("cleanup=Ask", "cleanup=Allow"), version9),
                 Pack(v9.Replace("pwm-apply=Ask", "pwm-apply=Allow"), version9),
@@ -155,29 +156,31 @@ namespace OpennessDesk
                 Pack(v10.Replace("copy-edit=Allow", "retire=Ask"), version10),
                 Pack(v10.Replace("code-edit=Allow", "apply=Allow"), version10),
                 Pack(v10.Replace("configure=Ask", "configure=Allow"), version10),
-                Pack(v11.Replace("save=Allow", "code-edit=Allow"), currentVersion),
-                Pack(v11.Replace("sim-stop=Deny", "stop=Deny"), currentVersion),
-                Pack(v11.Replace("sim-start=Ask", "sim-start=Unknown"), currentVersion) })
+                Pack(v11.Replace("save=Allow", "code-edit=Allow"), version11),
+                Pack(v11.Replace("sim-stop=Deny", "stop=Deny"), version11),
+                Pack(v11.Replace("sim-start=Ask", "sim-start=Unknown"), version11),
+                Pack(v11, currentVersion), Pack(v12, version11),
+                Pack(v12.Replace("sim-program=Allow", "program=Allow"), currentVersion),
+                Pack(v12.Replace("physical-deploy=Allow", "physical-deploy=Unknown"), currentVersion) })
             {
                 File.WriteAllBytes(priorFile, invalid);
                 Reject<PolicyReadException>(() => oldStore.Read());
             }
-            foreach (var version in new[] { version7, version8, version9, version10 })
+            foreach (var version in new[] { version7, version8, version9, version10, version11 })
             {
                 var oldGrants = Pack(version == version7 ? v7 : version == version8 ? v8 :
-                    version == version9 ? v9 : v10, version);
+                    version == version9 ? v9 : version == version10 ? v10 : v11, version);
                 RejectHeader(oldGrants, "OpennessDesk/".Length, '6');
                 RejectHeader(oldGrants, 0, 'X');
                 File.WriteAllBytes(priorFile, oldGrants);
                 var old = oldStore.Read();
                 Check(old.NeedsUpgrade && old.FieldReview && old.Until == 0 &&
-                    editKeys.All(k => old.Modes[k] == Mode.Deny) && old.Modes["trial"] == Mode.Ask &&
-                    Policy.Actions.Where(a => a.Field).All(a => old.Modes[a.Key] == Mode.Deny) &&
+                    old.Modes.Count == 9 && old.Modes.Values.All(mode => mode == Mode.Deny) &&
                     File.ReadAllBytes(priorFile).SequenceEqual(oldGrants),
                     "prior split read holds grants for review without writing " + version);
                 var upgraded = oldStore.Migrate(oldStore.ReadForEdit());
                 Check(!upgraded.NeedsUpgrade && upgraded.FieldReview && upgraded.Generation == saved.Generation &&
-                    editKeys.All(k => upgraded.Modes[k] == Mode.Deny) && Panel.SamePlcs(upgraded.Plcs, saved.Plcs) &&
+                    upgraded.Modes.Values.All(mode => mode == Mode.Deny) && Panel.SamePlcs(upgraded.Plcs, saved.Plcs) &&
                     File.ReadAllBytes(priorFile).Take(currentVersion.Length).SequenceEqual(Encoding.UTF8.GetBytes(currentVersion)) &&
                     File.ReadAllBytes(xml).SequenceEqual(projectBytes) && File.ReadAllBytes(passwords).SequenceEqual(passwordBytes),
                     "migration disables new edit permissions while retaining project and credential files " + version);
@@ -193,8 +196,7 @@ namespace OpennessDesk
             Check(review.FieldReview && review.Until == 0 && review.Revision != saved.Revision &&
                 review.Project == draft.Project && review.SourceRoot == draft.SourceRoot &&
                 review.PlcName == draft.PlcName && Panel.SamePlcs(review.Plcs, draft.Plcs) &&
-                Policy.Actions.All(a => review.Modes[a.Key] == (a.DefaultDeny || draft.Modes[a.Key] == Mode.Deny
-                    ? Mode.Deny : Mode.Ask)), "new binary retains bindings but requires permission review");
+                review.Modes.Values.All(mode => mode == Mode.Deny), "new binary retains bindings but requires permission review");
             Check(store.Read().Revision == review.Revision &&
                 files.Select(f => (Paths.Hash(f), File.GetLastWriteTimeUtc(f))).SequenceEqual(before),
                 "review reads are stable and do not rewrite the snapshot");
@@ -202,12 +204,12 @@ namespace OpennessDesk
             // A reviewed save changes the source root, so the old XML is still valid but belongs to another snapshot.
             var next = new Policy { Project = review.Project, SourceRoot = Path.Combine(root, "OtherInputs") };
             next.SetPlcs(review.Plcs.Select(x => x.Copy()).ToArray(), review.PlcName);
-            next.Modes["download-software"] = Mode.Ask;
+            next.Modes["sim-deploy"] = Mode.Ask;
             Reject<PolicyReadException>(() => store.Save(next, saved.Revision));
             var confirmed = store.Save(next, review.Revision);
             var reopened = new PolicyStore(file, exe).Read();
             Check(!reopened.FieldReview && reopened.Revision == confirmed.Revision && reopened.Revision != review.Revision &&
-                reopened.SourceRoot == next.SourceRoot && reopened.Modes["download-software"] == Mode.Ask &&
+                reopened.SourceRoot == next.SourceRoot && reopened.Modes["sim-deploy"] == Mode.Ask &&
                 Panel.SamePlcs(reopened.Plcs, next.Plcs), "reviewed settings take effect after reopening");
             string NewPart(string pattern, byte[] prior) => Directory.GetFiles(root, pattern)
                 .Single(path => !File.ReadAllBytes(path).SequenceEqual(prior));

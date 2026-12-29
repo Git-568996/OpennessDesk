@@ -126,7 +126,9 @@ namespace OpennessDesk
         internal void RequirePermissions(Request request)
         {
             bool direct = request.Command == "import";
-            if (Count != request.Sources.Length || (Count > 0 && !direct && !request.Includes("copy-edit")) ||
+            if (Count != request.Sources.Length ||
+                !items.Select(i => i.Kind).SequenceEqual(request.Sources.Select(s => ImportSyntax.Parse(s).Kind)) ||
+                (Count > 0 && !direct && !request.Includes("copy-edit")) ||
                 ((request.Command == "apply" || direct) && items.Any(i => !request.Includes(ImportSyntax.WritePermission(i.Kind)))))
                 throw new UnauthorizedAccessException("导入内容与已核对的修改权限不符。");
         }

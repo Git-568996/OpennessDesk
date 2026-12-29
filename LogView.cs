@@ -38,7 +38,12 @@ namespace OpennessDesk
                 case "pwm-status": return "读取 PWM 硬件";
                 case "pwm-preview": return "预览 PWM 差异";
                 case "pwm-verify": return "副本核验 PWM";
-                default: return Policy.Actions.FirstOrDefault(a => a.Key == key)?.Title ?? key;
+                case "import": return "直接导入";
+                case "delete": return "直接删除";
+                case "references": return "读取交叉引用";
+                case "compile-only": return "按范围编译";
+                case "sim-stop": return "停止仿真 CPU";
+                default: return Policy.V11Actions.FirstOrDefault(a => a.Key == key)?.Title ?? key;
             }
         }
 

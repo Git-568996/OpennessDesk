@@ -142,12 +142,12 @@ namespace OpennessDesk
         internal void Execute(PlcSoftware software, Action guard, Action<string> audit) =>
             Run(() => Inventory(software), guard, audit);
 
-        internal void Visit(PlcSoftware software, Action guard, Action<string, object> visit) =>
-            Inspect(() => Inventory(software), guard, visit);
+        internal void Visit(PlcSoftware software, Action guard, Action<string, object> visit, bool editing = false) =>
+            Inspect(() => Inventory(software), guard, visit, editing);
 
         // Read-only requests use exactly the same binding rules and receive no
         // mutation callbacks. A protected object can still have readable metadata.
-        internal void Inspect(Func<Entry[]> read, Action guard, Action<string, object> visit)
+        internal void Inspect(Func<Entry[]> read, Action guard, Action<string, object> visit, bool editing = false)
         {
             guard();
             var all = read();
@@ -155,6 +155,7 @@ namespace OpennessDesk
             for (int i = 0; i < ordered.Length; i++)
             {
                 guard();
+                if (editing) ordered[i].Check();
                 visit(targets[i].Text, ordered[i].Native);
             }
             guard();

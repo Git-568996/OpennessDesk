@@ -25,14 +25,18 @@ namespace OpennessDesk
             Id = id;
         }
 
+        internal bool MatchesArticle(string model)
+        {
+            const string prefix = "OrderNumber:";
+            return Article.Length > 0 && model != null && model.StartsWith(prefix, StringComparison.Ordinal) &&
+                model.Substring(prefix.Length).Split('/')[0].Replace(" ", "") == Article.Replace(" ", "");
+        }
+
         internal string BlockReason(PlcInfo plc, SimEndpoint[] all)
         {
             if (State != "Run" && State != "Stop" && State != "Freeze" && State != "Hold")
                 return "实例状态不稳定，请稍后刷新。";
-            const string prefix = "OrderNumber:";
-            var model = plc.CpuType ?? "";
-            if (Article.Length == 0 || !model.StartsWith(prefix, StringComparison.Ordinal) ||
-                model.Substring(prefix.Length).Split('/')[0].Replace(" ", "") != Article.Replace(" ", ""))
+            if (!MatchesArticle(plc.CpuType))
                 return "仿真实例与工程 CPU 的订货号不匹配，请核对型号。";
             try { Policy.ValidateIp(IP); }
             catch (InvalidDataException) { return "此实例没有可核对的 IPv4 地址，请先在仿真器中配置。"; }

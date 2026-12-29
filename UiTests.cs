@@ -217,7 +217,7 @@ namespace OpennessDesk
             Click(f, "连接博图并请求授权");
             Wait(() => Button(f, "连接博图并请求授权").Enabled, "connection");
             Check(Label("工程连接测试") == "测试通过", "mock connection");
-            Page("现场权限");
+            Page("操作权限");
             trust = "UNKNOWN";
             Page("状态");
             Check(Label("博图长期授权") == "暂时无法确认" && Label("工程连接测试") == "测试通过",
@@ -238,6 +238,12 @@ namespace OpennessDesk
             project.Text = a.ToUpperInvariant();
             Refresh();
             Check(!reset.Enabled && plc.SelectedIndex == 0 && Shows(f, "A.ap21"), "case-only change keeps same scope");
+            Page("操作权限");
+            Find<ComboBox>(f, "仿真 · 编译下载").SelectedIndex = (int)Mode.Allow;
+            Find<ComboBox>(f, "实机 · 编译下载").SelectedIndex = (int)Mode.Allow;
+            SaveSettings();
+            Check(!persisted.HasTarget && persisted.Modes["sim-deploy"] == Mode.Allow &&
+                persisted.Modes["physical-deploy"] == Mode.Allow, "discovery may be authorized before target selection");
             Page("现场 PLC");
             Desktop.Editor = d => {
                 Find<ComboBox>(d, "绑定方式").SelectedIndex = (int)BindingKind.Softbus;
@@ -249,56 +255,42 @@ namespace OpennessDesk
             };
             Find<Button>(f, "指定地址 Lab").PerformClick();
             Check(Label("Lab 实例接口").Contains("LabSim") && reset.Enabled, "draft target shown");
-            Page("离线工程");
-            var copy = Find<ComboBox>(f, "副本修改");
-            var code = Find<ComboBox>(f, "代码修改");
-            var configuration = Find<ComboBox>(f, "组态配置");
-            var saveProject = Find<ComboBox>(f, "工程保存");
-            Check(Shows(f, "工程资料") && Shows(f, "还原副本") && Shows(f, "原工程") &&
-                Shows(f, "读取、导出、归档和副本验证") && Shows(f, "副本修改和代码修改均包含删除") &&
-                Shows(f, "全部直接授权后，执行时不再确认") && Shows(f, "包括其他 PLC 及已有的未保存修改"),
-                "offline grants disclose deletion and project-wide saves");
-            Check(copy.Parent == Find<ComboBox>(f, "副本验证").Parent && code.Parent == configuration.Parent &&
-                code.Parent == saveProject.Parent && code.Parent == Find<ComboBox>(f, "编译原工程").Parent &&
-                copy.Parent != code.Parent &&
-                copy.Parent != Find<ComboBox>(f, "读取工程").Parent, "editing grants are grouped by destination");
-            Click(f, "直接授权这四项");
-            Check(new[] { "读取工程", "导出快照", "工程归档", "副本验证" }.All(title =>
-                Find<ComboBox>(f, title).SelectedIndex == (int)Mode.Allow) &&
-                Find<ComboBox>(f, "编译原工程").SelectedIndex != (int)Mode.Allow &&
-                new[] { copy, code, configuration, saveProject }.All(choice => choice.SelectedIndex == (int)Mode.Deny),
-                "quick grants only authorize reads, export, archive and copy verification");
-            Check(new[] { copy, code, configuration, saveProject }.All(choice => choice.Items.Count == 3 &&
-                choice.Items[1].ToString() == "每次确认" && choice.Items[2].ToString() == "直接授权"),
-                "all offline edits support direct grants");
-            copy.SelectedIndex = (int)Mode.Allow;
-            Check(code.SelectedIndex == (int)Mode.Deny && configuration.SelectedIndex == (int)Mode.Deny,
-                "copy editing cannot authorize original writes");
-            code.SelectedIndex = (int)Mode.Allow;
-            Check(configuration.SelectedIndex == (int)Mode.Deny, "code editing cannot authorize configuration");
-            configuration.SelectedIndex = (int)Mode.Allow;
-            Check(saveProject.SelectedIndex == (int)Mode.Deny, "editing does not imply saving");
-            saveProject.SelectedIndex = (int)Mode.Allow;
-            Click(f, "直接授权这四项");
-            Check(copy.SelectedIndex == (int)Mode.Allow && code.SelectedIndex == (int)Mode.Allow &&
-                configuration.SelectedIndex == (int)Mode.Allow && saveProject.SelectedIndex == (int)Mode.Allow,
-                "quick grants preserve explicit editing choices");
-            Page("现场权限");
-            var simulation = Find<ComboBox>(f, "仿真下载");
-            Check(simulation.Parent != Find<ComboBox>(f, "完整软件下载").Parent &&
-                simulation.Parent == Find<ComboBox>(f, "副本仿真下载").Parent &&
-                simulation.Parent == Find<ComboBox>(f, "仿真下载时停机").Parent &&
-                Shows(f, "仿真权限不授予真实设备访问"), "separate simulated and physical download controls");
-            simulation.SelectedIndex = (int)Mode.Allow;
-            Find<ComboBox>(f, "仿真下载后启动").SelectedIndex = (int)Mode.Ask;
+            Page("操作权限");
+            ComboBox Grant(string key) => Find<ComboBox>(f, Policy.Actions.Single(op => op.Key == key).Title);
+            var matrix = Find<TableLayoutPanel>(f, "操作权限表");
+            Check(matrix.RowCount == 4 && matrix.ColumnCount == 4 &&
+                new[] { "硬件组态", "代码修改", "编译下载", "离线", "仿真", "实机" }.All(label => Shows(f, label)) &&
+                Shows(f, "代码修改包含删除") && Shows(f, "全部直接授权后，执行时不再确认") &&
+                Shows(f, "文件预检无需授权") && Shows(f, "读写仿真变量") &&
+                Shows(f, "仿真授权不适用于实机"), "three by three permissions table describes the exact scope");
+            for (int i = 0; i < Policy.Actions.Length; i++)
+            {
+                var choice = Grant(Policy.Actions[i].Key);
+                Check(choice.Parent == matrix && matrix.GetColumn(choice) == 1 + i / 3 &&
+                    matrix.GetRow(choice) == 1 + i % 3 && choice.SelectedIndex == (int)Mode.Deny &&
+                    choice.Items.Count == 3 && choice.Items[1].ToString() == "每次确认" &&
+                    choice.Items[2].ToString() == "直接授权", "grant cell placement and choices " + i);
+            }
+            Check(Shows(f, "请重新选择对应目标的权限"), "new Softbus binding resets discovery grants");
+            Grant("program").SelectedIndex = (int)Mode.Allow;
+            Grant("deploy").SelectedIndex = (int)Mode.Allow;
+            Check(Grant("hardware").SelectedIndex == (int)Mode.Deny && !expiry.Enabled,
+                "offline grants do not include hardware, downloads or expiry");
+            Grant("sim-deploy").SelectedIndex = (int)Mode.Allow;
+            Grant("sim-program").SelectedIndex = (int)Mode.Ask;
+            Check(expiry.Enabled && expiry.Items.Count == 5 &&
+                expiry.Items.Cast<string>().Skip(1).SequenceEqual(new[] { "30 分钟", "2 小时", "8 小时", "长期有效" }),
+                "target expiry applies to simulation and hardware grants");
+            Capture(f, "permissions");
             expiry.SelectedIndex = 2;
             trust = "CHECK_ENTRY";
             SaveSettings();
-            Check(Label("博图长期授权") == "条目不匹配" && expiry.SelectedIndex == 0, "save updates trust and deadline");
-            Check(persisted.Modes["copy-edit"] == Mode.Allow && persisted.Modes["code-edit"] == Mode.Allow &&
-                persisted.Modes["configure"] == Mode.Allow && persisted.Modes["save"] == Mode.Allow,
-                "independent copy, code, configuration and save grants survive save");
-            Check(persisted.Modes["sim-download"] == Mode.Allow && persisted.Modes["sim-start"] == Mode.Ask &&
+            Check(Label("博图长期授权") == "条目不匹配" && expiry.SelectedIndex == 0 &&
+                expiry.Text.Contains("保留原值") && !expiry.Text.Contains("本地时间") && Shows(f, "期限按本地时间显示"),
+                "save updates trust and compact local deadline");
+            Check(persisted.Modes["hardware"] == Mode.Deny && persisted.Modes["program"] == Mode.Allow &&
+                persisted.Modes["deploy"] == Mode.Allow, "independent offline grants survive save");
+            Check(persisted.Modes["sim-deploy"] == Mode.Allow && persisted.Modes["sim-program"] == Mode.Ask &&
                 Desktop.SimulationPrompt &&
                 Policy.Actions.Where(op => op.Field && !op.Simulation).All(op => persisted.Modes[op.Key] == Mode.Deny),
                 "granting virtual access leaves all physical permissions denied");
@@ -311,7 +303,7 @@ namespace OpennessDesk
             Page("状态");
             Check(Label("工程连接测试") == "测试通过" && Label("博图长期授权") == "已长期授权" &&
                 Value("默认 PLC IP") == Instance().IP && Value("网卡或仿真实例").Contains("LabSim") &&
-                Value("默认 PLC MAC").Contains("无需") && Label("已保存的离线权限").Contains("8 项") &&
+                Value("默认 PLC MAC").Contains("无需") && Label("已保存的离线权限").Contains("直接授权 2 项") &&
                 Label("已保存的现场权限").Contains("直接授权 1 项") && Label("已保存的现场权限").Contains("每次确认 1 项"),
                 "saved permissions, target, connection and trust agree");
             Capture(f, "saved");
@@ -346,10 +338,8 @@ namespace OpennessDesk
             project.Text = b;
             Refresh();
             Check(Label("源目录状态").Contains("工程切换草稿") && Label("Lab IP") == "未指定" &&
-                copy.SelectedIndex == (int)Mode.Deny && code.SelectedIndex == (int)Mode.Deny &&
-                configuration.SelectedIndex == (int)Mode.Deny && saveProject.SelectedIndex == (int)Mode.Deny &&
-                Shows(f, "副本修改、代码修改、组态配置和工程保存") &&
-                Policy.Actions.Where(op => op.Field).All(op => Find<ComboBox>(f, op.Title).SelectedIndex == (int)Mode.Deny),
+                Shows(f, "已将新工程的九项权限全部设为禁止") &&
+                Policy.Actions.All(op => Find<ComboBox>(f, op.Title).SelectedIndex == (int)Mode.Deny),
                 "cross-project draft drops previous targets, editing and field permissions");
             Page("状态");
             Check(Value("工程文件") == a && Value("默认 PLC") == "Backup", "unsaved switch never affects overview");
@@ -376,7 +366,7 @@ namespace OpennessDesk
             Check(log.Items.Count == 2 && log.Items[0].SubItems[2].Text == "CPU 状态", "fixture log populated");
             kind.SelectedItem = "下载回调";
             Check(log.Items.Count == 1 && detail.Text.Contains("Callback=Example"), "callback details match selection");
-            Page("现场权限");
+            Page("操作权限");
             File.AppendAllText(Path.Combine(Desktop.Home, "history.tsv"),
                 "2026-01-01T00:00:02Z\ttrial-download\tproject scope=Copy Modified=False\n");
             Page("操作日志");
@@ -392,7 +382,7 @@ namespace OpennessDesk
         {
             Check(Find<Label>(f, "已保存的现场权限").Text.Contains("每次确认 1 项") &&
                 Find<Label>(f, "已保存的现场权限").Text.Contains("已过期"), "expired grants excluded from active count");
-            Click(f, "现场权限");
+            Click(f, "操作权限");
             var expiry = Find<ComboBox>(f, "现场直接授权期限");
             Check(expiry.SelectedIndex == 0 && expiry.Text.Contains("已过期") && Shows(f, "直接授权已过期"),
                 "expired deadline visible on permissions page");
@@ -458,8 +448,8 @@ namespace OpennessDesk
                     if (phase == PolicyPhase.Initial)
                     {
                         Check(attempts == 1 && Desktop.Error == null && Feedback().Contains("已保存") &&
-                            policy.Project == a && !policy.HasTarget && policy.Modes["status"] == Mode.Ask &&
-                            policy.Modes["download-software"] == Mode.Deny, "explicit reset saves without inheriting grants");
+                            policy.Project == a && !policy.HasTarget && policy.Modes.Values.All(mode => mode == Mode.Deny),
+                            "explicit reset saves without inheriting grants");
                         return;
                     }
                     Click(form, "状态");
@@ -487,22 +477,18 @@ namespace OpennessDesk
             Instance().Assign(lab);
             var prior = new Policy { Project = a, SourceRoot = sources, Until = DateTime.UtcNow.AddHours(2).Ticks };
             prior.SetPlcs(new[] { lab }, lab.Name);
-            prior.Modes["compile"] = Mode.Deny;
-            prior.Modes["status"] = prior.Modes["download-software"] = prior.Modes["trial-download"] = Mode.Allow;
-            prior.Modes["start"] = Mode.Ask;
-            prior.Modes["copy-edit"] = prior.Modes["code-edit"] = Mode.Allow;
-            prior.Modes["configure"] = prior.Modes["save"] = prior.Modes["sim-download"] = Mode.Allow;
+            foreach (var op in Policy.Actions) prior.Modes[op.Key] = Mode.Allow;
             var policy = Policy.Decode(prior.Encode());
             policy.RequireReview();
             int before = writes;
             trust = "MATCH";
             Run(policy, f => {
                 var overview = Find<Label>(f, "状态页升级提示");
-                var review = Find<Label>(f, "现场权限升级提示");
+                var review = Find<Label>(f, "操作权限升级提示");
                 var summary = Find<Label>(f, "已保存的现场权限");
                 var expiry = Find<ComboBox>(f, "现场直接授权期限");
-                var download = Find<ComboBox>(f, "仿真下载");
-                bool AllDenied() => Policy.Actions.Where(op => op.Field).All(op =>
+                var download = Find<ComboBox>(f, "仿真 · 编译下载");
+                bool AllDenied() => Policy.Actions.All(op =>
                     Find<ComboBox>(f, op.Title).SelectedIndex == (int)Mode.Deny);
                 Check(overview.Visible && overview.Text.Contains("核对 PLC 绑定") && summary.Text.Contains("全部禁止") &&
                     summary.Text.Contains("待核对") && Find<Label>(f, "博图长期授权").Text == "已长期授权",
@@ -513,13 +499,8 @@ namespace OpennessDesk
                 Capture(f, "upgrade-status");
                 Click(f, "项目设置");
                 Check(Shows(f, "本机明文 XML") && Shows(f, "配置目录的读取权限"), "local storage disclosure in settings");
-                Click(f, "离线工程");
-                Check(Find<ComboBox>(f, "读取工程").SelectedIndex == (int)Mode.Ask &&
-                    Find<ComboBox>(f, "副本修改").SelectedIndex == (int)Mode.Deny &&
-                    Find<ComboBox>(f, "代码修改").SelectedIndex == (int)Mode.Deny &&
-                    Find<ComboBox>(f, "组态配置").SelectedIndex == (int)Mode.Deny &&
-                    Find<ComboBox>(f, "工程保存").SelectedIndex == (int)Mode.Deny &&
-                    Find<ComboBox>(f, "编译原工程").SelectedIndex == (int)Mode.Deny, "offline grants downgraded, denials preserved");
+                Click(f, "操作权限");
+                Check(AllDenied(), "all nine prior grants require explicit review");
                 Click(f, "现场 PLC");
                 Desktop.Editor = d => {
                     var instances = Find<ListView>(d, "本机 Softbus 实例");
@@ -531,32 +512,30 @@ namespace OpennessDesk
                 };
                 Find<Button>(f, "指定地址 Lab").PerformClick();
                 Check(!Button(f, "撤销修改").Enabled && policy.PasswordBlob == blob, "cancelled password removal retains binding");
-                Click(f, "现场权限");
-                Check(review.Visible && review.Text.Contains("下载（含副本）和启停") && AllDenied() && !expiry.Enabled &&
+                Click(f, "操作权限");
+                Check(review.Visible && review.Text.Contains("九项权限全部禁止") && AllDenied() && !expiry.Enabled &&
                     expiry.SelectedIndex == 1, "upgrade requires new field selections and lifetime");
                 Capture(f, "upgrade-field");
                 Desktop.Approve = false;
                 Click(f, "保存设置");
-                Check(writes == before && policy.FieldReview && review.Visible && Desktop.Prompt.Contains("核对升级后的工程和现场权限") &&
-                    Desktop.Prompt.Contains("副本修改    禁止") && Desktop.Prompt.Contains("代码修改    禁止") &&
-                    Desktop.Prompt.Contains("组态配置    禁止") && Desktop.Prompt.Contains("工程保存    禁止") &&
+                Check(writes == before && policy.FieldReview && review.Visible && Desktop.Prompt.Contains("核对升级后的工程和权限") &&
+                    Policy.Actions.All(op => Desktop.Prompt.Contains(op.Title + "    禁止")) &&
                     Desktop.Prompt.Contains("LabSim") && Desktop.Prompt.Contains("已设密码") && !Desktop.Prompt.Contains(blob),
                     "cancelled review shows binding without exposing credentials");
-                Click(f, "离线工程");
-                Find<ComboBox>(f, "副本修改").SelectedIndex = (int)Mode.Allow;
-                Find<ComboBox>(f, "代码修改").SelectedIndex = (int)Mode.Ask;
+                Find<ComboBox>(f, "离线 · 代码修改").SelectedIndex = (int)Mode.Allow;
+                Find<ComboBox>(f, "仿真 · 代码修改").SelectedIndex = (int)Mode.Ask;
                 Click(f, "保存设置");
-                Check(writes == before && policy.FieldReview && Desktop.Prompt.Contains("副本修改    直接授权") &&
-                    Desktop.Prompt.Contains("代码修改    每次确认") && Desktop.Prompt.Contains("组态配置    禁止") &&
-                    Desktop.Prompt.Contains("副本修改和代码修改均包含删除") && Desktop.Prompt.Contains("工程保存覆盖整个工程"),
+                Check(writes == before && policy.FieldReview && Desktop.Prompt.Contains("离线 · 代码修改    直接授权") &&
+                    Desktop.Prompt.Contains("仿真 · 代码修改    每次确认") && Desktop.Prompt.Contains("实机 · 硬件组态    禁止") &&
+                    Desktop.Prompt.Contains("代码修改包含删除") && Desktop.Prompt.Contains("单独保存覆盖整个工程"),
                     "review accurately displays all three grant modes and write effects");
                 Click(f, "撤销修改");
-                Click(f, "现场权限");
+                Click(f, "操作权限");
                 Desktop.Approve = true;
                 download.SelectedIndex = (int)Mode.Allow;
                 Click(f, "状态");
                 Check(overview.Visible && summary.Text.Contains("全部禁止"), "draft permission never changes the saved summary");
-                Click(f, "现场权限");
+                Click(f, "操作权限");
                 Check(review.Visible && download.SelectedIndex == (int)Mode.Allow && expiry.Enabled,
                     "review navigation preserves explicit draft");
                 Desktop.ApproveField = false;
@@ -569,17 +548,14 @@ namespace OpennessDesk
                 download.SelectedIndex = (int)Mode.Ask;
                 Click(f, "保存设置");
                 Check(writes == before + 1 && !policy.FieldReview && !review.Visible && !persisted.FieldReview &&
-                    Desktop.Prompt.Contains("仿真下载") && persisted.PasswordBlob == blob && persisted.Kind == BindingKind.Softbus &&
+                    Desktop.Prompt.Contains("仿真 · 编译下载") && persisted.PasswordBlob == blob && persisted.Kind == BindingKind.Softbus &&
                     persisted.Project == a && persisted.SourceRoot == sources, "explicit review retains the unchanged credential and target");
-                Check(persisted.Modes["compile"] == Mode.Deny && persisted.Modes["status"] == Mode.Ask &&
-                    persisted.Modes["copy-edit"] == Mode.Deny && persisted.Modes["code-edit"] == Mode.Deny &&
-                    persisted.Modes["configure"] == Mode.Deny && persisted.Modes["save"] == Mode.Deny &&
-                    persisted.Modes["sim-download"] == Mode.Ask &&
-                    Policy.Actions.Where(op => op.Field && op.Key != "sim-download").All(op => persisted.Modes[op.Key] == Mode.Deny),
+                Check(persisted.Modes["sim-deploy"] == Mode.Ask &&
+                    Policy.Actions.Where(op => op.Key != "sim-deploy").All(op => persisted.Modes[op.Key] == Mode.Deny),
                     "review grants only the selected permission");
                 Click(f, "状态");
                 Check(!overview.Visible && summary.Text == "每次确认 1 项", "successful review clears overview notice");
-                Click(f, "现场权限");
+                Click(f, "操作权限");
                 Check(!review.Visible && !expiry.Enabled && download.SelectedIndex == (int)Mode.Ask,
                     "saved review stays cleared across pages");
             });
@@ -757,8 +733,8 @@ namespace OpennessDesk
                 SwitchPages();
                 var notices = new[] { "更新影响", "更新后核对", "更新后配置", "更新备份" }.Select(name => Find<Label>(form, name)).ToArray();
                 string pageText = string.Join("\n", notices.Select(label => label.Text));
-                foreach (var phrase in new[] { "暂停命令", "下载（含副本）和启停一律禁止", "核对 PLC 绑定", "“现场权限”重新选择并保存",
-                    "副本修改、代码修改、组态配置和工程保存已禁止", "仿真和真实设备分别授权", "其他离线直接授权改为每次确认", "禁止项保持禁止", "工程路径、源目录和 PLC 绑定", "本机明文 XML", "配置目录的读取权限",
+                foreach (var phrase in new[] { "暂停命令", "九项权限全部禁止", "核对 PLC 绑定", "“操作权限”按离线、仿真、实机分别选择并保存",
+                    "硬件组态、代码修改和编译下载分别授权", "代码修改包含删除", "直接授权后执行时不再确认", "工程路径、源目录和 PLC 绑定", "本机明文 XML", "配置目录的读取权限",
                     "密码按当前用户和目标单独加密", "操作权限独立保护", "先运行 doctor 和 permissions", "单独核对博图允许列表",
                     "OpennessDesk-v*.bak", "原 Windows 用户自动迁移", "保留加密备份", "失败时请勿覆盖" })
                     Check(pageText.Contains(phrase) && prompt.Contains(phrase), "upgrade guidance on page and confirmation " + phrase);
@@ -850,8 +826,8 @@ namespace OpennessDesk
                 persisted.Adapter = "Demo";
                 persisted.IP = "192.0.2.10";
                 persisted.Mac = "02:00:00:00:00:10";
-                persisted.Modes["download-software"] = Mode.Allow;
-                persisted.Modes["start"] = Mode.Ask;
+                persisted.Modes["physical-deploy"] = Mode.Allow;
+                persisted.Modes["physical-program"] = Mode.Ask;
                 persisted.Until = DateTime.UtcNow.AddMinutes(-5).Ticks;
                 Run(Policy.Decode(persisted.Encode()), Reopen);
                 ExerciseRecovery();

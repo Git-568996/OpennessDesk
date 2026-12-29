@@ -65,9 +65,8 @@ namespace OpennessDesk
                 body.Controls.Add(heading);
                 var overview = Page(tabs, "状态");
                 var settings = Page(tabs, "项目设置");
-                var offline = Page(tabs, "离线工程");
+                var grants = Page(tabs, "操作权限");
                 var devices = Page(tabs, "现场 PLC");
-                var field = Page(tabs, "现场权限");
                 LogView.Add(tabs);
                 Updates.Add(tabs);
                 tabs.SelectedTab = (TabPage)(string.IsNullOrWhiteSpace(policy.Project) ? settings.Parent : overview.Parent);
@@ -118,7 +117,7 @@ namespace OpennessDesk
                     e.SuppressKeyPress = true;
                     ShowRootStatus(true);
                 };
-                const string scope = "列表中所有 PLC 共用离线权限。真实设备和仿真分别授权，每台 PLC 单独指定目标及访问密码。";
+                const string scope = "权限仅适用于当前工程。同一目标类别内的 PLC 共用权限，仿真和实机分别授权。";
                 var scopeNotice = Notice(scope);
                 Row(settings, scopeNotice);
                 Row(settings, Note(Updates.StorageNotice, Muted));
@@ -132,20 +131,15 @@ namespace OpennessDesk
                 };
                 bool dirty = false;
                 var picker = new DevicePicker(form, devices, policy, project, query, listInstances);
-                var expiry = Options(0, "保留原值（" + Deadline(policy.Until) + "）", "30 分钟", "2 小时", "8 小时", "长期有效");
+                var expiry = Options(0, RetainDeadline(policy.Until), "30 分钟", "2 小时", "8 小时", "长期有效");
                 expiry.AccessibleName = "现场直接授权期限";
                 expiry.Width = expiry.DropDownWidth = 320;
-                var allowReads = Button("直接授权这四项");
-                var denyAll = Button("禁止下载和启停");
+                var denyAll = Button("全部禁止");
                 denyAll.ForeColor = Warning;
-                var shortcuts = Group(offline);
-                Row(shortcuts, Note("读取、导出、归档和副本验证", Ink, true), allowReads);
-                Row(shortcuts, Note("所有 PLC 共用权限。直接授权后，当前用户下的其他程序也可调用。", Muted));
-                const string editScope = "副本修改和代码修改均包含删除。所需权限全部直接授权后，执行时不再确认。";
-                Row(shortcuts, Note(editScope, Warning));
+                const string editScope = "代码修改包含删除。所需权限全部直接授权后，执行时不再确认。";
                 Label ReviewNotice(TableLayoutPanel page, string name)
                 {
-                    var note = Notice("升级后已禁止下载（含副本）和启停。请核对 PLC 绑定，在“现场权限”分别授权仿真和真实设备。副本修改、代码修改、组态配置和工程保存已禁止，可在“离线工程”分别设置。博图允许列表需单独核对。");
+                    var note = Notice("升级后九项权限全部禁止。请核对 PLC 绑定，在“操作权限”中按需选择并保存。博图允许列表需单独核对。");
                     note.AccessibleName = name;
                     note.Visible = policy.FieldReview;
                     Row(page, note);
@@ -153,49 +147,63 @@ namespace OpennessDesk
                     return note;
                 }
                 var overviewReview = ReviewNotice(overview, "状态页升级提示");
-                var fieldReview = ReviewNotice(field, "现场权限升级提示");
-                var limits = Group(field);
-                Row(limits, Note("同类目标共用权限，仿真和真实设备共用有效期。", Ink, true), denyAll);
-                Rule(limits);
-                Row(limits, Note("现场直接授权期限", Ink, true), expiry);
+                var fieldReview = ReviewNotice(grants, "操作权限升级提示");
+                var permissions = Group(grants);
+                Row(permissions, Note("按目标授权", Ink, true), denyAll);
+                Row(permissions, Note("本地读取、导出、归档和文件预检无需授权。", Muted));
+                Rule(permissions);
+                var matrix = new TableLayoutPanel {
+                    AccessibleName = "操作权限表", Dock = DockStyle.Top, AutoSize = true, ColumnCount = 4, RowCount = 4
+                };
+                matrix.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+                for (int i = 0; i < 3; i++) matrix.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / 3));
+                void Caption(string text, int col, int row)
+                {
+                    var label = Note(text, row == 0 ? Accent : Ink, true);
+                    label.Margin = new Padding(3, 6, 8, 6);
+                    label.Anchor = col == 0 ? AnchorStyles.Left : AnchorStyles.None;
+                    matrix.Controls.Add(label, col, row);
+                }
+                string[] targets = { "离线", "仿真", "实机" };
+                string[] categories = { "硬件组态", "代码修改", "编译下载" };
+                int SavedChoice(Operation op) => (int)policy.Modes[op.Key];
+                Caption("操作", 0, 0);
+                for (int i = 0; i < 3; i++)
+                {
+                    Caption(targets[i], i + 1, 0);
+                    Caption(categories[i], 0, i + 1);
+                }
+                for (int row = 0; row < categories.Length; row++)
+                {
+                    for (int col = 0; col < targets.Length; col++)
+                    {
+                        var op = Policy.Actions[col * categories.Length + row];
+                        var choice = Options(SavedChoice(op), "禁止", "每次确认", "直接授权");
+                        choice.AccessibleName = op.Title;
+                        choice.AccessibleDescription = op.Detail;
+                        choice.Dock = DockStyle.Fill;
+                        choice.Width = 96;
+                        choice.Margin = new Padding(4, 5, 4, 5);
+                        choices.Add(op.Key, choice);
+                        matrix.Controls.Add(choice, col + 1, row + 1);
+                    }
+                }
+                Row(permissions, matrix);
+                Rule(permissions);
+                Row(permissions, Note(editScope, Warning));
+                Row(permissions, Note("离线编译不含下载。仿真和实机的编译下载包括网络访问及下载时启停。", Muted));
+                Row(permissions, Note("仿真编译下载还允许读写仿真变量、启停虚拟 CPU 和上下电。", Muted));
+                Row(permissions, Note("随修改保存沿用操作权限。单独保存整个工程需离线硬件组态和代码修改两项。", Muted));
+                var limits = Group(grants);
+                Row(limits, Note("仿真和实机直接授权期限", Ink, true), expiry);
                 limits.SizeChanged += (s, e) => expiry.Width = Math.Min(expiry.DropDownWidth, limits.Width / 2);
-                Row(limits, Note("下载需工程归档权限，目标核对失败即中止。启停仅限下载流程。", Muted));
-                Row(limits, Note("仿真权限不授予真实设备访问。副本仿真下载仅限本机 Softbus。", Muted));
                 var expiryHint = Note("", Muted);
                 expiryHint.AccessibleName = "授权期限提示";
                 Row(limits, expiryHint);
-
-                TableLayoutPanel PermissionGroup(TableLayoutPanel page, string title)
-                {
-                    var group = Group(page);
-                    Row(group, Note(title, Accent, true));
-                    return group;
-                }
-                var projectActions = PermissionGroup(offline, "工程资料");
-                var copyActions = PermissionGroup(offline, "还原副本");
-                var originalActions = PermissionGroup(offline, "原工程");
-                var edits = Policy.Actions.Where(op => op.DefaultDeny && !op.Field).ToArray();
-                var simActions = PermissionGroup(field, "仿真 PLC");
-                var fieldActions = PermissionGroup(field, "真实设备");
-                fieldActions.Margin = Padding.Empty;
-                int SavedChoice(Operation op) => (int)policy.Modes[op.Key];
-                // Put the additional copy-download permission after the general simulation grants.
-                foreach (var op in Policy.Actions.OrderBy(op => op.Key == "trial-download"))
-                {
-                    var choice = Options(SavedChoice(op), "禁止", "每次确认", "直接授权");
-                    choice.AccessibleName = op.Title;
-                    choices.Add(op.Key, choice);
-                    var description = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Top, ColumnCount = 1 };
-                    description.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-                    description.Controls.Add(Note(op.Title, Ink, true));
-                    description.Controls.Add(Note(op.Detail, Muted));
-                    var group = op.Field ? (op.Simulation ? simActions : fieldActions) :
-                        op.Key == "trial" || op.Key == "copy-edit" ? copyActions :
-                        op.Key == "compile" || op.DefaultDeny ? originalActions : projectActions;
-                    if (group.RowCount > 0) Rule(group);
-                    Row(group, description, choice);
-                }
-
+                Row(limits, Note("同类目标共用权限，仿真授权不适用于实机。当前用户下其他程序也可调用。", Muted));
+                var targetReset = Notice("PLC 绑定有变化，请重新选择对应目标的权限。");
+                targetReset.Visible = false;
+                Row(limits, targetReset);
                 var live = Policy.Actions.Where(op => op.Field).ToArray();
                 void RefreshTarget()
                 {
@@ -204,15 +212,11 @@ namespace OpennessDesk
                 foreach (var op in live) choices[op.Key].SelectedIndexChanged += (s, e) => RefreshTarget();
                 RefreshTarget();
                 if (!expiry.Enabled && policy.Until == 0) expiry.SelectedIndex = 1;
-                void DenyField()
+                void DenyAll()
                 {
-                    foreach (var op in live) choices[op.Key].SelectedIndex = (int)Mode.Deny;
+                    foreach (var choice in choices.Values) choice.SelectedIndex = (int)Mode.Deny;
                 }
-                denyAll.Click += (s, e) => DenyField();
-                allowReads.Click += (s, e) => {
-                    foreach (var key in new[] { "status", "export", "archive", "trial" })
-                        choices[key].SelectedIndex = (int)Mode.Allow;
-                };
+                denyAll.Click += (s, e) => DenyAll();
 
                 var save = Button("保存设置", Accent);
                 var reset = Button("撤销修改");
@@ -240,6 +244,7 @@ namespace OpennessDesk
                 {
                     var now = DateTime.UtcNow.Ticks;
                     int offlineDirect = Policy.Actions.Count(op => !op.Field && policy.Effective(op, now) == Mode.Allow);
+                    int offlineAsk = Policy.Actions.Count(op => !op.Field && policy.Effective(op, now) == Mode.Ask);
                     int direct = live.Count(op => policy.Effective(op, now) == Mode.Allow);
                     int ask = live.Count(op => policy.Effective(op, now) == Mode.Ask);
                     bool expired = live.Any(op => policy.Modes[op.Key] == Mode.Allow) && direct == 0;
@@ -247,21 +252,22 @@ namespace OpennessDesk
                     if (direct > 0) status += $"   ·   直接授权 {direct} 项（{Deadline(policy.Until)}）";
                     if (expired) status += "   ·   现场直接授权已过期";
                     bool configured = !string.IsNullOrWhiteSpace(policy.Project);
-                    offlineSummary.Text = configured ? $"直接授权 {offlineDirect} 项" : "尚未绑定工程";
+                    offlineSummary.Text = !configured ? "尚未绑定工程" : offlineDirect + offlineAsk == 0 ?
+                        "全部禁止" : $"每次确认 {offlineAsk} 项   ·   直接授权 {offlineDirect} 项";
                     overviewReview.Visible = fieldReview.Visible = policy.FieldReview;
                     fieldSummary.ForeColor = policy.FieldReview ? Warning : Ink;
                     fieldSummary.Text = policy.FieldReview ? "全部禁止   ·   升级后待核对" : configured ? status : "全部禁止";
-                    string deadline = Deadline(project.Project == policy.Project ? policy.Until : 0);
+                    string deadline = RetainDeadline(project.Project == policy.Project ? policy.Until : 0);
                     if (priorExpiry != deadline && !expiry.DroppedDown)
                     {
                         priorExpiry = deadline;
-                        expiry.Items[0] = "保留原值（" + deadline + "）";
+                        expiry.Items[0] = deadline;
                     }
                     bool keepingExpired = expired && project.Project == policy.Project && expiry.Enabled && expiry.SelectedIndex == 0;
                     expiryHint.ForeColor = keepingExpired ? Warning : Muted;
                     expiryHint.Text = keepingExpired
                         ? "直接授权已过期，对应操作已禁止。需要续期时请重新选择期限并保存。"
-                        : "直接授权到期后，对应操作将被禁止。刷新网卡、搜索和核对设备不受影响。";
+                        : "期限按本地时间显示。到期后对应操作将被禁止，离线权限不受影响。";
                 }
                 string currentPath = "";
                 string stale = null;
@@ -281,6 +287,7 @@ namespace OpennessDesk
                 void Reload(string suggestion = "")
                 {
                     project.Reload(suggestion);
+                    targetReset.Visible = false;
                     root.Text = policy.SourceRoot;
                     ShowRootStatus(true);
                     foreach (var op in Policy.Actions) choices[op.Key].SelectedIndex = SavedChoice(op);
@@ -292,25 +299,44 @@ namespace OpennessDesk
                 expiry.SelectedIndexChanged += Changed;
                 expiry.SelectedIndexChanged += (s, e) => Summary();
                 expiry.EnabledChanged += (s, e) => Summary();
-                tabs.SelectedIndexChanged += (s, e) => { if (tabs.SelectedTab == field.Parent) Summary(); };
+                tabs.SelectedIndexChanged += (s, e) => { if (tabs.SelectedTab == grants.Parent) Summary(); };
                 root.TextChanged += (s, e) => {
                     ShowRootStatus(false);
                     Changed(s, e);
                 };
-                picker.Changed += Changed;
+                // A discovery grant made before binding must never implicitly
+                // grant downloads to a newly selected target.
+                var lastTargets = policy.Plcs.Select(plc => plc.Copy()).ToArray();
+                void CheckTargets()
+                {
+                    if (project.Items.Length == 0) return; // A refresh may still be pending.
+                    foreach (var target in project.Items)
+                    {
+                        var old = lastTargets.FirstOrDefault(plc => plc.Name == target.Name);
+                        if (old != null && SameTarget(old, target)) continue;
+                        bool sim = target.Kind != BindingKind.Physical;
+                        foreach (var op in live.Where(o => o.Simulation == sim || (old != null &&
+                            o.Simulation == (old.Kind != BindingKind.Physical))))
+                        {
+                            if (choices[op.Key].SelectedIndex != (int)Mode.Deny) targetReset.Visible = true;
+                            choices[op.Key].SelectedIndex = (int)Mode.Deny;
+                        }
+                    }
+                    lastTargets = project.Items.Select(plc => plc.Copy()).ToArray();
+                }
+                picker.Changed += (s, e) => { CheckTargets(); Changed(s, e); };
                 project.Changed += (s, e) => {
                     bool newPath = !string.Equals(project.Project, currentPath, StringComparison.OrdinalIgnoreCase);
                     bool other = project.Project != policy.Project;
                     if (newPath && other)
                     {
-                        DenyField();
-                        foreach (var op in edits)
-                            choices[op.Key].SelectedIndex = (int)Mode.Deny;
+                        DenyAll();
                         expiry.SelectedIndex = 1;
                     }
+                    CheckTargets();
                     // Saving changes the baseline even when the path in the editor stays the same.
                     scopeNotice.Text = other && policy.Project.Length > 0 ? scope +
-                        "\r\n已重置新工程的现场权限、副本修改、代码修改、组态配置和工程保存权限。源目录沿用当前填写值，请在保存前核对。" : scope;
+                        "\r\n已将新工程的九项权限全部设为禁止。源目录沿用当前填写值，请在保存前核对。" : scope;
                     currentPath = project.Project;
                     ShowRootStatus(false);
                     Summary();
@@ -341,44 +367,30 @@ namespace OpennessDesk
                         if (policy.SourceRoot != draft.SourceRoot && draft.SourceRoot.Length > 0) draft.Sources();
                         bool bindingChanged = policy.Project != draft.Project || policy.PlcName != draft.PlcName ||
                             policy.SourceRoot != draft.SourceRoot || !SamePlcs(policy.Plcs, draft.Plcs);
-                        if (bindingChanged || policy.FieldReview)
+                        bool newFieldGrant = direct.Length > 0 && (bindingChanged || policy.FieldReview ||
+                            policy.Until != draft.Until || direct.Any(op => policy.Modes[op.Key] != Mode.Allow));
+                        if (bindingChanged || policy.FieldReview || newFieldGrant)
                         {
-                            var allowed = Policy.Actions.Where(op => draft.Modes[op.Key] == Mode.Allow).Select(op => op.Title).ToArray();
                             var before = !bindingChanged || string.IsNullOrWhiteSpace(policy.Project) ? "" : "\r\n\r\n原设置\r\n" + Binding(policy);
                             var details = scope + "\r\n" + Binding(draft) +
-                                "\r\n绑定方式或目标改变时将清除对应的旧密码。\r\n\r\n直接授权的操作    " +
-                                (allowed.Length == 0 ? "无" : string.Join("、", allowed)) +
-                                "\r\n\r\n" + string.Join("\r\n", edits.Select(op =>
-                                    op.Title + "    " + choices[op.Key].SelectedItem)) +
-                                "\r\n" + editScope + "\r\n工程保存覆盖整个工程，包括其他 PLC 和已有的未保存修改。";
+                                "\r\n绑定方式或目标改变时将清除对应的旧密码。\r\n\r\n" +
+                                string.Join("\r\n", Policy.Actions.Select(op => op.Title + "    " + choices[op.Key].SelectedItem)) +
+                                "\r\n\r\n" + editScope + "\r\n单独保存覆盖整个工程，包括其他 PLC 和已有的未保存修改。";
+                            if (newFieldGrant)
+                                details += "\r\n\r\n仿真和实机直接授权有效期    " + Deadline(draft.Until) +
+                                    "\r\n当前 Windows 用户下的其他程序也能调用这些操作。\r\n" +
+                                    string.Join("\r\n", direct.Select(op => "• " + op.Title + "    " + op.Detail)) +
+                                    "\r\n仿真权限不适用于实机。实机下载及启停可能影响设备动作。";
                             if (policy.FieldReview)
-                            {
-                                var ask = live.Where(op => draft.Modes[op.Key] == Mode.Ask).Select(op => op.Title).ToArray();
-                                details = "升级后下载（含副本）和启停已全部禁止。请核对每台 PLC 的绑定及本次选择。\r\n\r\n" +
-                                    details + "\r\n每次确认的现场操作    " + (ask.Length == 0 ? "无" : string.Join("、", ask)) +
-                                    "\r\n未列出的现场操作保持禁止。";
-                            }
-                            details += "\r\n\r\n如需调整授权，请取消并检查离线或现场权限。" + before;
+                                details = "升级后九项权限均已重置。请核对每台 PLC 的绑定及本次选择。\r\n\r\n" + details;
+                            details += "\r\n\r\n如需调整授权，请取消并检查“操作权限”。" + before;
                             if (replacing)
                                 details = "旧配置无法读取。本次保存将覆盖原文件，程序的 .bak 不含旧设置。" +
                                     "若更新尚未完成或迁移失败，请取消并保留原文件及 .bak。\r\n\r\n" + details;
-                            string title = replacing ? "确认覆盖旧配置" : policy.FieldReview ? "核对升级后的工程和现场权限" : "确认项目与权限范围";
-                            if (!Desktop.ConfirmSettings(title, details, false, form)) return;
-                        }
-                        if (direct.Length > 0 && (bindingChanged || policy.FieldReview || policy.Until != draft.Until ||
-                            direct.Any(op => policy.Modes[op.Key] != Mode.Allow)))
-                        {
-                            var details = "在授权有效期内，同类目标共用以下直接授权。\r\n" +
-                                "此 Windows 用户下的其他程序也能通过该工具调用这些操作。\r\n\r\n" +
-                                Binding(draft) + "\r\n" +
-                                "只有完整绑定网络目标或 Softbus 实例的 PLC 才能核对或下载。\r\n" +
-                                $"有效期    {Deadline(draft.Until)}\r\n\r\n" +
-                                string.Join("\r\n", direct.Select(op => (op.Simulation ? "• 仿真    " : "• 真实设备    ") +
-                                    op.Title + "    " + op.Detail)) +
-                                "\r\n\r\n副本仿真下载仅限本机 Softbus。仿真权限不授予真实设备访问。" +
-                                "\r\n我已核实绑定方式和目标，已确认设备状态和现场安全条件。";
-                            if (!Desktop.ConfirmSettings("确认现场直接授权", details, true, form,
-                                simulation: direct.All(op => op.Simulation))) return;
+                            string title = replacing ? "确认覆盖旧配置" : newFieldGrant ? "确认现场直接授权" :
+                                policy.FieldReview ? "核对升级后的工程和权限" : "确认项目与权限范围";
+                            if (!Desktop.ConfirmSettings(title, details, newFieldGrant, form,
+                                simulation: newFieldGrant && direct.All(op => op.Simulation))) return;
                         }
                         savePolicy(draft);
                         replacing = false;
@@ -412,11 +424,13 @@ namespace OpennessDesk
             }
         }
 
+        private static bool SameTarget(PlcInfo x, PlcInfo y) =>
+            x.Name == y.Name && x.CpuType == y.CpuType && x.Kind == y.Kind &&
+            x.InstanceName == y.InstanceName && x.SimInterface == y.SimInterface &&
+            x.Adapter == y.Adapter && x.Number == y.Number && x.IP == y.IP && x.Mac == y.Mac;
+
         internal static bool SamePlcs(PlcInfo[] a, PlcInfo[] b) =>
-            a.Length == b.Length && a.Zip(b, (x, y) => x.Name == y.Name && x.CpuType == y.CpuType &&
-                x.Kind == y.Kind && x.InstanceName == y.InstanceName && x.SimInterface == y.SimInterface &&
-                x.Adapter == y.Adapter && x.Number == y.Number &&
-                x.IP == y.IP && x.Mac == y.Mac && x.PasswordBlob == y.PasswordBlob).All(equal => equal);
+            a.Length == b.Length && a.Zip(b, (x, y) => SameTarget(x, y) && x.PasswordBlob == y.PasswordBlob).All(equal => equal);
 
         private static string Binding(Policy p) =>
             $"工程    {p.Project}\r\n默认 PLC    {p.PlcName}\r\n" +
@@ -854,6 +868,10 @@ namespace OpennessDesk
             };
             return form;
         }
+
+        private static string RetainDeadline(long ticks) => ticks == 0 ? "保留原值（长期有效）" :
+            (ticks <= DateTime.UtcNow.Ticks ? "已过期" : "保留原值") +
+            new DateTime(ticks, DateTimeKind.Utc).ToLocalTime().ToString("（yyyy-MM-dd HH:mm）");
 
         private static string Deadline(long ticks) => ticks == 0 ? "长期有效" :
             new DateTime(ticks, DateTimeKind.Utc).ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss") +

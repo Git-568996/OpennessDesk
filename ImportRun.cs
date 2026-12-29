@@ -130,6 +130,13 @@ namespace OpennessDesk
             Part("Delete", guard, open, execute, canCommit, commit);
         }
 
+        internal void DirectEdit<T>(string action, Action guard, Func<string, T> open, Action execute,
+            Func<T, bool> canCommit, Action<T> commit) where T : IDisposable
+        {
+            if (scope != "Original") throw new InvalidOperationException("直接修改仅适用于当前原工程。");
+            Part(action, guard, open, execute, canCommit, commit);
+        }
+
         internal void Retire<T>(RetireRun retirement, IRetireStore store, Action guard, Func<string, T> open,
             Func<T, bool> canCommit, Action<T> commit) where T : IDisposable
         {

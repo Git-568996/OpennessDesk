@@ -6,16 +6,17 @@
 
 | 操作 | 工具权限 | 结果 |
 | --- | --- | --- |
-| `inspect` | 读取已保存的 PLC 和源目录设置 | 只检查文件、格式及摘要，不连接博图，不验证实际引用或授权 |
-| `trial --review-retire` | `trial`、`archive` | 只预审候选清单，在副本生成受审清单，不删除 |
-| `trial --review-retire` 另带导入文件 | `trial`、`archive`、`copy-edit` | 在副本导入并复核，生成受审清单，不删除 |
-| `trial --retire` | `trial`、`archive`、`copy-edit` | 只在副本删除、编译、保存和重开验证 |
-| `trial-download --retire` | 上一行另加 `trial-download`、`sim-download` | 副本验证通过后仿真下载。若指定启停选项，另需对应的 `sim-stop`、`sim-start` 权限 |
-| `cleanup --retire` | `code-edit`、`copy-edit`、`trial`、`archive`、`compile`、`save` | 本次副本实际删除并验证通过后，清理并保存整个离线原工程，不下载 |
+| `inspect` | 无 | 只检查文件、格式及摘要，不连接博图，不验证实际引用或授权 |
+| `trial --review-retire` | `deploy` | 编译还原副本并生成受审清单，不删除 |
+| `trial --retire` | `program` 和 `deploy` | 只在副本删除、编译、保存和重开验证 |
+| `trial-download --retire` | `sim-program` 和 `sim-deploy` | 副本验证通过后向已绑定的本机 Softbus 实例下载全部软件 |
+| `cleanup --retire` | `program` 和 `deploy` | 本次副本实际删除并验证通过后，清理并保存整个离线原工程，不下载 |
 
-“副本验证”对应 `trial`，“副本修改”对应 `copy-edit`，“代码修改”对应 `code-edit`。只在副本操作时无需开启原工程的代码修改、编译或保存权限。`cleanup` 需要先在新副本实际删除并验证，因此同时检查两项修改权限。
+带增量导入时，`trial` 的代码和类型输入需要 `program`，OPC UA 接口需要 `hardware`。`trial-download` 对应 `sim-program` 和 `sim-hardware`。混合输入须同时具备两类修改权限。`cleanup` 不接受增量导入。
 
-两项修改权限和工程保存权限默认禁止。自 1.7.0 起，全部所需权限为 `Allow` 时直接执行，包括受审删除。有 `Ask` 时，同一请求合并确认一次，有 `Deny` 或授权到期则中止。请在执行前核对工程、PLC、范围、顺序和摘要。升级后用 `permissions` 核对生效的权限，并从候选表重新预审。
+2.0.0 的普通离线副本和原工程共用离线权限。若在 `trial --plc Lab` 后紧跟 `--bound` 做[定向试编](bridge.md#按已绑定目标试编副本)，则按绑定的仿真或实机列核对上表中的权限。仅在副本执行，不连接目标、不下载、不写回原工程。仿真下载另用 `trial-download`。
+
+全部所需权限直接授权时不再确认，包括删除。有 `Ask` 时，同一请求合并确认一次，有 `Deny` 或授权到期则中止。执行前请核对工程、PLC、范围、顺序和摘要。升级后用 `permissions` 核对生效的权限，并从候选表重新预审。
 
 ## 1. 准备候选清单
 
@@ -85,14 +86,14 @@ Lab	Tag	-	Lamp	Area/Flags	Bool	%M4.0
 
 ### UDT 成员声明核验
 
-1.7.0 新增 UDT 成员声明核验。可在 `help` 中查找 `DeclarationSHA256` 确认程序是否包含这项变更。仍使用上面的四列或七列候选表。只预审时，执行完第 2 节的 `inspect` 和 `trial --review-retire` 后停下，核对 `ReviewOnly` 和受审表。没有生成表时，从候选表重新开始。
+使用上面的四列或七列候选表。只预审时，执行完第 2 节的 `inspect` 和 `trial --review-retire` 后停下，核对 `ReviewOnly` 和受审表。没有生成表时，从候选表重新开始。
 
 例如实例 DB `State` 的所属 FB 为 `Control`，两者的静态成员 `Memo` 都声明为 `"Packet"`。交叉引用可能把 `Memo` 写在 `ReferencedAsName` 中，同时给出 `@"Control".Memo ▶ Data type`。工具按位置逐条检查。
 
 1. 使用方的 `InstanceType` 或类型根的反向 `TypeInstance` 必须带 `Declaration`。核实当前 PLC 根对象、对端代理、精确名称、方向及成员路径。相对名不能带别名代理、地址或其他位置。单独出现同名成员不能证明归属。显式读写和其他位置分别处理。
 2. 用本次 V21 单对象 XML 核对接口分区、成员层级、类型名及有序字段布局。实例 DB 还需要唯一所属 FB、直接根实例关系、`InstanceOfName` 及一致的成员声明子树。FC 可核对 `InOut` 和 `Temp`。全局 DB、UDT 和嵌套结构逐层核对。经过具名 UDT 时，每层都须取得对应的独立类型定义和指纹。
 3. 日志中的 `Rule=UdtDeclaration` 保留原始方向、位置和类型。示例中即使只有实例 DB 报告，仍记录 `State → Packet` 和 `Control → Packet`，并保留 `State → Control`。若全部获准退役，顺序为 `State → Control → Packet`。若保留 FB，须保留它使用的类型。中间类型的依赖见 `NestedDeclaration`。同一类型用在多个字段时，`ReferencedBy` 只列一次引用方，摘要保留每个位置。
-4. 预审通过时查找 `ReviewFormat=Declaration`。工具在两次预检、预审副本重开后核对证据。执行受审清单时在逐项删除前复核仍应存在的声明，包括只有类型侧报告的位置。事务内只复用与当前指纹匹配的本次证据，禁止补导 XML。`cleanup` 仍须通过本次副本实删复核并具备原工程修改、编译和保存权限。
+4. 预审通过时查找 `ReviewFormat=Declaration`。工具在两次预检、预审副本重开后核对证据。执行受审清单时在逐项删除前复核仍应存在的声明，包括只有类型侧报告的位置。事务内只复用与当前指纹匹配的本次证据，禁止补导 XML。`cleanup` 仍须通过本次副本实删复核并具备离线 `program` 和 `deploy` 权限。
 
 当前仅核验明确的相对成员路径、带引号的无命名空间类型及定长一维 UDT 数组声明，如 `Array[1..5] of "Packet"`。不解析动态下标或猜测其他语言的位置格式。缺少成员层级、类型身份、代理或一致的 XML 时停止，检查 `Check=Rejected`、`Query`、`Source`、`AliasName` 和 `ReferenceLocation`。若实际接口返回了其他形态，保留本地诊断供核查。预审失败不代表后续行已查完。
 
@@ -106,7 +107,7 @@ Lab	Tag	-	Lamp	Area/Flags	Bool	%M4.0
 
 如需增量导入，在 `inspect`、预审和副本执行命令末尾追加相同输入，例如 `scl:New.scl`，逐项核对路径、顺序和摘要。受审清单不绑定增量文件。导入前已存在的外部引用会直接阻止执行。含 `Tag` 时禁止同时导入 `tags:` 变量表。需要分段编译时，`inspect` 和 `trial` 可在 PLC 名后、退役选项前加 `--compile-types`，文件先列全部类型，再列其他输入。
 
-**仅在另获本机仿真下载许可时**使用下列命令。原工程须已在博图界面打开。仅接受绑定的本机 Softbus 实例，不接受实体 PLC、TCP/IP 仿真、现成副本或 `--compile-types`。如另获启停许可，将 `--stop`、`--start` 放在 `--retire` 之前。
+**仅在另获本机仿真下载许可时**使用下列命令。原工程须已在博图界面打开。仅接受绑定的本机 Softbus 实例，不接受实体 PLC、TCP/IP 仿真、现成副本或 `--compile-types`。仅当任务明确要求允许下载时启停，才将 `--stop`、`--start` 放在 `--retire` 之前。启停回调包含在 `sim-deploy` 中。
 
 ```powershell
 & $desk trial-download --plc Lab --retire RetireReview.tsv
@@ -130,6 +131,7 @@ Lab	Tag	-	Lamp	Area/Flags	Bool	%M4.0
 | 观察结果 | 处理 |
 | --- | --- |
 | 预审或依赖被拒绝 | 核对 `Query`、`Scope`、`Source`、`ReferenceType`、`Access`、`ReferenceLocation` 及 `Opposite`。图已完整取得时按 `Check=Rejected` 查看每组冲突。身份或引用证据获取失败会立即停止，修正后重新预审 |
+| `Peer=Unresolved Underlying=NotRead` | 对端设备、名称或位置信息不完整，未读取该对端的底层对象。检查 `Missing`、源路径和全部位置。即使同一对象另有正常位置，仍保留这条未核实的引用，不能据此删除 |
 | `Transaction=CommitUnknown`、`DisposeFailed` 或 `CommittedParts` 大于零但未保存 | 保持原界面打开，核对同一 PID、工程、PLC 和 `Modified`。勿直接保存、丢弃或重试。获准时用 `status --plc Lab` 辅助核查，结构摘要无法证明已回滚 |
 | `Save=Called` 或 `Returned` | 保存结果或保存后复核未确认。`Save=Verified` 表示保存和复核已完成，此后即使最终归档或断开失败，也不能假设原工程未改变 |
 | 仿真下载提交后异常 | 核对博图、回调及 `CPUActual`，不得假定仿真目标未改变 |

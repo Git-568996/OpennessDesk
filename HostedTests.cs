@@ -61,7 +61,7 @@ namespace OpennessDesk
             var list = new Request(new[] { "adapters" });
             var find = new Request(new[] { "search" });
             var probe = new Request(new[] { "probe" });
-            policy.Modes["status"] = Mode.Deny;
+            Check(!new Request(new[] { "status" }).NeedsConfirmation(policy, 0), "status is local");
             Check(!list.Field && !list.VerifyTarget && list.Required.Length == 0 &&
                 !list.NeedsConfirmation(policy, 0), "local adapter list");
             Check(find.Field && !find.Download && !find.VerifyTarget && find.Required.Length == 0 &&
@@ -70,9 +70,11 @@ namespace OpennessDesk
                 probe.Required.Length == 0, "target verification has no grant");
             Reject<InvalidDataException>(() => find.NeedsConfirmation(policy, 0));
             policy.Adapter = "Example";
+            Reject<UnauthorizedAccessException>(() => find.NeedsConfirmation(policy, 0));
+            policy.Modes["physical-deploy"] = Mode.Allow;
             Check(!find.NeedsConfirmation(policy, 0), "search before binding IP");
             Reject<UnauthorizedAccessException>(() => probe.NeedsConfirmation(policy, 0));
-            Reject<UnauthorizedAccessException>(() => new Request(new[] { "status" }).NeedsConfirmation(policy, 0));
+            Check(!new Request(new[] { "status" }).NeedsConfirmation(policy, 0), "offline read");
             var card = new NetworkCard(policy.Adapter, policy.Number);
             Check(card.Matches("Example", 1) && !card.Matches("Example", 2), "exact card");
             var d = new Station("station", "Example", "192.0.2.42", "02:00:00:00:00:42");
@@ -85,7 +87,8 @@ namespace OpennessDesk
             policy.Mac = d.Mac;
             Reject<UnauthorizedAccessException>(() => probe.NeedsConfirmation(policy, 0));
             policy.Plcs[0].CpuType = "ExampleCpu";
-            Check(!probe.NeedsConfirmation(policy, 0), "probe verifies a bound device without a field grant");
+            Check(!probe.NeedsConfirmation(policy, 0), "probe verifies a bound device with deploy");
+            policy.Modes["physical-deploy"] = Mode.Deny;
             string sample = Guid.NewGuid().ToString("N");
             policy.PasswordBlob = PlcPassword.Seal(policy, sample);
             var bytes = policy.Encode();
@@ -104,7 +107,7 @@ namespace OpennessDesk
             p.Adapter = "Example";
             p.IP = "192.0.2.41";
             p.Mac = "02:00:00:00:00:41";
-            p.Modes["status"] = Mode.Allow;
+            p.Modes["physical-deploy"] = Mode.Allow;
             string first = Guid.NewGuid().ToString("N"), second = Guid.NewGuid().ToString("N");
             p.PasswordBlob = PlcPassword.Seal(p, first);
             var probe = new Request(new[] { "probe", "--plc", "Sub" });
@@ -139,12 +142,12 @@ namespace OpennessDesk
             Check(!probe.NeedsConfirmation(target, 0), "probe after binding a second PLC");
             Check(search.SearchCard(target).Matches("Other", 2) && new Request(new[] { "search" }).SearchCard(copy).Matches("Example", 1),
                 "saved adapter selected per PLC");
-            copy.Modes["archive"] = Mode.Allow;
             foreach (var key in new[] { "download-changes", "download-software", "download-all" })
             {
                 var download = new Request(new[] { key, "--plc", "Sub" });
+                copy.Modes["physical-deploy"] = Mode.Deny;
                 Reject<UnauthorizedAccessException>(() => download.NeedsConfirmation(target, 0));
-                copy.Modes[key] = Mode.Allow;
+                copy.Modes["physical-deploy"] = Mode.Allow;
                 Check(download.VerifyTarget && download.Required.Length == 2 && download.Includes(key) &&
                     download.Includes("archive") && !download.NeedsConfirmation(target, 0),
                     "download requires target verification " + key);
@@ -152,8 +155,8 @@ namespace OpennessDesk
             target.Until = 1;
             Reject<UnauthorizedAccessException>(() => new Request(new[] { "download-all", "--plc", "Sub" })
                 .NeedsConfirmation(target, 1));
-            Check(!probe.NeedsConfirmation(target, 1) && !search.NeedsConfirmation(target, 1),
-                "download expiry does not block discovery or probe");
+            Reject<UnauthorizedAccessException>(() => probe.NeedsConfirmation(target, 1));
+            Reject<UnauthorizedAccessException>(() => search.NeedsConfirmation(target, 1));
         }
         public static int Main(string[] args)
         {
@@ -167,6 +170,9 @@ namespace OpennessDesk
             CheckConfirmations();
             CheckImportPlan(args.Single());
             CheckBridge(args.Single());
+            CheckHardwareOps();
+            CheckRuntimeOps();
+            CheckProgramOps(args.Single());
             CheckDirectDelete();
             CheckRetirement(args.Single());
             CheckRetireTags();

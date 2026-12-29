@@ -156,9 +156,16 @@ namespace OpennessDesk
             Func<string> send = () => { ++calls; dirty = true; return "TIA=Success errors=0 warnings=0"; };
             Func<string> callbacks = () => " StopSelected=False StartSelected=True";
             Func<string> cpu = () => { ++reads; return "Stop"; };
-            p.Modes["sim-start"] = Mode.Deny;
+            Check(request.Includes("start") && !request.Includes("stop") &&
+                request.RequiredFor(p).Single().Key == "sim-deploy",
+                "start callback is an explicit step, covered only by the bound simulator deployment grant");
+            p.Modes["deploy"] = p.Modes["physical-deploy"] = Mode.Allow;
+            p.Modes["sim-deploy"] = Mode.Deny;
             Reject<UnauthorizedAccessException>(() => DownloadAttempt.Submit(original, ready, send, callbacks, cpu, log.Add));
-            p.Modes["sim-start"] = Mode.Allow;
+            p.Modes["sim-deploy"] = Mode.Allow;
+            p.Until = 10;
+            Reject<UnauthorizedAccessException>(() => DownloadAttempt.Submit(original,
+                () => request.NeedsConfirmation(p, 10), send, callbacks, cpu, log.Add));
             Reject<InvalidOperationException>(() => DownloadAttempt.Submit(original,
                 () => Softbus.Verify(p, new[] { endpoint }, endpoint.Id + 1), send, callbacks, cpu, log.Add));
             Check(calls == 0 && reads == 0, "revocation or replaced instance stops before submission");
