@@ -716,6 +716,10 @@ namespace OpennessDesk
             CheckBridge(root.FullName);
             CheckHardwareOps();
             CheckRuntimeOps();
+            CheckWebCredential();
+            CheckWebOps();
+            CheckWebApi();
+            if (Environment.GetEnvironmentVariable("OPENNESSDESK_TEST_LOOPBACK") == "1") CheckWebTls();
             CheckProgramOps(root.FullName);
             CheckDirectDelete();
             CheckRetirement(root.FullName);

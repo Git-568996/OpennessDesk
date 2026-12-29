@@ -34,6 +34,17 @@ namespace OpennessDesk
                 case "probe": return "核对设备";
                 case "apply": return "导入并保存原工程";
                 case "cleanup": return "原工程清理";
+                case "web-status": return "读取 CPU 状态";
+                case "web-run": return "启动 CPU";
+                case "web-stop": return "停止 CPU";
+                case "web-browse": return "浏览在线符号";
+                case "web-diagnostics": return "读取诊断缓冲区";
+                case "web-read": return "读取在线变量";
+                case "web-watch": return "监视在线变量";
+                case "web-write": return "写入在线变量";
+                case "hw-export": return "导出硬件属性";
+                case "hw-read": return "读取硬件属性";
+                case "hw-write": return "写入硬件属性";
                 case "pwm-apply": return "硬件组态预检";
                 case "pwm-status": return "读取 PWM 硬件";
                 case "pwm-preview": return "预览 PWM 差异";

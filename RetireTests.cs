@@ -18,7 +18,6 @@ namespace OpennessDesk
             CheckRetireTypes();
             CheckRetireFlow(directory);
             CheckRetireProjection();
-            CheckPwm(directory);
             var root = Paths.NewFolder(directory, "retire-plan");
             var lists = Paths.NewFolder(root.FullName, "lists");
             const string selection = "lists/select.tsv", plan = "lists/plan.tsv";

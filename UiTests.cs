@@ -261,7 +261,7 @@ namespace OpennessDesk
             Check(matrix.RowCount == 4 && matrix.ColumnCount == 4 &&
                 new[] { "硬件组态", "代码修改", "编译下载", "离线", "仿真", "实机" }.All(label => Shows(f, label)) &&
                 Shows(f, "代码修改包含删除") && Shows(f, "全部直接授权后，执行时不再确认") &&
-                Shows(f, "文件预检无需授权") && Shows(f, "读写仿真变量") &&
+                Shows(f, "文件预检无需授权") && Shows(f, "独立 RUN/STOP、运行值读写和诊断，不含强制") &&
                 Shows(f, "仿真授权不适用于实机"), "three by three permissions table describes the exact scope");
             for (int i = 0; i < Policy.Actions.Length; i++)
             {
@@ -420,6 +420,95 @@ namespace OpennessDesk
                 Click(d, "取消");
             };
             Find<Button>(f, "指定地址 Lab").PerformClick();
+        }
+
+        private static void ExerciseWebCredentials()
+        {
+            var policy = new Policy { Project = a };
+            var lab = new PlcInfo("Lab", Model) {
+                Adapter = "Lab Adapter", Number = 1, IP = "192.0.2.41", Mac = "02:00:00:00:00:41"
+            };
+            policy.SetPlcs(new[] { lab }, lab.Name);
+            string download = PlcPassword.Seal(policy, "download only");
+            policy.PasswordBlob = download;
+            policy.Modes["physical-deploy"] = Mode.Allow;
+            string user = Guid.NewGuid().ToString("N"), pass = Guid.NewGuid().ToString("N"), pin = new string('A', 64);
+            Desktop.Prompt = Desktop.Error = null;
+            Run(policy, f => {
+                Click(f, "现场 PLC");
+                void Edit(Action<Form> scenario)
+                {
+                    Desktop.Editor = scenario;
+                    Find<Button>(f, "指定地址 Lab").PerformClick();
+                    Application.DoEvents();
+                }
+                Edit(d => {
+                    var login = Find<TextBox>(d, "Web API 用户名");
+                    var secret = Find<TextBox>(d, "Web API 密码");
+                    var key = Find<TextBox>(d, "服务器证书 SHA-256 指纹");
+                    Check(login.Visible && secret.UseSystemPasswordChar && key.Visible && Button(d, "导入 .cer").Enabled &&
+                        !Button(d, "清除 Web 凭据").Enabled, "Web login is separate, masked and optional");
+                    var viewport = All(d).OfType<System.Windows.Forms.Panel>().First(control => control.AutoScroll);
+                    viewport.AutoScrollPosition = new Point(0, viewport.VerticalScroll.Maximum);
+                    Application.DoEvents();
+                    Check(login.Top == secret.Top && login.Parent.Top == secret.Parent.Top &&
+                        viewport.RectangleToScreen(viewport.ClientRectangle).Contains(key.RectangleToScreen(key.ClientRectangle)),
+                        "Web login fields align and the complete certificate entry can scroll into view");
+                    Capture(d, "web-credentials");
+                    login.Text = user;
+                    secret.Text = pass;
+                    Click(d, "确定");
+                    Check(d.DialogResult != DialogResult.OK && Shows(d, "请核对服务器证书") &&
+                        !Shows(d, pass) && policy.WebBlob.Length == 0, "Web PIN required, failure leaves settings untouched");
+                    key.Text = pin;
+                    Click(d, "确定");
+                });
+                Check(Button(f, "撤销修改").Enabled && policy.WebBlob == "", "new Web login stays a draft");
+                Click(f, "保存设置");
+                Check(Desktop.Error == null && Desktop.Prompt != null && Desktop.Prompt.Contains("已设 Web 凭据") &&
+                    !new[] { user, pass, pin, policy.WebBlob }.Any(Desktop.Prompt.Contains) &&
+                    policy.PasswordBlob == download && WebCredential.Open(persisted).User == user &&
+                    policy.Modes["physical-deploy"] == Mode.Allow, "saved Web login preserves independent download password");
+                Desktop.Prompt = null;
+                Edit(d => {
+                    Check(Shows(d, "已加密保存") && new[] { "Web API 用户名", "Web API 密码", "服务器证书 SHA-256 指纹" }
+                        .All(name => Find<TextBox>(d, name).TextLength == 0), "saved Web credentials never echoed");
+                    Click(d, "确定");
+                });
+                Check(!Button(f, "撤销修改").Enabled && Desktop.Prompt == null, "empty fields retain existing Web access");
+                Edit(d => {
+                    Click(d, "清除 Web 凭据");
+                    Check(Shows(d, "保存后清除"), "Web deletion remains a draft");
+                    Click(d, "取消");
+                });
+                Check(!Button(f, "撤销修改").Enabled && policy.WebBlob.Length != 0, "Web clear cancellation");
+                Edit(d => {
+                    Click(d, "清除 Web 凭据");
+                    Click(d, "确定");
+                });
+                Check(Button(f, "撤销修改").Enabled, "Web-only removal is tracked");
+                Click(f, "撤销修改");
+                Edit(d => {
+                    Find<TextBox>(d, "Web API 密码").Text = pass;
+                    Find<TextBox>(d, "PLC IP").Text = "192.0.2.42";
+                    Check(Find<TextBox>(d, "Web API 密码").TextLength == 0, "editing IP never carries a draft Web secret");
+                    Click(d, "确定");
+                });
+                Click(f, "保存设置");
+                Check(policy.IP == "192.0.2.42" && policy.WebBlob == "" && policy.PasswordBlob == "" &&
+                    policy.Modes["physical-deploy"] == Mode.Deny, "target change clears both credentials and direct access");
+                Edit(d => {
+                    var mode = Find<ComboBox>(d, "绑定方式");
+                    mode.SelectedIndex = (int)BindingKind.TcpIp;
+                    Check(Find<TextBox>(d, "Web API 用户名").Visible, "TCP/IP simulation can have separate Web access");
+                    mode.SelectedIndex = (int)BindingKind.Softbus;
+                    Wait(() => Find<ListView>(d, "本机 Softbus 实例").Items.Count == 1, "Softbus switch");
+                    Check(!Find<TextBox>(d, "Web API 用户名").Visible && !Find<TextBox>(d, "Web API 密码").Visible &&
+                        !Find<TextBox>(d, "服务器证书 SHA-256 指纹").Visible, "Softbus has no Web access controls");
+                    Click(d, "取消");
+                });
+            });
+            Desktop.Prompt = Desktop.Error = null;
         }
 
         private static void ExerciseRecovery()
@@ -793,7 +882,7 @@ namespace OpennessDesk
                 using (var prompt = Panel.ConfirmationWindow("每次确认", "Mock", true, false, "确认允许", Signal, simulation: true))
                 {
                     Desktop.Mount(prompt);
-                    Check(Shows(prompt, "仅下载到仿真 PLC") && !Shows(prompt, "影响真实设备"),
+                    Check(Shows(prompt, "仅限仿真 PLC") && !Shows(prompt, "影响真实设备"),
                         "normal simulation command identifies a virtual target");
                 }
                 Check(visibleSignals == 0, "hidden prompts never claim to await confirmation");
@@ -830,6 +919,7 @@ namespace OpennessDesk
                 persisted.Modes["physical-program"] = Mode.Ask;
                 persisted.Until = DateTime.UtcNow.AddMinutes(-5).Ticks;
                 Run(Policy.Decode(persisted.Encode()), Reopen);
+                ExerciseWebCredentials();
                 ExerciseRecovery();
                 ExerciseUpgradeReview();
                 ExerciseUpdates();

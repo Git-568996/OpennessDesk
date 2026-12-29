@@ -4,7 +4,7 @@ Windows desktop and command-line access to Siemens TIA Portal V21 through the na
 
 OpennessDesk 把常用工程操作集中到一个固定的 EXE。你可以在中文托盘面板中选择工程、目标 PLC 和各项权限，也可以让本机脚本或 AI 助手调用同一个命令行入口。
 
-**2.0.0 提供按目标授权的硬件组态、代码修改和编译下载。** 你指定任务范围，AI 判断工程依赖、执行顺序和是否需要归档或试编。工具核对权限与目标，执行命令并报告原生结果。见[初次设计](docs/bridge.md)、[程序编辑](docs/program.md)、[硬件组态](docs/hardware.md)和[本机仿真](docs/runtime.md)。
+**2.1.0 新增 [PLC Web API](docs/web-api.md) 和[通用硬件批量读写](docs/hardware.md)。** 你指定任务范围，AI 判断工程依赖、参数、执行顺序及是否需要归档或试编。工具核对权限与目标，执行命令并报告结果。另见[初次设计](docs/bridge.md)、[程序编辑](docs/program.md)和[本机仿真](docs/runtime.md)。
 
 > **现场功能尚未在真实设备上验证。** 初次使用建议保留现场权限的默认禁用状态，在离线测试工程上完成检查。下载可能改变控制逻辑、数据和设备输出。请先阅读 [安全与授权说明](SECURITY.md)。
 
@@ -57,6 +57,8 @@ $desk = Join-Path $env:LOCALAPPDATA 'OpennessDesk\OpennessDesk.exe'
 
 `-UiTests` 另行编译独立的 WinForms 测试程序，在隐藏子窗口中操作实际控件。工程、PLC、授权、保存和连接回调均使用模拟数据。更新测试使用内存中的 HTTP 响应和模拟时钟，不联网、不执行安装。测试不启动安装版、不显示托盘图标、不使用安装版唤醒事件。每次运行在 `build\ui-*` 下新建测试目录并保存本机复核用截图，截图可能含本机路径，不随软件分发。
 
+开发机可用 `./Build.ps1 -LoopbackTests` 额外验证本机 HTTPS 传输。测试仅监听 `127.0.0.1` 的临时端口，使用临时自签名证书，覆盖指纹不符、禁止重定向和响应类型核对，不安装信任证书。
+
 [构建工作流](.github/workflows/build.yml) 在 Windows 上核对工程组件与源码摘要，编译桌面程序和 CLI，将工程组件嵌入 EXE，运行不依赖博图的测试及独立启动检查。发布时更新 `Version.cs`，待主分支检查通过后，在同一提交推送匹配的轻量标签（如 `v1.0.0`）。发布任务只上传核验过的 EXE、校验清单和许可文件。
 
 ## 第一次使用
@@ -90,7 +92,7 @@ $desk = Join-Path $env:LOCALAPPDATA 'OpennessDesk\OpennessDesk.exe'
 
 ## 命令与权限
 
-**2.0.0 将权限按三种目标和三类操作划分。** 在“操作权限”中逐格选择禁止、每次确认或直接授权。全部所需权限为 `Allow` 时工具直接执行，有 `Ask` 时同一请求只确认一次，有 `Deny` 或授权已到期时拒绝执行。博图的应用授权、Windows 权限和 AI 宿主的执行审批各自独立。
+**2.1.0 沿用三种目标和三类操作的权限表。** 在“操作权限”中逐格选择禁止、每次确认或直接授权。全部所需权限为 `Allow` 时工具直接执行，有 `Ask` 时同一请求只确认一次，有 `Deny` 或授权已到期时拒绝执行。博图的应用授权、Windows 权限和 AI 宿主的执行审批各自独立。
 
 | 操作 | 离线 | 仿真 | 实机 |
 | --- | --- | --- | --- |
@@ -111,7 +113,7 @@ $desk = Join-Path $env:LOCALAPPDATA 'OpennessDesk\OpennessDesk.exe'
 & $desk export --plc Lab --current
 ```
 
-`--plc` 紧跟命令，填写区分大小写的 PLC 软件名称。直接编辑、当前会话快照、仿真运行、`trial-download`、退役、预审、清理和 PWM 命令必须明确指定。其他工程命令可用默认 PLC。指定名称不更改默认项。
+`--plc` 紧跟命令，填写区分大小写的 PLC 软件名称。直接编辑、当前会话快照、仿真运行、`trial-download`、退役、预审、清理和 `web-*`、`hw-*` 命令必须明确指定。其他工程命令可用默认 PLC。指定名称不更改默认项。
 
 | 离线操作 | 工具权限 |
 | --- | --- |
@@ -124,7 +126,7 @@ $desk = Join-Path $env:LOCALAPPDATA 'OpennessDesk\OpennessDesk.exe'
 | `trial --review-retire` | `deploy`，仍编译副本，不删除。如带输入，另需对应的修改权限 |
 | `trial --retire`、`cleanup --retire` | `program` 和 `deploy`。前者仅在副本删除，后者验证后清理并保存原工程。附加接口输入另需 `hardware`，`cleanup` 不接受增量导入 |
 | `save --plc Lab` | `hardware` 和 `program`，保存整个原工程，含其他 PLC 和手工编辑 |
-| [PWM 核对](docs/pwm.md) | 读取、预览无需权限，副本核验需 `deploy`。`pwm-apply` 需 `hardware` 和 `deploy`，本版仍不支持 G2 自动写入 |
+| `hw-export`、`hw-read`、`hw-write` | 属性导出和读取无需操作权限。批量写入只需 `hardware`，同一事务逐项回读 |
 
 **随操作保存沿用本次操作的权限。** 支持 `--save` 的直接命令在 PLC 名称后加该选项，开始时已有未保存修改会中止。默认不保存时可继续多步编辑，最后核对所有改动再决定是否调用 `save`。详见[初次设计与保存](docs/bridge.md)。
 
@@ -139,6 +141,7 @@ $desk = Join-Path $env:LOCALAPPDATA 'OpennessDesk\OpennessDesk.exe'
 | `download-changes` 增量软件、`download-software` 全部软件、`download-all` 硬件和软件 | 按绑定使用 `sim-deploy` 或 `physical-deploy`。只下载已编译内容时无需修改权限 |
 | `trial-download` 向本机 Softbus 下载本次副本 | `sim-deploy`。按内容增加 `sim-program`（含退役）或 `sim-hardware`，混合输入两项都要 |
 | [本机 Softbus 运行控制和变量读写](docs/runtime.md) | `sim-deploy`，含监视、写值、启停及上下电 |
+| [Web API](docs/web-api.md) 查看模式、启停、诊断、浏览符号、监视和读写标量 | 实机 `physical-deploy`，TCP/IP 仿真 `sim-deploy`。另须配置目标 Web 凭据及证书指纹 |
 
 授权文件 `permissions.bin` 和操作记录 `history.tsv` 位于当前用户的 `%LOCALAPPDATA%\OpennessDesk`。日志含本机路径及操作目标，不要公开。
 
@@ -176,9 +179,20 @@ $desk = Join-Path $env:LOCALAPPDATA 'OpennessDesk\OpennessDesk.exe'
 
 **只有明确要求在原工程删除并保存时才使用 `cleanup`。** 使用不含增量导入的预审，核对清单和全部引用。原工程必须在博图界面打开、离线且无未保存修改。工具重新归档和还原，验证副本后复查原工程、清单及授权。禁止附加导入、启停和下载。提交后失败请保留现场，按[恢复步骤](docs/retire.md)核对，勿盲目重试。
 
-## 离线核对 PWM 硬件
+## 通用硬件操作和在线调试
 
-先运行 `pwm-status --plc Lab`，查看硬件标识、地址归属和未公开字段。使用 `pwm-preview --plc Lab Pwm.tsv` 预览差异，或 `pwm-verify --plc Lab Pwm.tsv` 单独在副本编译保存并重开核对。两者无法完整核实时返回非零。当前没有经核实的 S7-1200 G2 写入映射，`pwm-apply` 在预检后中止。参见[清单、证据来源和人工核对步骤](docs/pwm.md)。新增流程仅经离线合成测试，尚未在实际博图工程验证。
+用 `hw-export --plc Lab` 列出硬件属性，再按返回路径使用 `hw-read`、`hw-write`。AI 负责 PWM 等用途的参数和资源判断。旧版专项清单已停用，见[迁移说明](docs/pwm.md)。未由博图公开的字段仍无法写入。
+
+在“现场 PLC”中为指定地址配置 Web 账户、密码和已核实的服务器证书指纹。满足[接入条件](docs/web-api.md)后可先查询状态和变量。以下命令需要该目标的编译下载权限，也会访问网络。
+
+```powershell
+& $desk web-status --plc Lab
+& $desk web-diagnostics --plc Lab 10 zh-CN
+& $desk web-browse --plc Lab
+& $desk web-watch --plc Lab Example.Count 10 200
+```
+
+**同一权限也允许在线写入和 CPU 启停。** `web-write` 只提交一次，随后回读，不提供持续强制。Web 命令不触发下载。新增功能经过离线与本机模拟测试，尚未通过实际工程或设备验证。
 
 ## 准备导入
 
@@ -272,7 +286,7 @@ $inputs = @('udt:Types/Pair.udt', 'udt:Types/Envelope.udt', 'scl:Blocks/Read.scl
 
 仿真下载前，请在博图中确认已启用“编译块时支持仿真”（Support simulation during block compilation）。工具不会自动修改此设置。详见[西门子仿真下载要求](https://docs.tia.siemens.cloud/r/simatic_s7_1500_et_200mp_manual_collection_enus_21/comprehensive-information/cpu-function-manuals/s7-plcsim-advanced/simulating/simulating-a-cpu/downloading-a-step-7-project)。
 
-下载时仅在任务需要时显式指定 `--stop` 和 `--start`。两项回调包含在目标的编译下载权限中，只有博图请求相应回调时才生效。实机无独立启停命令。[仿真运行](docs/runtime.md)可单独控制已绑定的本机虚拟 CPU。具体边界见 [SECURITY.md](SECURITY.md)。
+下载时仅在任务需要时显式指定 `--stop` 和 `--start`。两项回调包含在目标的编译下载权限中，只有博图请求相应回调时才生效。[Web API](docs/web-api.md) 提供实机与 TCP/IP 仿真的独立启停。[仿真运行](docs/runtime.md)可单独控制已绑定的本机虚拟 CPU。具体边界见 [SECURITY.md](SECURITY.md)。
 
 回调诊断中的 `Phase`、`Callback`、`Selection` 标明阶段、类型及拟选值。`Pending` 代表准备赋值，`Applied` 代表回调处理完成。若看到 `Stage=Apply`，请核对同一条记录中的类型和选择。未申请停机却收到停机回调时，工具直接拒绝并报告 `StopNotAuthorized`，不调用停机属性。不能据此自行添加启停参数或重试。
 

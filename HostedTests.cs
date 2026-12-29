@@ -172,6 +172,9 @@ namespace OpennessDesk
             CheckBridge(args.Single());
             CheckHardwareOps();
             CheckRuntimeOps();
+            CheckWebCredential();
+            CheckWebOps();
+            CheckWebApi();
             CheckProgramOps(args.Single());
             CheckDirectDelete();
             CheckRetirement(args.Single());

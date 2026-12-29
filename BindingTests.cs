@@ -59,7 +59,7 @@ namespace OpennessDesk
             CheckTrialRequest(Policy.Decode(p.Encode()));
             CheckRetireRequest(Policy.Decode(p.Encode()));
             CheckCleanupRequest(Policy.Decode(p.Encode()));
-            CheckPwmRequests(Policy.Decode(p.Encode()));
+            CheckWebGrants(Policy.Decode(p.Encode()));
             CheckSourceRoot(directory, Policy.Decode(p.Encode()));
             CheckPortalStatus();
             CheckTrialFiles(directory);
@@ -266,56 +266,41 @@ namespace OpennessDesk
             Reject<ArgumentException>(() => ImportSyntax.Parse("scl:../Example.scl"));
         }
 
-        private static void CheckPwmRequests(Policy p)
+        private static void CheckWebGrants(Policy p)
         {
-            const string status = "pwm-status", preview = "pwm-preview", verify = "pwm-verify",
-                apply = "pwm-apply", path = "Lab/PWM.tsv";
-            Request RequestFor(string command, params string[] tail) =>
-                new Request(new[] { command, "--plc", "Main" }.Concat(tail).ToArray());
-            var read = RequestFor(status);
-            var diff = RequestFor(preview, path);
-            var copy = RequestFor(verify, path);
-            var update = RequestFor(apply, path);
-            foreach (var req in new[] { read, diff, copy, update })
+            foreach (var plc in p.Plcs)
             {
-                Check(req.Pwm && req.PwmVerify == (req == copy) && req.PwmApply == (req == update) &&
-                    !req.Cleanup && !req.Field && !req.Download && !req.VerifyTarget &&
-                    !req.ReviewRetire && !req.CompileTypes && req.PlcName == "Main" && req.RetirePath == null &&
-                    req.Sources.Length == 0 && req.PwmPath == (req == read ? null : path), "separate PWM syntax " + req.Command);
-                Reject<ArgumentException>(() => new Request(req == read ? new[] { status } : new[] { req.Command, path }));
-                Reject<UnauthorizedAccessException>(() => req.NeedsConfirmation(p.ForPlc("Line"), 0));
-                foreach (string extra in new[] { path, "--stop", "--start", "--retire", "--review-retire", "--compile-types",
-                    "--plc", "scl:Import.scl", "tags:Tags.xml", "download-all" })
-                    Reject<ArgumentException>(() => RequestFor(req.Command, req == read ? new[] { extra } : new[] { path, extra }));
+                var selected = p.ForPlc(plc.Name);
+                foreach (var command in new[] { "web-status", "web-run", "web-stop", "web-read Sample.Value",
+                    "web-watch Sample.Value 2 200", "web-write Sample.Value Int 5", "web-browse", "web-diagnostics" })
+                {
+                    var parts = command.Split(' ');
+                    var req = new Request(new[] { parts[0], "--plc", plc.Name }.Concat(parts.Skip(1)).ToArray());
+                    Check(req.Web != null && req.VerifyTarget && !req.Download && req.Field && !req.Discovery &&
+                        req.Runtime == null && req.Bridge == null && req.Sources.Length == 0, "isolated request " + command);
+                    if (plc.Kind == BindingKind.Softbus)
+                        Reject<UnauthorizedAccessException>(() => req.NeedsConfirmation(selected, 1));
+                    else
+                    {
+                        var key = plc.Kind == BindingKind.Physical ? "physical-deploy" : "sim-deploy";
+                        CheckGrantSet(selected, req, key);
+                        var expired = Policy.Decode(selected.Encode());
+                        expired.Modes[key] = Mode.Allow;
+                        expired.Until = 5;
+                        Reject<UnauthorizedAccessException>(() => req.NeedsConfirmation(expired, 5));
+                        Check(!req.NeedsConfirmation(expired, 4), "direct scoped web grant " + command);
+                    }
+                    Reject<ArgumentException>(() => new Request(parts));
+                }
             }
-            foreach (string command in new[] { preview, verify, apply })
-            {
-                Reject<ArgumentException>(() => RequestFor(command));
-                foreach (string invalid in new[] { "", "--stop", "--flag.tsv", "input.scl", "../bad.tsv", @"C:\Bad.tsv",
-                    @"\\share\Bad.tsv", "scl:Input.tsv", "input.tsv:stream", "dir/NUL.tsv" })
-                    Reject<ArgumentException>(() => RequestFor(command, invalid));
-            }
-            Reject<ArgumentException>(() => RequestFor("pwm", path));
-            Check(!RequestFor("status").Pwm && !RequestFor("apply", "scl:Input.scl").Pwm &&
-                read.Required.Select(a => a.Key).SequenceEqual(new[] { "status", "export" }) &&
-                diff.Required.SequenceEqual(read.Required) &&
-                copy.Required.Select(a => a.Key).SequenceEqual(new[] { "status", "export", "archive", "trial" }) &&
-                update.Required.Select(a => a.Key).SequenceEqual(new[] { "configure", "status", "export", "archive", "trial", "compile" }),
-                "PWM query, copy verification and writes have distinct requirements");
-            CheckGrantSet(p, read);
-            CheckGrantSet(p, diff);
-            CheckGrantSet(p, copy, "deploy");
-            CheckGrantSet(p, update, "hardware", "deploy");
-            p.Modes["deploy"] = p.Modes["program"] = Mode.Allow;
-            Check(!copy.NeedsConfirmation(p, 0) && !p.Modes.ContainsKey(apply),
-                "PWM verification compiles the copy without a hardware change grant");
-            Reject<UnauthorizedAccessException>(() => update.NeedsConfirmation(p, 0));
-            p.Modes["hardware"] = Mode.Allow;
-            Check(!update.NeedsConfirmation(p, 0), "configuration and compilation cover the hardware preflight");
-            p.RequireReview();
-            Check(p.Modes.Values.All(m => m == Mode.Deny), "review revokes all scopes");
-            p.Modes["hardware"] = p.Modes["deploy"] = Mode.Ask;
-            Reject<UnauthorizedAccessException>(() => update.NeedsConfirmation(p, 0));
+            foreach (string old in new[] { "pwm-preview", "pwm-verify", "pwm-apply" })
+                Reject<ArgumentException>(() => new Request(new[] { old, "--plc", "Lab", "Legacy.tsv" }));
+            var read = new Request(new[] { "pwm-status", "--plc", p.PlcName });
+            Check(read.Command == "hw-export" && !read.Bridge.Hardware.Writes && !read.RequiredFor(p).Any(),
+                "old status maps to generic hardware output without writes");
+            foreach (var text in new[] { "web-status --plc Lab --save", "web-run --plc Lab --stop", "web-force --plc Lab",
+                "web-status --plc Lab --plc Other", "web-login --plc Lab", "web-write --plc Lab", "web-call --plc Lab" })
+                Reject<ArgumentException>(() => new Request(text.Split(' ')));
         }
 
         private static void CheckCleanupRequest(Policy p)

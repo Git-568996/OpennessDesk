@@ -70,7 +70,8 @@ namespace OpennessDesk
             Reject<PolicyReadException>(() => new PolicyStore(file, exe).CheckSaveBase(empty.Revision, null));
             Check(Program.PermissionStatus(read).Contains("Policy=Readable"), "readable policy distinct from allow list");
             Check(read.Project == original.Project && read.SourceRoot == original.SourceRoot &&
-                read.PlcName == original.PlcName && Panel.SamePlcs(original.Plcs, read.Plcs),
+                read.PlcName == original.PlcName && Panel.SamePlcs(original.Plcs, read.Plcs) &&
+                read.Plcs.All(x => x.WebBlob == ""),
                 "legacy project, default, three target bindings and encrypted credentials");
             string v6 = v5.Replace("OpennessDesk/5", "OpennessDesk/6").Replace("\nstop=", "\ntrial-download=Deny\nstop=");
             var decoded = Policy.Decode(Encoding.UTF8.GetBytes(v5));

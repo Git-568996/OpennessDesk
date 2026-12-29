@@ -36,6 +36,10 @@ namespace OpennessDesk
             "hw-set <路径> <属性> <值> [...] | hw-plug <容器> <型号> <模块名> <位置号> | hw-move 或 hw-copy <模块> <容器> <位置号>\r\n" +
             "hw-change <模块> <型号> | hw-remove <模块> | hw-connect 或 hw-new-subnet <节点> <子网名> | hw-disconnect <节点>\r\n" +
             "hw-link 或 hw-unlink <端口> <端口> | hw-gsd-write <模块> <记录号> <偏移> <十六进制字节>。只用 hw-tree 实际路径。\r\n" +
+            "hw-export [路径] | hw-read <路径> <属性> [...] | hw-write <路径> <属性> <值> [...]。字段选择、通道用途和参数由调用方判断。\r\n" +
+            "已绑定实机或 TCP/IP 仿真可用 web-status | web-run | web-stop | web-browse [符号] | web-diagnostics [条数 [语言]]。\r\n" +
+            "web-read <符号> | web-watch <符号> <次数> <间隔毫秒> | web-write <符号> <PLC 标量类型> <值>。写一次并核对，不执行强制。\r\n" +
+            "每个 web-* 命令都须跟 --plc <名称>，沿用相应目标的编译下载权限。面板保存独立 Web 账户和服务器证书 SHA-256 指纹。\r\n" +
             "仅限已绑定的本机 Softbus 仿真，需 sim-deploy。sim-status | sim-run | sim-stop | sim-power-on | sim-power-off\r\n" +
             "sim-tags [前缀] | sim-read <符号> | sim-watch <符号> <次数> <间隔毫秒> | sim-write <符号> <类型> <值>。";
 
@@ -90,15 +94,14 @@ namespace OpennessDesk
             b.AppendLine("命令说明");
             b.AppendLine(PermissionRules);
             b.AppendLine(BridgeHelp);
-            b.AppendLine("每条命令只选择一台 PLC。使用 --plc <名称> 临时指定目标，区分大小写。直接命令、trial-download、预审、退役、cleanup 和 PWM 命令必须指定名称。");
+            b.AppendLine("每条命令只选择一台 PLC。使用 --plc <名称> 临时指定目标，区分大小写。直接命令、trial-download、预审、退役、cleanup、仿真运行和 Web API 命令必须指定名称。");
             b.AppendLine("status 读取工程状态和本机网卡。export 导出块、类型、变量表、I/O 和 UA 接口，按 manifest.tsv 区分成功和缺失。archive 创建新归档。");
-            b.AppendLine("pwm-status --plc <名称> 查询 PWM 状态。pwm-preview --plc <名称> <相对.tsv> 预览配置。两者只读，无需单独授权。PWM 命令可能导出硬件原始数据、PLC 变量名和地址。清单路径相对于已保存的源文件根目录。");
-            b.AppendLine("pwm-verify --plc <名称> <相对.tsv> 需要 deploy 权限。归档后仅在还原副本编译硬件和软件，保存并重开副本，按清单核对实际读取的字段，不写回原工程。");
-            b.AppendLine("pwm-apply --plc <名称> <相对.tsv> 默认禁止，须同时具备 hardware 和 deploy 权限。授权和副本核验均不能证明字段可写。本版未核实 G2 参数映射，只做写入预检并拒绝写入。PWM 命令不接受导入、退役、下载或启停选项。");
+            b.AppendLine("PWM、PTO、HSC 等按通用硬件对象处理。先按实际路径和公开属性选择参数，缺项时报告证据，不能从地址或编译成功推断组态正确。");
+            b.AppendLine("web-* 通过已保存目标的 HTTPS 服务操作，须保持正确的离线工程在博图界面打开且已保存。运行值写入可能立即影响输出，先核实任务范围。超时后不得自动重试。");
             b.AppendLine("instances、adapters 为本机只读，search 和 probe 按网卡或绑定目标核对 sim-deploy 或 physical-deploy，仍受 Windows 和博图的访问限制。instances 只列出本机已上电的 Softbus 实例。adapters 只列出工程 CPU 型号和博图 PN/IE 网卡。");
             b.AppendLine("仅在用户明确交办搜索时运行 search。请保持已保存工程在博图界面中打开且离线。每台 PLC 单独保存网卡名称和序号，search --plc Sub 只搜索 Sub 已保存的网卡。结果可能包括其他设备，不能直接当作下载目标。");
             b.AppendLine("PLC 访问密码只能由操作者在本机面板中设置。不要在对话、命令行或日志中索取、输出或传递密码。");
-            b.AppendLine("导入文件或使用退役、PWM 清单前，先用 permissions 核对已保存的源文件根目录及可用状态。未配置、不可用或范围不符时，请操作者在“项目设置”检查目录并保存设置。不要猜测或替换根目录。");
+            b.AppendLine("导入文件或使用退役清单前，先用 permissions 核对已保存的源文件根目录及可用状态。未配置、不可用或范围不符时，请操作者在“项目设置”检查目录并保存设置。不要猜测或替换根目录。");
             b.AppendLine("用 inspect 预检本次输入，不连接博图。路径相对于已保存的源文件根目录。输入用 kind:相对路径[:已有组名]，支持 scl、udt、block、type、tags，UA 接口用 ua:相对路径.xml:接口名。示例仅检查文件。");
             b.AppendLine("& \"" + exe + "\" inspect scl:examples/Echo.scl");
             b.AppendLine("trial 可不带输入或带相同格式的清单，只对归档副本导入和复编。compile 编译并保存原工程。apply 必须有清单，会自动先试编副本，再写回原工程。按依赖顺序列出文件，检查名称和哈希。");
@@ -114,7 +117,7 @@ namespace OpennessDesk
             b.AppendLine("只有我明确要求下载时才可执行相应动作。download-changes 为软件增量，download-software 为全部软件，download-all 为硬件及软件。每次提交下载前都会自动核对目标，无需预先运行 search 或 probe。核对失败时不会提交下载。");
             b.AppendLine("trial-download --plc <名称> [--stop] [--start] [输入...] 仅用于已绑定的本机 Softbus。工具从本次归档还原新副本，按 trial 的输入清单导入，编译并重开复编通过后只下载副本的全部软件。不接受已有工程或副本路径，不得改用原工程下载或改绑目标。");
             b.AppendLine("仿真绑定的下载及启停使用 sim-deploy，实机使用 physical-deploy。trial-download 涉及的代码修改或配置还需 sim-program 或 sim-hardware。");
-            b.AppendLine("--stop 和 --start 仅是下载参数，须在任务范围内分别获准。独立启停命令只适用于已绑定的本机 Softbus。不要自动扩大下载范围，不自动处理清空数据、未知证书等额外要求。");
+            b.AppendLine("--stop 和 --start 仅是下载参数，须在任务范围内分别获准。独立启停命令按绑定选择 sim-run / sim-stop 或 web-run / web-stop。不要自动扩大下载范围，不自动处理清空数据、未知证书等额外要求。");
             b.AppendLine("直接修改后出现 Modified=True 属于预期。仅在确认是本次任务的修改时继续。发现来源不明的改动或操作失败时报告阶段、CommittedParts 和 Save，不擅自保存、丢弃或重试。");
             b.AppendLine("在获准的范围内可用 status 核对同一会话及不一致的块和 UDT。StructureSHA256 仅是结构摘要，不能证明内容未变或已回滚。");
             b.AppendLine("报告退出码、归档、副本及导出路径、编译错误和警告。分别报告下载结果、启停回调选择和 CPUActual 状态快照。若实际状态未核实，请明确说明，不能从回调推断 CPU 已启停。结果不确定时停止，等待人工核实。");

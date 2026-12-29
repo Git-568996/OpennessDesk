@@ -159,10 +159,11 @@ namespace OpennessDesk
                         Populate(Array.Empty<PlcInfo>(), null, "读取失败，请核对后刷新。" + error, true);
                         return;
                     }
-                    // Only carry over a binding for the same project, software name and CPU type.
+                    // Carry both credentials only with an unchanged project, PLC and CPU.
+                    // A newly discovered PLC cannot supply a previous address or secret.
                     var previous = pending.ToDictionary(x => x.Name, StringComparer.Ordinal);
                     var items = result.Select(x => previous.TryGetValue(x.Name, out var p) &&
-                        p.CpuType == x.CpuType ? p.Copy() : x).ToArray();
+                        p.CpuType == x.CpuType ? p.Copy() : new PlcInfo(x.Name, x.CpuType)).ToArray();
                     pending = null;
                     Populate(items, preferred);
                 }

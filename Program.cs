@@ -264,8 +264,8 @@ namespace OpennessDesk
             bool ask = req.NeedsConfirmation(p, DateTime.UtcNow.Ticks);
             p.RequireProject();
             string sourceDigest = req.Bridge?.ProgramEdit?.Capture(p);
-            var pwm = req.PwmPath == null ? null : PwmPlan.Load(req, p.Sources(), p.CpuType);
-            if (pwm != null) Paths.Log(req.Command, pwm.Summary);
+            if (req.Web != null && string.IsNullOrEmpty(p.WebBlob))
+                throw new InvalidDataException("请在现场 PLC 页面为当前目标保存 Web API 账户和证书 SHA-256 指纹。");
             var inputs = req.Sources.Length == 0 && req.RetirePath == null ? null : Imports.Load(req, p.Sources());
             if (inputs?.Retirement is RetirePlan plan)
                 Paths.Log(req.Command, $"retire stage=Captured PLC={plan.Plc} ReviewOnly={plan.Review} " +
@@ -289,9 +289,7 @@ namespace OpennessDesk
                 (req.Download ? $"\r\n{req.Command}  --stop={req.Includes("stop")}  --start={req.Includes("start")}" : "") +
                 (req.ExportCurrent ? "\r\n--current 包含当前会话未保存的修改。" : "") +
                 (inputs == null ? "" : "\r\n" + inputs.Summary) +
-                (pwm == null ? "" : "\r\n" + pwm.Summary) +
-                (req.PwmVerify ? "\r\n只对新还原副本编译硬件和软件、保存及重开比对。原工程不写回。" : "") +
-                (req.PwmApply ? "\r\n本版尚无经核实的 G2 写入映射，只执行预检并拒绝写入。" : "");
+                (req.Web == null ? "" : "\r\nPLC Web API   HTTPS 443\r\n" + req.Web.Summary);
             Action check = () => req.Recheck(p);
             void Authorize(string context)
             {
@@ -300,10 +298,10 @@ namespace OpennessDesk
                 {
                     string title = "每次确认  ·  " + ConfirmationTitle(req) + " (" + req.Command + ")";
                     ConfirmOnce(Environment.UserInteractive,
-                        shown => Panel.Confirm(title, details + req.Runtime?.ConfirmationValue + req.Bridge?.ProgramEdit?.ConfirmationValue,
+                        shown => Panel.Confirm(title, details + req.Runtime?.ConfirmationValue + req.Web?.ConfirmationValue + req.Bridge?.ProgramEdit?.ConfirmationValue,
                             req.Field, trialDownload: req.TrialDownload,
                             acceptText: req.Bridge != null ? req.Bridge.Title :
-                                req.Cleanup ? "删除并保存原工程" : req.PwmApply ? "确认硬件预检" :
+                                req.Cleanup ? "删除并保存原工程" : req.Web != null ? "确认执行 Web API" :
                                 req.Deletes ? (req.Download ? "删除并仿真下载" : "确认副本删除") : "确认允许",
                             shown: shown, simulation: req.Field && req.RequiredFor(p).Any(a => a.Simulation)),
                         phase => {
@@ -317,7 +315,7 @@ namespace OpennessDesk
             // For download the approval belongs to the project held under TIA exclusive access.
             if (!req.RequiredFor(p).Any()) Paths.Log(req.Command, summary);
             else if (!req.Download) Authorize("");
-            return Portal.Execute(req, p, inputs, check, Authorize, pwm);
+            return Portal.Execute(req, p, inputs, check, Authorize);
         }
 
         internal static string ConfirmationTitle(Request req)
@@ -328,8 +326,7 @@ namespace OpennessDesk
             if (req.Command == "probe") return "核对绑定目标";
             if (req.Cleanup) return "删除并保存原工程";
             if (req.Deletes) return req.Download ? "副本删除及仿真下载" : "副本删除";
-            if (req.PwmApply) return "组态配置预检";
-            if (req.PwmVerify) return "副本验证";
+            if (req.Web != null) return "PLC Web API";
             if (req.Command == "apply" && req.Includes("configure") && req.Includes("code-edit"))
                 return "代码修改和组态配置";
             return req.Required[0].Title;
@@ -337,7 +334,7 @@ namespace OpennessDesk
 
         private static int ReportExit(string command, int code)
         {
-            if (BridgeRequest.Supports(command) || RuntimeOps.Handles(command) || command == "cleanup" || command == "pwm-apply" || command == "pwm-verify")
+            if (BridgeRequest.Supports(command) || RuntimeOps.Handles(command) || command == "cleanup" || WebOps.Handles(command))
                 try { Paths.Log(command, "ExitCode=" + code); }
                 catch (Exception e) { Console.Error.WriteLine("未记录退出码 " + e.GetType().Name); }
             return code;
@@ -361,7 +358,7 @@ namespace OpennessDesk
                 {
                     Console.WriteLine("OpennessDesk " + Version + "  ·  V21\n--version | settings | setup [工程.ap21 [源目录]] | doctor | permissions | guide | inspect <输入...>");
                     Console.WriteLine("instances             列出本机已上电的 PLCSIM Advanced Softbus 实例，不搜索网络");
-                    Console.WriteLine("命令后用 --plc <名称> 选一台已保存的 PLC。直接命令、trial-download、退役、清理、预审和 PWM 命令必须指定。");
+                    Console.WriteLine("命令后用 --plc <名称> 选一台已保存的 PLC。直接命令、trial-download、退役、清理、预审、仿真操作和 Web API 命令必须指定。");
                     Console.WriteLine(Guide.BridgeHelp);
                     Console.WriteLine("adapters              列出本机 PN/IE 网卡及工程 CPU 型号，无需工具授权");
                     Console.WriteLine("status | export | archive   读取状态、导出快照或归档。compile 编译并保存原工程。");
@@ -388,9 +385,6 @@ namespace OpennessDesk
                     Console.WriteLine("DeclarationSHA256 绑定声明位置和类型身份。实例 DB、所属 FB 都在所用 UDT 之前。缺列或证据变化须从候选表重新预审。");
                     Console.WriteLine("清单用源目录内相对路径和 UTF-8。trial / trial-download --retire 仅删除副本对象，拒绝清单外引用、apply 和常规下载。");
                     Console.WriteLine("cleanup --plc <名称> --retire <受审.tsv>  需要 program 和 deploy。副本验证后清理并保存离线原工程，不接受导入或下载。");
-                    Console.WriteLine("pwm-status --plc <名称>  导出能力与证据。pwm-preview / pwm-verify / pwm-apply --plc <名称> <相对.tsv>");
-                    Console.WriteLine("读取和预览无需单独授权。副本编译需 deploy，写入预检另需 hardware。本版缺少 G2 写入映射，拒绝自动写入。");
-                    Console.WriteLine("PWM 表头 " + PwmPlan.Header);
                     Console.WriteLine(Guide.AskOrder);
                     Console.WriteLine("输入  类型:相对路径[:组名]   支持 scl、udt、block、type、tags 或 ua:相对路径.xml:接口名。");
                     return 0;
@@ -438,7 +432,8 @@ namespace OpennessDesk
                         Console.WriteLine("PLC=" + p.PlcName + "  " + p.CpuType + "\nTarget=" + p.Target);
                         Console.WriteLine("共享权限 PLC（* 默认）");
                         foreach (var plc in p.Plcs)
-                            Console.WriteLine((plc.Name == p.PlcName ? "* " : "  ") + plc.Name + "  " + plc.CpuType + "  " + plc.Target);
+                            Console.WriteLine((plc.Name == p.PlcName ? "* " : "  ") + plc.Name + "  " + plc.CpuType + "  " + plc.Target +
+                                (plc.Kind == BindingKind.Softbus ? "" : "  WebAPI=" + (plc.WebBlob.Length > 0 ? "Configured" : "Unset")));
                     }
                     foreach (var op in Policy.Actions)
                         Console.WriteLine("{0,-21} {1,-6}  {2}", op.Key, p.Effective(op, DateTime.UtcNow.Ticks), op.Title);

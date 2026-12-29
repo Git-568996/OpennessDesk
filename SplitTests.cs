@@ -42,6 +42,8 @@ namespace OpennessDesk
             Check(saved.Revision != Policy.NoFile && loaded.Revision == saved.Revision && !loaded.FieldReview &&
                 loaded.Until == draft.Until && Policy.Actions.All(a => loaded.Modes[a.Key] == draft.Modes[a.Key]) &&
                 Panel.SamePlcs(loaded.Plcs, draft.Plcs), "split snapshot retains grants and target credentials");
+            Check(loaded.Plcs.All(x => x.WebBlob == ""), "old download vault provides no Web login");
+            Reject<InvalidDataException>(() => WebCredential.Open(loaded.ForPlc("Wire")));
 
             string text = new UTF8Encoding(false, true).GetString(projectBytes);
             var bare = ProjectXml.Decode(projectBytes);
@@ -64,6 +66,7 @@ namespace OpennessDesk
                 text.Replace("Kind=\"Softbus\"", "Kind=\"Unknown\""),
                 text.Replace("Number=\"3\"", "Number=\"-1\""),
                 text.Replace("<Plc", "<Plc PasswordBlob=\"x\""),
+                text.Replace("<Plc", "<Plc WebBlob=\"x\""),
                 text.Replace("<OpennessDeskProject", "<OpennessDeskProject Until=\"1\""),
                 text.Replace("</OpennessDeskProject>", "<Grant/></OpennessDeskProject>"),
                 text.Replace("<OpennessDeskProject", "<!DOCTYPE OpennessDeskProject><OpennessDeskProject")
@@ -215,6 +218,53 @@ namespace OpennessDesk
                 .Single(path => !File.ReadAllBytes(path).SequenceEqual(prior));
             RejectPart(NewPart("project-*.xml", projectBytes), projectBytes);
             RejectPart(NewPart("passwords-*.bin", passwordBytes), passwordBytes);
+            CheckWebVault(store, reopened, root, exe);
+            CheckWebCertificateFile(root);
+        }
+
+        private static void CheckWebVault(PolicyStore store, Policy p, string root, string exe)
+        {
+            string username = Guid.NewGuid().ToString("N"), password = Guid.NewGuid().ToString("N");
+            string pin = new string('B', 64);
+            var wire = p.ForPlc("Wire");
+            var simulated = p.ForPlc("Virtual");
+            wire.WebBlob = WebCredential.Seal(wire, username, password, pin);
+            simulated.WebBlob = WebCredential.Seal(simulated, "simulation", "test-only", new string('C', 64));
+            p.Modes["physical-deploy"] = Mode.Allow;
+            p.Modes["sim-deploy"] = Mode.Ask;
+            var saved = store.Save(p, p.Revision);
+            var reopened = store.Read();
+            Check(!reopened.FieldReview && !reopened.NeedsUpgrade &&
+                reopened.Modes["physical-deploy"] == Mode.Allow && reopened.Modes["sim-deploy"] == Mode.Ask &&
+                Panel.SamePlcs(p.Plcs, reopened.Plcs) && reopened.ForPlc("Local").WebBlob.Length == 0,
+                "paired vault keeps independent credentials without forcing a new permission review");
+            Check(WebCredential.Open(reopened.ForPlc("Wire")).User == username &&
+                WebCredential.Open(reopened.ForPlc("Wire")).Password == password &&
+                WebCredential.Open(reopened.ForPlc("Virtual")).User == "simulation",
+                "physical and TCP/IP simulation login follow the PLC selection");
+            string xml = File.ReadAllText(Path.Combine(root, "project-" + saved.Generation + ".xml"));
+            Check(!new[] { username, password, pin, wire.WebBlob, simulated.WebBlob }.Any(xml.Contains),
+                "neither Web values nor Web envelopes in project XML");
+            string vault = Path.Combine(root, "passwords-" + saved.Generation + ".bin");
+            var bytes = File.ReadAllBytes(vault);
+            File.WriteAllText(exe, "fixture C");
+            var migrated = store.Migrate(store.ReadForEdit());
+            Check(migrated.FieldReview && migrated.Modes.Values.All(m => m == Mode.Deny) &&
+                File.ReadAllBytes(vault).SequenceEqual(bytes) && Panel.SamePlcs(p.Plcs, migrated.Plcs) &&
+                WebCredential.Open(migrated.ForPlc("Wire")).Fingerprint == pin,
+                "a new binary requires review and preserves both envelopes without re-encryption");
+            var reviewed = Policy.Decode(migrated.Encode());
+            reviewed.Modes["physical-deploy"] = Mode.Allow;
+            reviewed.ForPlc("Wire").WebBlob = "";
+            var cleared = store.Save(reviewed, migrated.Revision);
+            Check(!store.Read().FieldReview && cleared.ForPlc("Wire").WebBlob == "" &&
+                cleared.ForPlc("Wire").PasswordBlob == wire.PasswordBlob &&
+                cleared.ForPlc("Virtual").WebBlob == simulated.WebBlob &&
+                cleared.Modes["physical-deploy"] == Mode.Allow, "clearing just one Web login preserves download and other PLC");
+            cleared.ForPlc("Virtual").WebBlob = "";
+            var downloadOnly = store.Save(cleared, cleared.Revision);
+            Check(downloadOnly.Plcs.All(x => x.WebBlob == "" && x.PasswordBlob.Length > 0),
+                "removing the last Web login retains the original download-only vault");
         }
     }
 }

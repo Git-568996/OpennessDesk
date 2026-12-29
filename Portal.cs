@@ -456,7 +456,7 @@ namespace OpennessDesk
         }
 
         private void Run(Request req, Policy policy, Imports inputs, ExclusiveAccess access, Action check,
-            Action<string> authorize, ProjectTrace trace, PwmPlan pwm)
+            Action<string> authorize, ProjectTrace trace)
         {
             void CheckOriginal()
             {
@@ -489,15 +489,16 @@ namespace OpennessDesk
                 req.Runtime.Execute(cpu, policy, OriginalReady);
                 return;
             }
-            if (req.Command == "probe") { Field.Run(cpu, req, policy, check, trace, OriginalReady); return; }
-            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N").Substring(0, 6);
-            if (req.Pwm)
+            if (req.Web != null)
             {
-                if (inputs != null || req.Download || (pwm == null) != (req.Command == "pwm-status"))
-                    throw new UnauthorizedAccessException("PWM 请求范围不符。");
-                RunPwm(req, policy, pwm, stamp, OriginalReady, trace);
+                OriginalReady();
+                // Run the same read-only TIA target check as probe before logging in.
+                Field.Run(cpu, req, policy, check, trace, OriginalReady);
+                WebApi.Execute(req, policy, OriginalReady);
                 return;
             }
+            if (req.Command == "probe") { Field.Run(cpu, req, policy, check, trace, OriginalReady); return; }
+            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N").Substring(0, 6);
             if (req.Command == "export")
             {
                 CheckOriginal();
@@ -689,12 +690,11 @@ namespace OpennessDesk
             return result;
         }
 
-        internal static NetworkResult Execute(Request request, Policy p, Imports inputs, Action check, Action<string> authorize,
-            PwmPlan pwm = null)
+        internal static NetworkResult Execute(Request request, Policy p, Imports inputs, Action check, Action<string> authorize)
         {
             p.RequireProject();
             NetworkResult result = null;
-            WithProject(p.Project, request.Field || request.Cleanup || request.PwmApply || request.Bridge != null || request.ExportCurrent,
+            WithProject(p.Project, request.Field || request.Cleanup || request.Bridge != null || request.ExportCurrent,
                 request.Command, check, (original, access, trace) =>
             {
                 var portal = new Portal(original, p);
@@ -705,8 +705,8 @@ namespace OpennessDesk
                     portal.Offline(true);
                     result = Field.Search(portal.cpu, request.SearchCard(p), check);
                 }
-                else portal.Run(request, p, inputs, access, check, authorize, trace, pwm);
-            }, request.VerifyTarget || request.RetirePath != null || request.Pwm ? request : null);
+                else portal.Run(request, p, inputs, access, check, authorize, trace);
+            }, request.VerifyTarget || request.RetirePath != null ? request : null);
             return result;
         }
 

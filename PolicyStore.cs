@@ -30,7 +30,7 @@ namespace OpennessDesk
 
         private string Project(string id) => Path.Combine(home, "project-" + id + ".xml");
         private string Passwords(string id) => Path.Combine(home, "passwords-" + id + ".bin");
-        // The vault is unchanged. Upgrading grants must not re-encrypt or replace it.
+        // Both vault layouts keep the existing DPAPI scope. Migrating grants leaves the vault untouched.
         private byte[] Scope(string purpose, string format) => Utf8.GetBytes(format + exe.ToUpperInvariant() + "\n" + purpose);
 
         // The old writer bound a package to the installed path, bytes and last write time.
@@ -157,8 +157,15 @@ namespace OpennessDesk
             var envelopes = ProtectedData.Unprotect(passwords, Scope("passwords\n" + id + "\n" + lines[1], V7),
                 DataProtectionScope.CurrentUser);
             var values = Utf8.GetString(envelopes).Split('\n');
-            Require(values.Length == policy.Plcs.Length + 1 && values[0] == "PLC-access/v2");
-            for (int i = 0; i < policy.Plcs.Length; ++i) policy.Plcs[i].PasswordBlob = values[i + 1];
+            bool paired = values[0] == "PLC-access/v3";
+            Require((paired ? format == Current : values[0] == "PLC-access/v2") &&
+                values.Length == policy.Plcs.Length * (paired ? 2 : 1) + 1);
+            int index = 1;
+            foreach (var plc in policy.Plcs)
+            {
+                plc.PasswordBlob = values[index++];
+                if (paired) plc.WebBlob = values[index++];
+            }
 
             policy.Generation = id;
             policy.NeedsUpgrade = format != Current || fingerprint != lines[3];
@@ -249,7 +256,9 @@ namespace OpennessDesk
                 {
                     // Copy only the existing target-bound DPAPI envelopes. No password
                     // is opened during serialization, migration or permission review.
-                    var values = new[] { "PLC-access/v2" }.Concat(draft.Plcs.Select(plc => plc.PasswordBlob));
+                    var values = draft.Plcs.Any(plc => plc.WebBlob.Length != 0)
+                        ? new[] { "PLC-access/v3" }.Concat(draft.Plcs.SelectMany(plc => new[] { plc.PasswordBlob, plc.WebBlob }))
+                        : new[] { "PLC-access/v2" }.Concat(draft.Plcs.Select(plc => plc.PasswordBlob));
                     vault = ProtectedData.Protect(Utf8.GetBytes(string.Join("\n", values)),
                         Scope("passwords\n" + id + "\n" + hash, V7), DataProtectionScope.CurrentUser);
                     Stage(project, xml, ref xmlOwned);

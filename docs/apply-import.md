@@ -12,7 +12,7 @@
 2. 生成使用者时，上游类型若已改变、嵌套的 UDT 还需要编译，`GenerateBlocksFromSource` 可能先失败，后面的全软件编译没有机会执行。西门子说明了[外部源生成失败时的行为](https://docs.tia.siemens.cloud/r/en-us/v21/tia-portal-openness-api-for-automation-of-engineering-workflows/tia-portal-openness-api/functions-for-accessing-the-data-of-a-plc-device/blocks/generating-from-source-of-known-source-format)。还原会话与既有界面会话的依赖状态可能不同，现有证据不能确定具体差异、缓存行为或修改者。
 3. V21 的[事务规则](https://docs.tia.siemens.cloud/r/fr-fr/v21/tia-portal-openness-api-pour-l-automatisation-du-workflow-d-ingenierie/tia-portal-openness-api/fonctions-generales/traitement-des-transactions)禁止在事务内编译或保存。生成异常发生在请求提交前，正常释放时按事务规则撤销该事务内的修改。旧提示“未自动回滚”没有区分事务释放和主动用归档还原。未请求提交、事务已释放、工程是否标为已修改、是否写入磁盘分别核实。任何一个都不能代替其他三个。
 
-## 2.0.0 的导入权限
+## 2.1.0 的导入权限
 
 用 `permissions` 核对当前工程、PLC 和源文件根目录。`inspect` 只检查输入文件，不连接博图，也不需要操作权限。[直接导入](bridge.md)的 `import` 默认不编译、不保存。附加 `--save` 沿用本次导入权限，开始时不得有未保存修改。
 

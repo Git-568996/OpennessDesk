@@ -16,8 +16,13 @@ namespace OpennessDesk
         {
             const string root = "device", item = "device/item:0:Station/item:1:Output%201";
             const string node = item + "/interface/node:Node", peer = item + "/interface/port:Second";
+            const string channel = item + "/channel:Output:Digital:2";
+            const string group = channel + "/attribute:Output%2FSettings", row = group + "/row:0";
             var specs = new[] {
                 ("hw-tree", false, Array.Empty<string>()), ("hw-subnets", false, Array.Empty<string>()),
+                ("hw-export", false, Array.Empty<string>()), ("hw-export", false, new[] { channel }),
+                ("hw-read", false, new[] { row, "Interval", item + "/service:ResourceAssignment", "PlcPriority" }),
+                ("hw-write", true, new[] { channel, "Enabled", "true", row, "Ticks", "200" }),
                 ("hw-slots", false, new[] { root }), ("hw-catalog", false, new[] { "Demo", "Example:123" }),
                 ("hw-show", false, new[] { item }), ("hw-gsd-read", false, new[] { item, "2", "0", "6" }),
                 ("hw-set", true, new[] { item, "Mode", "Pulse" }), ("hw-remove", true, new[] { item }),
@@ -49,6 +54,17 @@ namespace OpennessDesk
             void Invalid(string command, params string[] args) =>
                 Reject<ArgumentException>(() => HardwareOps.Parse(command, args));
             Invalid("hw-config");
+            Invalid("hw-export", item, channel);
+            Invalid("hw-export", "project");
+            Invalid("hw-read");
+            Invalid("hw-read", item, "Mode", channel);
+            Invalid("hw-read", item, "Mode", item, "Mode");
+            Invalid("hw-write");
+            Invalid("hw-write", channel, "Mode");
+            Invalid("hw-write", row, "Mode", "true", channel, "  ", "1");
+            Invalid("hw-write", row, "Mode", "true", "remote", "Mode", "false");
+            Invalid("hw-write", row, "Mode", "true", channel, "Mode", "false", row, "Mode", "true");
+            Invalid("hw-write", row, "Mode", "A\rB");
             Invalid("hw-show", "other");
             Invalid("hw-show", root + "/../other");
             Invalid("hw-show", root + "//item:A");
@@ -71,6 +87,25 @@ namespace OpennessDesk
                 HardwareOps.ModulePath(root, "A/B", 1) == "device/item:1:A%2FB" &&
                 HardwareOps.ModulePath(root, "A/B", 1) != HardwareOps.ModulePath(root, "A%2FB", 1),
                 "hardware names and slashes do not alias another path or slot");
+            Check(HardwareOps.GroupPath(channel, "Output/Settings") == group &&
+                HardwareOps.GroupPath(channel, "Output%2FSettings") != group &&
+                HardwareOps.Below(group, row) && HardwareOps.Below(row, row) &&
+                !HardwareOps.Below(row, row + "1") && !HardwareOps.Below(group, item),
+                "nested structure, table row, and exact subtree boundaries");
+            string mode = HardwareOps.AttributeLine(row, "Wave Mode", "ReadWrite",
+                new[] { typeof(TestWaveMode) }, TestWaveMode.Train);
+            Check(mode.Contains("Path=" + row) && mode.Contains("Attribute=Wave%20Mode") &&
+                mode.Contains("Access=ReadWrite CanSet=True") && mode.Contains("Choices=Pulse,Train") &&
+                mode.Contains("Value=Train") && mode.Contains("Source=GetAttributeInfos"), "export enum and access");
+            Check(HardwareOps.AttributeLine(channel, "Mode", "Read", null, true).Contains("CanSet=False") &&
+                HardwareOps.AttributeLine(channel, "Mode", "Write", null, true).Contains("Unreadable=True") &&
+                HardwareOps.AttributeLine(channel, "Mode", "ReadWrite", null, true, "Failure").Contains("CanSet=False") &&
+                HardwareOps.AttributeLine(channel, "Mode", "ReadWrite", null, new object()).Contains("CanSet=False") &&
+                HardwareOps.AttributeLine(channel, "Mode", "ReadWrite", new[] { typeof(int) }, null).Contains("CanSet=True"),
+                "attribute facts distinguish unsupported, write-only, unreadable and nullable types");
+            string large = new string('x', 15999) + "\U0001F4A1" + new string('x', 20000);
+            Check(Uri.UnescapeDataString(HardwareOps.AttributeLine(row, "Note", "Read", null, large)).EndsWith(large,
+                StringComparison.Ordinal), "long field across surrogate boundary");
             HardwareOps.VerifyModule(true, true, true, "A", "A", "Node", "Node");
             HardwareOps.VerifyModule(true, true, true, "A", "A", "Node copy", null);
             Reject<InvalidDataException>(() => HardwareOps.VerifyModule(false, true, true, "A", "A", "Node", null));
@@ -146,6 +181,60 @@ namespace OpennessDesk
             Apply(hidden);
             Check(!hidden.Summary.Contains("SyntheticText") &&
                 events.All(e => !e.Contains("SyntheticText") && !e.Contains("PreviousText")), "sensitive values suppressed");
+            foreach (string key in new[] { "SNMP_Read_Community", "Private-Key", "Pass_Word", "Token", "预共享密钥" })
+                Check(HardwareOps.AttributeLine(row, key, "ReadWrite", null, "SyntheticText").Contains("Value=[hidden]") &&
+                    !HardwareOps.Parse("hw-write", new[] { item, "Enabled", "1", row, key, "SyntheticText" })
+                        .Summary.Contains("SyntheticText"), "sensitive attributes hidden " + key);
+            Check(!HardwareOps.Parse("hw-gsd-write", new[] { item, "1", "1", "CAFE" }).Summary.Contains("CAFE"),
+                "raw GSD bytes omitted in log");
+
+            var tables = new Dictionary<string, Dictionary<string, object>> {
+                [channel] = new Dictionary<string, object> { ["Slot"] = 7, ["Ticks"] = 180, ["Secret"] = "Original" },
+                [row] = new Dictionary<string, object> { ["Ticks"] = 80 }
+            };
+            var ordered = new List<string>();
+            (string, Type, object) Peek(string path, string key)
+            {
+                object cell = tables[path][key];
+                return (path == blocked ? "Read" : "ReadWrite", cell.GetType(), cell);
+            }
+            void Put(string path, List<KeyValuePair<string, object>> changes)
+            {
+                ordered.Add(path + "=" + changes.Count);
+                foreach (var change in changes) tables[path][change.Key] = change.Value;
+            }
+            var edit = HardwareOps.Parse("hw-write", new[] { channel, "Slot", "4", channel, "Ticks", "100",
+                row, "Ticks", "22", channel, "Secret", "SyntheticText" });
+            blocked = row;
+            Reject<InvalidDataException>(() => edit.ApplyMany(p => p, Peek, Put, () => { }, events.Add));
+            blocked = null;
+            Reject<InvalidDataException>(() => edit.ApplyMany(p => channel, Peek, Put, () => { }, events.Add));
+            Reject<InvalidDataException>(() => edit.ApplyMany(p => p == row ? null : p, Peek, Put, () => { }, events.Add));
+            Check(ordered.Count == 0, "preflight entire batch before any write and detect path aliases");
+            edit.ApplyMany(p => p, Peek, Put, () => { }, events.Add);
+            Check(ordered.SequenceEqual(new[] { channel + "=2", row + "=1", channel + "=1" }) &&
+                (int)tables[channel]["Ticks"] == 100 && (int)tables[row]["Ticks"] == 22 &&
+                events.All(e => !e.Contains("SyntheticText") && !e.Contains("Original")),
+                "group consecutive writes only, preserve order and mask secrets");
+            Reject<InvalidDataException>(() => edit.ApplyMany(p => p, Peek, (p, changes) => {
+                Put(p, changes);
+                if (p == row) tables[channel]["Slot"] = 0;
+            }, () => { }, events.Add));
+            Check(events.Last().Contains("Match=False") && events.Last().Contains("Path=" + channel),
+                "a later write changing an earlier attribute is rejected at final readback");
+            ordered.Clear();
+            Reject<UnauthorizedAccessException>(() => edit.ApplyMany(p => p, Peek, Put, () => {
+                if (ordered.Count > 0) throw new UnauthorizedAccessException();
+            }, events.Add));
+            Check(ordered.Count == 1, "revocation between hardware writes prevents later batches");
+            ordered.Clear();
+            Reject<InvalidDataException>(() => edit.ApplyMany(
+                p => p == row && ordered.Count > 0 ? row + "1" : p, Peek, Put, () => { }, events.Add));
+            Check(ordered.Count == 1, "row replacement before second write is rejected");
+            ordered.Clear();
+            Reject<InvalidDataException>(() => edit.ApplyMany(
+                p => p == row && ordered.Count == 3 ? row + "1" : p, Peek, Put, () => { }, events.Add));
+            Check(ordered.Count == 3, "final readback requires the same nested attribute object");
         }
     }
 }

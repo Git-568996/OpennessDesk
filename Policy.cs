@@ -76,7 +76,7 @@ namespace OpennessDesk
     {
         internal string Name, CpuType;
         internal BindingKind Kind;
-        internal string Adapter = "", IP = "", Mac = "", PasswordBlob = "";
+        internal string Adapter = "", IP = "", Mac = "", PasswordBlob = "", WebBlob = "";
         internal string InstanceName = "", SimInterface = "";
         internal int Number = 1;
         internal string KindText => Kind == BindingKind.Softbus ? "Softbus 仿真 PLC" :
@@ -108,10 +108,10 @@ namespace OpennessDesk
             new Operation("deploy", "离线 · 编译下载", "仅编译离线工程或副本，不授权下载"),
             new Operation("sim-hardware", "仿真 · 硬件组态", "为仿真试编或副本下载导入 OPC UA 接口", true),
             new Operation("sim-program", "仿真 · 代码修改", "为仿真试编或副本下载导入、删除程序块、类型和变量", true),
-            new Operation("sim-deploy", "仿真 · 编译下载", "仿真网络访问、编译、下载、运行时读写、启停和上下电", true),
+            new Operation("sim-deploy", "仿真 · 编译下载", "仿真网络访问、编译下载、独立 RUN/STOP、运行值读写和诊断，Softbus 还允许上下电", true),
             new Operation("physical-hardware", "实机 · 硬件组态", "为已绑定实机试编副本时导入 OPC UA 接口", true),
             new Operation("physical-program", "实机 · 代码修改", "为已绑定实机试编副本时导入、删除程序块、类型和变量", true),
-            new Operation("physical-deploy", "实机 · 编译下载", "实机网络访问、编译、下载及下载时启停，可能影响现场输出", true)
+            new Operation("physical-deploy", "实机 · 编译下载", "实机网络访问、编译下载、独立 RUN/STOP、运行值读写和诊断，可能影响现场输出", true)
         };
 
         // Historical layouts are positional. Never construct them by filtering
@@ -159,6 +159,7 @@ namespace OpennessDesk
         internal string IP { get => selected?.IP ?? ""; set => selected.IP = value; }
         internal string Mac { get => selected?.Mac ?? ""; set => selected.Mac = value; }
         internal string PasswordBlob { get => selected?.PasswordBlob ?? ""; set => selected.PasswordBlob = value; }
+        internal string WebBlob { get => selected?.WebBlob ?? ""; set => selected.WebBlob = value; }
         internal string Adapter { get => selected?.Adapter ?? ""; set => selected.Adapter = value; }
         internal int Number { get => selected?.Number ?? 1; set => selected.Number = value; }
         internal long Until;
@@ -220,7 +221,7 @@ namespace OpennessDesk
         internal static string NormalizeMac(string value) =>
             (value ?? "").Replace(":", "").Replace("-", "").Replace(".", "").ToUpperInvariant();
 
-        private static bool LocalPath(string path) =>
+        internal static bool LocalPath(string path) =>
             Regex.IsMatch(path, @"^[A-Za-z]:\\") && path.IndexOf(':', 2) == -1 &&
             path == Path.GetFullPath(path) && path == path.Trim();
 
@@ -300,8 +301,11 @@ namespace OpennessDesk
             {
                 if (!Enum.IsDefined(typeof(BindingKind), plc.Kind) || InvalidField(plc.IP) || InvalidField(plc.Mac) ||
                     InvalidField(plc.InstanceName) || InvalidField(plc.SimInterface) ||
-                    plc.PasswordBlob == null || plc.PasswordBlob.Any(char.IsControl))
+                    plc.PasswordBlob == null || plc.PasswordBlob.Any(char.IsControl) ||
+                    plc.WebBlob == null || plc.WebBlob.Any(char.IsControl))
                     throw new InvalidDataException("PLC 目标配置无效。");
+                if (plc.WebBlob.Length != 0 && (Project.Length == 0 || plc.Kind == BindingKind.Softbus || !plc.HasTarget))
+                    throw new InvalidDataException("PLC Web API 凭据仅可用于完整绑定的真实 PLC 或 TCP/IP 仿真 PLC。");
                 if (plc.Kind == BindingKind.Softbus)
                 {
                     if (plc.Adapter != "" || plc.Number != 1 || plc.Mac.Length > 0)
@@ -371,7 +375,10 @@ namespace OpennessDesk
                 Format, Project, SourceRoot, PlcName, Until.ToString(CultureInfo.InvariantCulture)
             }.Concat(Actions.Select(a => a.Key + "=" + Modes[a.Key]))
              .Concat(Plcs.SelectMany(plc => new[] { plc.Name, plc.CpuType, plc.Adapter,
-                 plc.Number.ToString(CultureInfo.InvariantCulture), plc.IP, plc.Mac, plc.PasswordBlob,
+                 plc.Number.ToString(CultureInfo.InvariantCulture), plc.IP, plc.Mac,
+                 // Only the in-memory comparison and test representation uses this separator.
+                 // Neither opaque envelope can contain a tab. Project XML never carries either.
+                 plc.WebBlob.Length == 0 ? plc.PasswordBlob : plc.PasswordBlob + "\t" + plc.WebBlob,
                  plc.Kind.ToString(), plc.InstanceName, plc.SimInterface }))));
         }
 
@@ -415,7 +422,15 @@ namespace OpennessDesk
                 {
                     if (!Enum.TryParse(lines[i + 7], out plc.Kind) || plc.Kind.ToString() != lines[i + 7])
                         throw new InvalidDataException("PLC 绑定方式无效。");
-                    plc.PasswordBlob = lines[i + 6];
+                    string credentials = lines[i + 6];
+                    int separator = lines[0] == Format ? credentials.IndexOf('\t') : -1;
+                    if (separator >= 0)
+                    {
+                        plc.PasswordBlob = credentials.Substring(0, separator);
+                        plc.WebBlob = credentials.Substring(separator + 1);
+                        if (plc.WebBlob.Length == 0) throw new InvalidDataException("PLC Web API 凭据缺失。");
+                    }
+                    else plc.PasswordBlob = credentials;
                     plc.InstanceName = lines[i + 8];
                     plc.SimInterface = lines[i + 9];
                 }
@@ -470,27 +485,25 @@ namespace OpennessDesk
 
     internal sealed class Request
     {
-        internal readonly string Command, PlcName, RetirePath, PwmPath;
+        internal readonly string Command, PlcName, RetirePath;
         internal readonly Operation[] Required;
         internal readonly string[] Sources;
         internal readonly bool Field, Download, CompileTypes, ReviewRetire;
         internal readonly bool ExportCurrent, BoundTrial;
         internal readonly BridgeRequest Bridge;
         internal readonly RuntimeOps Runtime;
+        internal readonly WebOps Web;
         private readonly NetworkCard selectedCard;
         internal bool Discovery => Command == "adapters" || Command == "search";
         internal bool TrialDownload => Command == "trial-download";
         internal bool Cleanup => Command == "cleanup";
-        internal bool PwmVerify => Command == "pwm-verify";
-        internal bool PwmApply => Command == "pwm-apply";
-        internal bool Pwm => Command == "pwm-status" || Command == "pwm-preview" || PwmVerify || PwmApply;
         internal bool Deletes => RetirePath != null && !ReviewRetire;
-        internal bool VerifyTarget => Download || Command == "probe" || Runtime != null;
+        internal bool VerifyTarget => Download || Command == "probe" || Runtime != null || Web != null;
         internal bool Includes(string name) => Required.Any(op => op.Key == name);
 
         internal Request(string[] args, NetworkCard card = null)
         {
-            Command = args.FirstOrDefault();
+            Command = args.FirstOrDefault() == "pwm-status" ? "hw-export" : args.FirstOrDefault();
             // Permission keys are not an executable command registry. Parse the
             // actual request first, then authorize the effects of its inputs.
             var keys = new List<string>();
@@ -503,17 +516,17 @@ namespace OpennessDesk
                     keys.Add(Command);
                     break;
                 case "cleanup": keys.Add("code-edit"); break;
-                case "pwm-status": case "pwm-preview": case "pwm-verify": keys.Add("status"); break;
-                case "pwm-apply": keys.Add("configure"); break;
+                case "pwm-preview": case "pwm-verify": case "pwm-apply":
+                    throw new ArgumentException("旧 PWM 专项表已停用。请用 hw-export 或 hw-read 取得实际字段，按公开路径使用 hw-set 或 hw-write，不会自动转换或执行旧表。");
                 default:
-                    if (!BridgeRequest.Supports(Command) && !RuntimeOps.Handles(Command))
+                    if (!BridgeRequest.Supports(Command) && !RuntimeOps.Handles(Command) && !WebOps.Handles(Command))
                         throw new ArgumentException("无效命令。使用 help 查看支持的命令。");
                     break;
             }
             if (card != null && Command != "search") throw new ArgumentException("仅搜索可临时选择网卡。");
             selectedCard = card;
             Download = TrialDownload || Command.StartsWith("download-", StringComparison.Ordinal);
-            Field = Command == "search" || Command == "probe" || Download || RuntimeOps.Handles(Command);
+            Field = Command == "search" || Command == "probe" || Download || RuntimeOps.Handles(Command) || WebOps.Handles(Command);
             var rest = args.Skip(1).ToArray();
             if (rest.FirstOrDefault() == "--plc")
             {
@@ -536,6 +549,14 @@ namespace OpennessDesk
                 ExportCurrent = true;
                 rest = Array.Empty<string>();
             }
+            if (WebOps.Handles(Command))
+            {
+                if (PlcName == null) throw new ArgumentException("Web API 命令须用 --plc 指定一台已绑定的 PLC。");
+                Web = WebOps.Parse(Command, rest);
+                Sources = Array.Empty<string>();
+                Required = Array.Empty<Operation>();
+                return;
+            }
             if (RuntimeOps.Handles(Command))
             {
                 if (PlcName == null) throw new ArgumentException("仿真操作须用 --plc 指定已绑定的 PLC。");
@@ -555,23 +576,6 @@ namespace OpennessDesk
                 throw new ArgumentException("副本仿真下载必须用 --plc 明确指定已绑定的 Softbus PLC。");
             if (Cleanup && (PlcName == null || rest.Length != 2 || rest[0] != "--retire"))
                 throw new ArgumentException("仅支持 cleanup --plc <名称> --retire <受审.tsv>。不接受导入、下载或其他选项。");
-            if (Pwm)
-            {
-                bool status = Command == "pwm-status";
-                if (PlcName == null || rest.Length != (status ? 0 : 1) ||
-                    (!status && (string.IsNullOrWhiteSpace(rest[0]) || rest[0].StartsWith("--", StringComparison.Ordinal))))
-                    throw new ArgumentException("仅支持 " + Command + " --plc <名称>" + (status ? "" : " <相对.tsv>") + "。");
-                if (!status)
-                {
-                    PwmPath = rest[0];
-                    ImportSyntax.RetireParts(PwmPath);
-                }
-                if (PwmApply) keys.Add("status");
-                keys.Add("export");
-                if (PwmVerify || PwmApply) keys.AddRange(new[] { "archive", "trial" });
-                if (PwmApply) keys.Add("compile");
-                rest = Array.Empty<string>();
-            }
             if (Download)
             {
                 int options = rest.TakeWhile(s => s == "--stop" || s == "--start").Count();
@@ -671,6 +675,8 @@ namespace OpennessDesk
                 if (Command == "adapters") return false;
                 SearchCard(policy);
             }
+            if (Web != null && policy.Kind == BindingKind.Softbus)
+                throw new UnauthorizedAccessException("Web API 仅支持已绑定的实机或 TCP/IP 仿真。Softbus 使用 sim-* 命令。");
             if ((TrialDownload || Runtime != null) && (policy.Kind != BindingKind.Softbus || !policy.HasTarget))
                 throw new UnauthorizedAccessException("此操作仅限已完整绑定的本机 Softbus 实例。");
             if ((VerifyTarget || BoundTrial) && (policy.Project.Length == 0 || !policy.HasTarget))

@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using Siemens.Engineering;
 using Siemens.Engineering.HW;
+using Siemens.Engineering.HW.CustomDataTypes;
 using Siemens.Engineering.HW.Features;
 using Siemens.Engineering.SW;
 
@@ -14,16 +15,18 @@ namespace OpennessDesk
     // type is supplied by the caller. Attribute names come from the object.
     internal sealed class HardwareOps
     {
-        private static readonly string[] Reads = { "hw-tree", "hw-show", "hw-slots", "hw-subnets", "hw-catalog", "hw-gsd-read" };
-        private static readonly string[] Changes = { "hw-set", "hw-plug", "hw-move", "hw-copy", "hw-remove", "hw-change",
+        private static readonly string[] Reads = { "hw-tree", "hw-export", "hw-show", "hw-read", "hw-slots", "hw-subnets", "hw-catalog", "hw-gsd-read" };
+        private static readonly string[] Changes = { "hw-set", "hw-write", "hw-plug", "hw-move", "hw-copy", "hw-remove", "hw-change",
             "hw-connect", "hw-new-subnet", "hw-disconnect", "hw-link", "hw-unlink", "hw-gsd-write" };
         private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
         private readonly string action;
         private readonly string[] args;
         internal bool Writes => Changes.Contains(action);
         internal static bool Handles(string action) => Reads.Contains(action) || Changes.Contains(action);
+        private static bool IsValue(string action, int i) =>
+            action == "hw-set" && i > 0 && i % 2 == 0 || action == "hw-write" && i % 3 == 2;
         internal string Summary => action + " " + string.Join(" ", args.Select((s, i) =>
-            action == "hw-set" && i > 0 && i % 2 == 0 && Sensitive(args[i - 1]) ? "[隐藏]" : Field(s)));
+            IsValue(action, i) && Sensitive(args[i - 1]) || action == "hw-gsd-write" && i == 3 ? "[隐藏]" : Field(s)));
 
         private HardwareOps(string action, string[] args)
         {
@@ -43,12 +46,23 @@ namespace OpennessDesk
             }
             for (int i = 0; i < args.Length; ++i)
             {
-                if (action == "hw-set" && i > 0 && i % 2 == 0) continue;
+                if (IsValue(action, i)) continue;
                 Expect(!string.IsNullOrWhiteSpace(args[i]) && !args[i].StartsWith("--", StringComparison.Ordinal));
             }
             switch (action)
             {
                 case "hw-tree": case "hw-subnets": Expect(args.Length == 0); break;
+                case "hw-export": Expect(args.Length <= 1); break;
+                case "hw-read": case "hw-write":
+                    int stride = action == "hw-read" ? 2 : 3;
+                    Expect(args.Length != 0 && args.Length % stride == 0);
+                    var keys = new HashSet<(string, string)>();
+                    for (int i = 0; i < args.Length; i += stride)
+                    {
+                        ValidatePath(args[i]);
+                        Expect(keys.Add((args[i], args[i + 1])));
+                    }
+                    break;
                 case "hw-catalog": Expect(args.Length == 1 || args.Length == 2); break;
                 case "hw-show": case "hw-slots": case "hw-remove": case "hw-disconnect": Expect(args.Length == 1); break;
                 case "hw-link": case "hw-unlink":
@@ -154,11 +168,29 @@ namespace OpennessDesk
                 ? Convert.ToString(value, Invariant) : "<" + type.FullName + ">";
         }
 
-        internal static bool Sensitive(string name) =>
-            new[] { "Password", "Passphrase", "Credential", "Secret", "Token", "PrivateKey", "CommunityString" }
-                .Any(part => name.IndexOf(part, StringComparison.OrdinalIgnoreCase) >= 0);
+        internal static bool Sensitive(string name)
+        {
+            string key = new string(name.Where(char.IsLetterOrDigit).ToArray());
+            return new[] { "Password", "Passphrase", "Passwd", "Credential", "Secret", "Token", "PrivateKey",
+                "Community", "SharedKey", "AuthKey", "ApiKey", "UserName", "Passcode", "密码", "密钥", "口令" }
+                .Any(part => key.IndexOf(part, StringComparison.OrdinalIgnoreCase) >= 0);
+        }
 
-        private static string Field(string value) => Uri.EscapeDataString(value ?? "");
+        private static string Field(string value)
+        {
+            // EscapeDataString on .NET Framework limits the input length per call.
+            if (value == null) return "";
+            if (value.Length <= 16000) return Uri.EscapeDataString(value);
+            var text = new System.Text.StringBuilder();
+            for (int i = 0; i < value.Length;)
+            {
+                int count = Math.Min(value.Length - i, 16000);
+                if (i + count < value.Length && char.IsHighSurrogate(value[i + count - 1])) count--;
+                text.Append(Uri.EscapeDataString(value.Substring(i, count)));
+                i += count;
+            }
+            return text.ToString();
+        }
         private static string Show(string key, object value) => Sensitive(key) ? "[hidden]" : Field(ValueText(value));
 
         // All keys have to be readable and writable on the selected object.
@@ -167,28 +199,72 @@ namespace OpennessDesk
             Action<List<KeyValuePair<string, object>>> write, Action guard, Action<string> report)
         {
             if (action != "hw-set") throw new InvalidOperationException("该请求不是属性写入。");
-            var changes = new List<KeyValuePair<string, object>>();
-            for (int i = 1; i < args.Length; i += 2)
+            ApplyMany(p => p, (p, k) => read(k), (p, changes) => write(changes), guard, report);
+        }
+
+        internal void ApplyMany<T>(Func<string, T> resolve,
+            Func<T, string, (string Access, Type Type, object Value)> read,
+            Action<T, List<KeyValuePair<string, object>>> write, Action guard, Action<string> report) where T : class
+        {
+            if (action != "hw-set" && action != "hw-write")
+                throw new InvalidOperationException("该请求不是硬件属性写入。");
+            var objects = new Dictionary<string, T>(StringComparer.Ordinal);
+            var pending = new List<(string Path, string Key, object Value)>();
+            T Target(string path)
             {
+                var target = objects[path];
+                // A mode change can replace a nested structure or reorder a table.
+                // Don't accept a detached proxy that still returns the old values.
+                if (path.Contains("/attribute:"))
+                {
+                    var current = resolve(path);
+                    if (!target.Equals(current)) throw new InvalidDataException("硬件属性组或表行目标已变化 " + path);
+                    return current;
+                }
+                return target;
+            }
+            bool single = action == "hw-set";
+            for (int i = 1; i < args.Length; i += single ? 2 : 3)
+            {
+                string path = single ? args[0] : args[i - 1];
+                if (!objects.TryGetValue(path, out T obj))
+                {
+                    guard();
+                    obj = resolve(path);
+                    if (obj == null || objects.Values.Any(obj.Equals))
+                        throw new InvalidDataException("硬件对象缺失或多个路径指向同一目标 " + path);
+                    objects.Add(path, obj);
+                }
                 string key = args[i];
-                var before = read(key);
+                var before = read(obj, key);
                 if (before.Access != "ReadWrite")
-                    throw new InvalidDataException($"属性未公开双向读写能力 {key} Access={before.Access}");
+                    throw new InvalidDataException($"属性未公开双向读写能力 Path={path} Attribute={Field(key)} Access={before.Access}");
                 object value = ParseValue(before.Type, args[i + 1]);
-                changes.Add(new KeyValuePair<string, object>(key, value));
-                report($"Attribute={Field(key)} Before={Show(key, before.Value)} Requested={Show(key, value)}");
+                pending.Add((path, key, value));
+                report($"Path={path} Attribute={Field(key)} Before={Show(key, before.Value)} Requested={Show(key, value)}");
+            }
+            // Keep command-line order. Adjacent writes on the same object share one SDK call.
+            for (int i = 0; i < pending.Count;)
+            {
+                string path = pending[i].Path;
+                var batch = new List<KeyValuePair<string, object>>();
+                while (i < pending.Count && pending[i].Path == path)
+                {
+                    var change = pending[i++];
+                    batch.Add(new KeyValuePair<string, object>(change.Key, change.Value));
+                }
+                guard();
+                write(Target(path), batch);
             }
             guard();
-            write(changes);
-            guard();
-            foreach (var entry in changes)
+            foreach (var entry in pending)
             {
-                var after = read(entry.Key);
+                var after = read(Target(entry.Path), entry.Key);
                 bool matches = (after.Access == "ReadWrite" || after.Access == "Read") &&
                     (entry.Value is byte[] bytes ? after.Value is byte[] actual && bytes.SequenceEqual(actual) :
                         entry.Value.Equals(after.Value));
-                report($"Attribute={Field(entry.Key)} ReadBack={Show(entry.Key, after.Value)} Match={matches}");
-                if (!matches) throw new InvalidDataException("硬件属性写后回读与指定值不符 " + entry.Key);
+                report($"Path={entry.Path} Attribute={Field(entry.Key)} ReadBack={Show(entry.Key, after.Value)} Match={matches}");
+                if (!matches) throw new InvalidDataException("硬件属性写后回读与指定值不符 " + entry.Path + " " + Field(entry.Key));
             }
         }
 
@@ -211,6 +287,38 @@ namespace OpennessDesk
 
         internal static string ModulePath(string parent, string name, int position) =>
             parent + "/item:" + position.ToString(Invariant) + ":" + Field(name);
+
+        internal static string GroupPath(string path, string key) => path + "/attribute:" + Field(key);
+        internal static bool Below(string root, string path) => root == null || path == root ||
+            path.StartsWith(root + "/", StringComparison.Ordinal);
+
+        private static bool Scalar(Type type)
+        {
+            if (type == null) return false;
+            type = Nullable.GetUnderlyingType(type) ?? type;
+            return type.IsEnum || type == typeof(byte[]) || type == typeof(Guid) || type == typeof(TimeSpan) ||
+                type == typeof(string) || type == typeof(DateTime) || type == typeof(decimal) ||
+                (type.IsPrimitive && type != typeof(IntPtr) && type != typeof(UIntPtr));
+        }
+
+        internal static string AttributeLine(string path, string key, string access, IEnumerable<Type> supported,
+            object value, string unavailable = null)
+        {
+            var types = supported?.Where(t => t != null).Distinct().ToList() ?? new List<Type>();
+            bool read = access == "Read" || access == "ReadWrite", hidden = Sensitive(key);
+            if (!read || hidden || unavailable != null) value = null;
+            Type current = value?.GetType();
+            if (current != null && !types.Contains(current)) types.Add(current);
+            var choices = types.Where(t => t.IsEnum).SelectMany(Enum.GetNames).Distinct().ToArray();
+            bool canSet = access == "ReadWrite" && unavailable == null &&
+                Scalar(current ?? (types.Count == 1 ? types[0] : null));
+            string result = hidden ? "Value=[hidden]" : !read ? "Unreadable=True" :
+                unavailable != null ? "Unavailable=" + Field(unavailable) :
+                $"ValueType={current?.FullName ?? "-"} Value={Show(key, value)}";
+            return $"Path={path} Attribute={Field(key)} Source=GetAttributeInfos Access={access} CanSet={canSet} Types=" +
+                string.Join(",", types.Select(t => Field(t.FullName))) + " " + result +
+                (choices.Length == 0 ? "" : " Choices=" + string.Join(",", choices.Select(Field)));
+        }
 
         internal static void VerifyModule(bool plugged, bool inDevice, bool sameContainer, string type, string expected,
             string name, string requestedName)
@@ -240,7 +348,45 @@ namespace OpennessDesk
                 this.guard = guard;
             }
 
-            internal void Tree() => Walk(null, (path, obj) =>
+            private bool OtherPlc(DeviceItem item) => !cpu.Equals(item) &&
+                item.GetService<SoftwareContainer>()?.Software is PlcSoftware;
+
+            private bool LocalPort(NetworkPort port)
+            {
+                IEngineeringObject parent = port.OwnedBy;
+                while (parent is DeviceItem item)
+                {
+                    if (OtherPlc(item)) return false;
+                    parent = item.Parent;
+                }
+                return root.Equals(parent);
+            }
+
+            // The key is an SDK Type, never a name supplied by a command. Other
+            // advertised services are listed as metadata only.
+            private static readonly Dictionary<Type, Func<IEngineeringServiceProvider, IEngineeringObject>> Features =
+                new Dictionary<Type, Func<IEngineeringServiceProvider, IEngineeringObject>>
+            {
+                [typeof(GsdDevice)] = p => p.GetService<GsdDevice>(),
+                [typeof(GsdDeviceItem)] = p => p.GetService<GsdDeviceItem>(),
+                [typeof(AddressController)] = p => p.GetService<AddressController>(),
+                [typeof(HwIdentifierController)] = p => p.GetService<HwIdentifierController>(),
+                [typeof(FrontPanelDisplay)] = p => p.GetService<FrontPanelDisplay>(),
+                [typeof(ImConnection)] = p => p.GetService<ImConnection>(),
+                [typeof(ResourceAssignment)] = p => p.GetService<ResourceAssignment>(),
+                [typeof(PcInterfaceAssignment)] = p => p.GetService<PcInterfaceAssignment>(),
+                [typeof(MrpInstancesOwner)] = p => p.GetService<MrpInstancesOwner>()
+            };
+
+            internal void Dump(string path, bool recursive)
+            {
+                if (path != null) Resolve<IEngineeringObject>(path);
+                Walk(path, Header, recursive, true);
+            }
+
+            internal void Tree() => Walk(null, Header);
+
+            private void Header(string path, IEngineeringObject obj)
             {
                 string detail = "";
                 if (obj is HardwareObject hw)
@@ -260,8 +406,10 @@ namespace OpennessDesk
                         $"Subnet={Field(node.ConnectedSubnet?.Name)}";
                 else if (obj is NetworkPort port) detail = $" Name={Field(port.OwnedBy.Name)} Connections={port.ConnectedPorts.Count}";
                 else if (obj is NetworkInterface net) detail = " NetType=" + net.InterfaceType;
+                else if (obj is TableData table) detail = " Rows=" + table.Rows.Count;
+                else if (obj is GsdDeviceItem) detail = " RecordService=GetPrmData,SetPrmData";
                 Console.WriteLine($"Path={path} Kind={obj.GetType().Name}{detail}");
-            });
+            }
 
             internal T Resolve<T>(string path) where T : class
             {
@@ -277,22 +425,110 @@ namespace OpennessDesk
                 return exists;
             }
 
-            private void Walk(string filter, Action<string, IEngineeringObject> visit)
+            private void Walk(string filter, Action<string, IEngineeringObject> visit, bool recursive = false, bool describe = false)
             {
-                bool Under(string prefix) => filter == null || filter.StartsWith(prefix, StringComparison.Ordinal);
-                int missing = 0;
+                bool Selected(string path) => filter == null || filter == path || recursive && Below(filter, path);
+                bool Under(string prefix) => filter == null || filter.StartsWith(prefix, StringComparison.Ordinal) ||
+                    recursive && Below(filter, prefix);
+                int missing = 0, count = 0, attributes = 0;
                 void Read(string path, Action action)
                 {
                     try { action(); }
-                    catch (Exception ex) when (filter == null && ex is EngineeringException)
+                    catch (EngineeringException ex) when (filter == null || describe)
                     {
                         missing++;
                         Console.WriteLine($"Path={path} Unavailable={ex.GetType().Name}");
                     }
                 }
-                void Add(string path, IEngineeringObject item)
+                void Add(string path, IEngineeringObject item, int depth = 0)
                 {
-                    if (filter == null || filter == path) Read(path, () => visit(path, item));
+                    if (!Selected(path) && !Under(path + "/")) return;
+                    if (depth > 32)
+                    {
+                        if (!describe) throw new InvalidDataException("硬件属性嵌套过深 " + path);
+                        missing++;
+                        Console.WriteLine($"Path={path} Unavailable=DepthLimit");
+                        return;
+                    }
+                    if (Selected(path))
+                    {
+                        count++;
+                        Read(path, () => visit(path, item));
+                    }
+                    bool output = describe && Selected(path);
+                    bool groups = Under(path + "/attribute:") && (filter != null || describe);
+                    if (output || groups) Read(path, () => {
+                        foreach (var info in item.GetAttributeInfos().OrderBy(i => i.Name, StringComparer.Ordinal))
+                        {
+                            string child = GroupPath(path, info.Name);
+                            bool follow = groups && (Selected(child) || Under(child + "/"));
+                            if (!output && !follow) continue;
+                            object value = null;
+                            string error = null;
+                            if (Readable(info) && !Sensitive(info.Name))
+                            {
+                                try { value = item.GetAttribute(info.Name); }
+                                catch (EngineeringException ex) when (describe)
+                                {
+                                    missing++;
+                                    error = ex.GetType().Name;
+                                    if (!output) Console.WriteLine($"Path={child} Unavailable={error}");
+                                }
+                            }
+                            bool group = value is TableData || value is StructuredData;
+                            if (output)
+                            {
+                                attributes++;
+                                Console.WriteLine(AttributeLine(path, info.Name, info.AccessMode.ToString(), info.SupportedTypes, value, error)
+                                    + (group ? " GroupPath=" + child : ""));
+                            }
+                            if (group && follow) Add(child, (IEngineeringObject)value, depth + 1);
+                        }
+                    });
+                    if (output) Read(path, () => {
+                        foreach (var info in item.GetCompositionInfos())
+                            Console.WriteLine($"Path={path} Composition={Field(info.Name)} Type={info.Type?.FullName}");
+                    });
+                    if (item is TableData table && Under(path + "/row:")) Read(path + "/row", () => {
+                        int index = 0;
+                        foreach (var row in table.Rows) Add(path + "/row:" + (index++).ToString(Invariant), row, depth + 1);
+                    });
+                    if (item is IEngineeringServiceProvider provider && (output || Under(path + "/service:")))
+                        Read(path, () => {
+                            foreach (var service in provider.GetServiceInfos())
+                            {
+                                var type = service.Type;
+                                bool known = Features.TryGetValue(type, out var get);
+                                string child = path + "/service:" + type.Name;
+                                string route = known ? child : type == typeof(NetworkInterface) && item is DeviceItem
+                                    ? path + "/interface" : "-";
+                                if (output) Console.WriteLine($"Path={path} Service={type.FullName} ServicePath={route}");
+                                if (!known || !Selected(child) && !Under(child + "/")) continue;
+                                Read(child, () => {
+                                    var feature = get(provider);
+                                    if (feature != null) Add(child, feature, depth + 1);
+                                    else if (describe)
+                                    {
+                                        missing++;
+                                        Console.WriteLine($"Path={child} Unavailable=NullService");
+                                    }
+                                });
+                            }
+                        });
+                    if (item is MrpInstancesOwner mrp && Under(path + "/mrp:")) Read(path + "/mrp", () => {
+                        foreach (var instance in mrp.MrpInstances) Add(path + "/mrp:" + Field(instance.Name), instance);
+                    });
+                    if (item is IoController controller && Under(path + "/address:"))
+                        Read(path + "/address", () => Addresses(path, controller.Addresses));
+                    if (item is TransferArea area && Under(path + "/address:"))
+                        Read(path + "/address", () => Addresses(path, area.LocalAddresses));
+                    if (item is MulticastableTransferArea multicast && Under(path + "/address:"))
+                        Read(path + "/address", () => Addresses(path, multicast.Addresses));
+                }
+                void Addresses(string path, AddressComposition addresses)
+                {
+                    foreach (var a in addresses)
+                        Add(path + "/address:" + a.IoType + ":" + a.StartAddress.ToString(Invariant), a);
                 }
                 void Branch(HardwareObject obj, string path)
                 {
@@ -302,10 +538,7 @@ namespace OpennessDesk
                     });
                     if (obj is DeviceItem module)
                     {
-                        if (Under(path + "/address:")) Read(path + "/address", () => {
-                            foreach (var a in module.Addresses)
-                                Add(path + "/address:" + a.IoType + ":" + a.StartAddress.ToString(Invariant), a);
-                        });
+                        if (Under(path + "/address:")) Read(path + "/address", () => Addresses(path, module.Addresses));
                         if (Under(path + "/channel:")) Read(path + "/channel", () => {
                             foreach (var c in module.Channels)
                                 Add(path + "/channel:" + c.IoType + ":" + c.Type + ":" + c.Number.ToString(Invariant), c);
@@ -319,7 +552,8 @@ namespace OpennessDesk
                                 foreach (var n in net.Nodes) Add(network + "/node:" + Field(n.Name), n);
                             });
                             if (Under(network + "/port:")) Read(network + "/port", () => {
-                                foreach (var p in net.Ports) Add(network + "/port:" + Field(p.OwnedBy.Name), p);
+                                foreach (var p in net.Ports)
+                                    if (LocalPort(p)) Add(network + "/port:" + Field(p.OwnedBy.Name), p);
                             });
                             if (Under(network + "/controller:")) Read(network + "/controller", () => {
                                 int i = 0;
@@ -329,73 +563,54 @@ namespace OpennessDesk
                                 int i = 0;
                                 foreach (var c in net.IoConnectors) Add(network + "/connector:" + (i++).ToString(Invariant), c);
                             });
+                            if (Under(network + "/transfer:")) Read(network + "/transfer", () => {
+                                foreach (var a in net.TransferAreas) Add(network + "/transfer:" + Field(a.Name), a);
+                            });
+                            if (Under(network + "/multicast:")) Read(network + "/multicast", () => {
+                                foreach (var a in net.MulticastableTransferAreas) Add(network + "/multicast:" + Field(a.Name), a);
+                            });
                         });
                     }
                     if (!Under(path + "/item:")) return;
                     foreach (var child in obj.DeviceItems)
                     {
                         string next = ModulePath(path, child.Name, child.PositionNumber);
-                        if (filter == null || filter == next || Under(next + "/")) Branch(child, next);
+                        if (Selected(next) || Under(next + "/")) Read(next, () => {
+                            if (!OtherPlc(child)) Branch(child, next);
+                            else if (describe || filter == null) Console.WriteLine($"Path={next} Skipped=OtherPlc");
+                        });
                     }
                 }
                 guard();
                 Branch(root, "device");
                 guard();
-                if (filter == null) Console.WriteLine($"TreeComplete={missing == 0} Unavailable={missing}");
+                if (describe) Console.WriteLine($"ExportComplete={missing == 0 && count > 0} Objects={count} Attributes={attributes} Unavailable={missing}");
+                else if (filter == null) Console.WriteLine($"TreeComplete={missing == 0} Unavailable={missing}");
             }
         }
 
-        private static void Describe(IEngineeringObject obj)
+        private static bool Readable(EngineeringAttributeInfo info) =>
+            info.AccessMode == EngineeringAttributeAccessMode.Read || info.AccessMode == EngineeringAttributeAccessMode.ReadWrite;
+
+        private static (string, Type, object) ReadAttribute(IEngineeringObject obj, string key)
         {
-            foreach (var info in obj.GetAttributeInfos().OrderBy(i => i.Name, StringComparer.Ordinal))
-            {
-                string key = info.Name;
-                var types = info.SupportedTypes?.ToList() ?? new List<Type>();
-                string result = "Unreadable=True";
-                if (Sensitive(key)) result = "Value=[hidden]";
-                else if (info.AccessMode == EngineeringAttributeAccessMode.Read ||
-                    info.AccessMode == EngineeringAttributeAccessMode.ReadWrite)
-                {
-                    try
-                    {
-                        object value = obj.GetAttribute(key);
-                        if (value != null && !types.Contains(value.GetType())) types.Add(value.GetType());
-                        result = $"ValueType={value?.GetType().FullName ?? "-"} Value={Show(key, value)}";
-                    }
-                    catch (EngineeringException ex) { result = "Unavailable=" + ex.GetType().Name; }
-                }
-                string enums = string.Join(",", types.Where(t => t.IsEnum).SelectMany(Enum.GetNames).Distinct());
-                Console.WriteLine($"Attribute={Field(key)} Access={info.AccessMode} Types=" +
-                    string.Join(",", types.Select(t => t.FullName)) + " " + result +
-                    (enums.Length == 0 ? "" : " Choices=" + enums));
-            }
-            foreach (var composition in obj.GetCompositionInfos()) Console.WriteLine("Composition=" + Field(composition.Name));
-            if (obj is IEngineeringServiceProvider provider)
-                foreach (var service in provider.GetServiceInfos()) Console.WriteLine("Service=" + service.Type.FullName);
+            var info = Unique(obj.GetAttributeInfos().Where(a => a.Name == key), key);
+            if (!Readable(info)) return (info.AccessMode.ToString(), null, null);
+            object value = obj.GetAttribute(key);
+            var types = info.SupportedTypes?.Distinct().ToArray() ?? Array.Empty<Type>();
+            return (info.AccessMode.ToString(), value?.GetType() ?? (types.Length == 1 ? types[0] : null), value);
         }
 
-        private void Set(IEngineeringObject obj, Action guard)
-        {
-            (string, Type, object) Read(string key)
-            {
-                var info = Unique(obj.GetAttributeInfos().Where(a => a.Name == key), key);
-                if (info.AccessMode != EngineeringAttributeAccessMode.Read &&
-                    info.AccessMode != EngineeringAttributeAccessMode.ReadWrite) return (info.AccessMode.ToString(), null, null);
-                object value = obj.GetAttribute(key);
-                var types = info.SupportedTypes?.Distinct().ToArray() ?? Array.Empty<Type>();
-                return (info.AccessMode.ToString(), value?.GetType() ?? (types.Length == 1 ? types[0] : null), value);
-            }
-            Apply(Read, values => obj.SetAttributes(values), guard, Console.WriteLine);
-        }
-
-        internal void Execute(PlcSoftware plc, DeviceItem cpu, Device[] devices, Project project, Action guard)
+        internal void Execute(PlcSoftware plc, DeviceItem cpu, Device[] devices, Project project, Action guard,
+            Action<string> audit = null)
         {
             guard();
             if (!plc.Equals(cpu.GetService<SoftwareContainer>()?.Software))
                 throw new InvalidDataException("硬件命令的 PLC 与 CPU 不符。");
             var owner = Unique(devices.Where(d => Items(d).Any(cpu.Equals)), "PLC.Device");
             var scope = new DeviceScope(owner, cpu, guard);
-            Console.WriteLine($"Hardware={action} Device={Field(owner.Name)} PLC={Field(plc.Name)} " +
+            Action<string> report = Writes && audit != null ? audit : Console.WriteLine;
+            report($"Hardware={action} Device={Field(owner.Name)} PLC={Field(plc.Name)} " +
                 $"CPU={Field(cpu.TypeIdentifier)} Write={Writes}");
             guard();
             switch (action)
@@ -403,11 +618,31 @@ namespace OpennessDesk
                 case "hw-tree":
                     scope.Tree();
                     break;
-                case "hw-show":
-                    Describe(scope.Resolve<IEngineeringObject>(args[0]));
+                case "hw-show": case "hw-export":
+                    scope.Dump(args.FirstOrDefault(), action == "hw-export");
                     break;
-                case "hw-set":
-                    Set(scope.Resolve<IEngineeringObject>(args[0]), guard);
+                case "hw-read":
+                    var resolved = new Dictionary<string, IEngineeringObject>(StringComparer.Ordinal);
+                    for (int i = 0; i < args.Length; i += 2)
+                    {
+                        string path = args[i], key = args[i + 1];
+                        if (!resolved.TryGetValue(path, out var obj)) resolved.Add(path, obj = scope.Resolve<IEngineeringObject>(path));
+                        var info = Unique(obj.GetAttributeInfos().Where(a => a.Name == key), path + " " + Field(key));
+                        object value = Readable(info) && !Sensitive(key) ? obj.GetAttribute(key) : null;
+                        Console.WriteLine(AttributeLine(path, key, info.AccessMode.ToString(), info.SupportedTypes, value)
+                            + (value is StructuredData || value is TableData ? " GroupPath=" + GroupPath(path, key) : ""));
+                    }
+                    break;
+                case "hw-set": case "hw-write":
+                    try
+                    {
+                        ApplyMany<IEngineeringObject>(scope.Resolve<IEngineeringObject>, ReadAttribute,
+                            (obj, values) => obj.SetAttributes(values), guard, report);
+                    }
+                    catch (EngineeringException ex) when (args.Where((s, i) => IsValue(action, i + 1)).Any(Sensitive))
+                    {
+                        throw new InvalidDataException("敏感硬件属性操作失败，已隐藏原生错误详情 " + ex.GetType().Name);
+                    }
                     break;
                 case "hw-slots":
                     foreach (var slot in scope.Resolve<HardwareObject>(args[0]).GetPlugLocations())
@@ -427,16 +662,16 @@ namespace OpennessDesk
                         Console.WriteLine($"Subnet={Field(net.Name)} NetType={net.NetType} TypeIdentifier={Field(net.TypeIdentifier)}");
                     break;
                 case "hw-new-subnet": case "hw-connect": case "hw-disconnect":
-                    Connect(scope.Resolve<Node>(args[0]), project, guard);
+                    Connect(scope.Resolve<Node>(args[0]), project, guard, report);
                     break;
                 case "hw-link": case "hw-unlink":
-                    Link(scope.Resolve<NetworkPort>(args[0]), scope.Resolve<NetworkPort>(args[1]), guard);
+                    Link(scope.Resolve<NetworkPort>(args[0]), scope.Resolve<NetworkPort>(args[1]), guard, report);
                     break;
                 case "hw-gsd-read": case "hw-gsd-write":
-                    Parameters(scope.Resolve<DeviceItem>(args[0]), guard);
+                    Parameters(scope.Resolve<DeviceItem>(args[0]), guard, report);
                     break;
                 case "hw-plug": case "hw-move": case "hw-copy": case "hw-change": case "hw-remove":
-                    Module(scope, owner, guard);
+                    Module(scope, owner, guard, report);
                     break;
                 default: throw new ArgumentException("未知硬件操作。");
             }
@@ -445,7 +680,7 @@ namespace OpennessDesk
                 throw new InvalidDataException("硬件修改后无法核实原 PLC 目标。");
         }
 
-        private void Module(DeviceScope scope, Device owner, Action guard)
+        private void Module(DeviceScope scope, Device owner, Action guard, Action<string> report)
         {
             DeviceItem source = action == "hw-plug" ? null : scope.Resolve<DeviceItem>(args[0]);
             if (source != null && new[] { source }.Concat(Items(source))
@@ -459,7 +694,7 @@ namespace OpennessDesk
                 guard();
                 if (scope.Exists(args[0]))
                     throw new InvalidDataException("删除后模块仍存在 " + name);
-                Console.WriteLine("Removed=" + Field(name));
+                report("Removed=" + Field(name));
                 return;
             }
             if (action == "hw-change")
@@ -469,7 +704,7 @@ namespace OpennessDesk
                 guard();
                 var current = scope.Resolve<DeviceItem>(args[0]);
                 if (current.TypeIdentifier != args[1]) throw new InvalidDataException("模块类型回读不符。");
-                Console.WriteLine("TypeIdentifier=" + Field(current.TypeIdentifier));
+                report("TypeIdentifier=" + Field(current.TypeIdentifier));
                 return;
             }
             var container = scope.Resolve<HardwareObject>(args[action == "hw-plug" ? 0 : 1]);
@@ -485,10 +720,10 @@ namespace OpennessDesk
             var installed = Unique(container.Items.Where(i => i.PositionNumber == slot && i.Equals(result)), args[0]);
             VerifyModule(installed.IsPlugged, Items(owner).Any(installed.Equals), container.Equals(installed.Container),
                 installed.TypeIdentifier, type, installed.Name, action == "hw-plug" ? args[2] : null);
-            Console.WriteLine($"Module={Field(installed.Name)} TypeIdentifier={Field(type)} Position={slot}");
+            report($"Module={Field(installed.Name)} TypeIdentifier={Field(type)} Position={slot}");
         }
 
-        private void Connect(Node node, Project project, Action guard)
+        private void Connect(Node node, Project project, Action guard, Action<string> report)
         {
             Subnet expected = null;
             if (action == "hw-connect") expected = Unique(project.Subnets.Where(n => n.Name == args[1]), args[1]);
@@ -500,10 +735,10 @@ namespace OpennessDesk
             var actual = node.ConnectedSubnet;
             if (action == "hw-disconnect" ? actual != null : actual == null || !actual.Equals(expected) || actual.Name != args[1])
                 throw new InvalidDataException("网络节点与子网连接回读不符。");
-            Console.WriteLine($"Node={Field(node.Name)} Connected={actual != null} Subnet={Field(actual?.Name)}");
+            report($"Node={Field(node.Name)} Connected={actual != null} Subnet={Field(actual?.Name)}");
         }
 
-        private void Link(NetworkPort port, NetworkPort peer, Action guard)
+        private void Link(NetworkPort port, NetworkPort peer, Action guard, Action<string> report)
         {
             bool connect = action == "hw-link";
             guard();
@@ -512,10 +747,10 @@ namespace OpennessDesk
             guard();
             if (port.ConnectedPorts.Any(peer.Equals) != connect || peer.ConnectedPorts.Any(port.Equals) != connect)
                 throw new InvalidDataException("网络端口连接回读不符。");
-            Console.WriteLine($"Port={args[0]} Peer={args[1]} Connected={connect}");
+            report($"Port={args[0]} Peer={args[1]} Connected={connect}");
         }
 
-        private void Parameters(DeviceItem module, Action guard)
+        private void Parameters(DeviceItem module, Action guard, Action<string> report)
         {
             var gsd = module.GetService<GsdDeviceItem>() ??
                 throw new InvalidOperationException("该模块不提供 GsdDeviceItem 参数服务。");
@@ -530,7 +765,9 @@ namespace OpennessDesk
             }
             var actual = gsd.GetPrmData(record, offset, length);
             VerifyRecord(actual, length, bytes);
-            Console.WriteLine($"Record={record} Offset={offset} Length={length} Hex={ValueText(actual)}");
+            string result = $"Record={record} Offset={offset} Length={length}";
+            if (Writes) report(result + " Match=True");
+            Console.WriteLine(result + " Hex=" + ValueText(actual));
         }
     }
 }

@@ -34,4 +34,4 @@ OpennessDesk.exe sim-write --plc Bench Example.Count DInt 7
 
 状态切换和写入只提交一次。若调用超时、核验失败或回读不符，实际操作可能已经发生。先核对仿真器状态和当前值，勿自动重试。日志区分提交前和回读结果。
 
-运行功能依据 `Siemens.Simatic.Simulation.Runtime.Api.x64.dll` 的 `SimulationRuntimeManager`、`IInstance` 和随附 `SimulationRuntimeApi.h`。这些命令仅用于本机 Softbus。V21 的 `OnlineProvider` 连接状态不能证明 CPU 处于 RUN 或 STOP。本版没有通过该接口对 TCP/IP 仿真或物理 CPU 实施独立启停、在线符号读写或诊断缓冲区读取。下载命令中的 `--stop`、`--start` 仍只控制相应的下载回调。
+运行功能依据 `Siemens.Simatic.Simulation.Runtime.Api.x64.dll` 的 `SimulationRuntimeManager`、`IInstance` 和随附 `SimulationRuntimeApi.h`。这些命令仅用于本机 Softbus。V21 的 `OnlineProvider` 连接状态不能证明 CPU 处于 RUN 或 STOP。TCP/IP 仿真或物理 CPU 的独立启停、在线符号读写及诊断缓冲区读取请使用 [PLC Web API](web-api.md)。下载命令中的 `--stop`、`--start` 仍只控制相应的下载回调。

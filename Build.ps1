@@ -2,9 +2,10 @@
 # -RefreshEngine also publishes the tested engine for -Hosted builds without the SDK.
 # Only -Install deploys. It never replaces a different installed executable.
 [CmdletBinding()]
-param([switch] $Install, [switch] $RefreshEngine, [switch] $Hosted, [switch] $UiTests)
+param([switch] $Install, [switch] $RefreshEngine, [switch] $Hosted, [switch] $UiTests, [switch] $LoopbackTests)
 $ErrorActionPreference = 'Stop'
 if ($Hosted -and $RefreshEngine) { throw '-Hosted cannot refresh the engine. Use a local V21 build.' }
+if ($Hosted -and $LoopbackTests) { throw '-LoopbackTests requires the local SDK build.' }
 
 $build = Join-Path $PSScriptRoot 'build'
 $stage = Join-Path $build 'engine'
@@ -17,7 +18,7 @@ $binary = 'OpennessDesk.exe'
 $exe = Join-Path $build $binary
 $tests = Join-Path $stage 'OfflineTests.exe'
 $engineFiles = 'Paths.cs','Policy.cs','PolicyStore.cs','ProjectXml.cs','Field.cs','DownloadChecks.cs','Softbus.cs','PlcPassword.cs','Portal.cs','Imports.cs','ImportRun.cs','RetirePlan.cs','RetireRun.cs','PlcRetireStore.cs','Snapshot.cs','EngineAssembly.cs'
-$engineFiles += 'RetireRelations.cs','RetireTags.cs','Pwm.cs','PwmDiscovery.cs','PwmPortal.cs'
+$engineFiles += 'RetireRelations.cs','RetireTags.cs','WebApi.cs','WebTransport.cs','WebCredential.cs','WebOps.cs'
 $engineFiles += 'RetireProjection.cs','RetireTypes.cs','RetireDeclarationXml.cs'
 $engineFiles += 'Bridge.cs','DirectDelete.cs','HardwareOps.cs','RuntimeOps.cs','ProgramOps.cs','ProgramXml.cs'
 $engineSources = $engineFiles | ForEach-Object { Join-Path $PSScriptRoot $_ }
@@ -107,13 +108,19 @@ $sharedTests += 'RetireFlowTests.cs','RetireProjectionTests.cs','RetireTypeTests
 $sharedTests += 'RetireDeclarationXmlTests.cs','RetireDeclarationFlowTests.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
 $sharedTests += 'BridgeTests.cs','DirectDeleteTests.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
 $sharedTests += 'HardwareOpsTests.cs','RuntimeOpsTests.cs','ProgramOpsTests.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
-if (!$Hosted) { $sharedTests += Join-Path $PSScriptRoot 'RetireDeclarationSdkTests.cs' }
-$sharedTests += 'CleanupTests.cs','PwmTests.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
+if (!$Hosted) { $sharedTests += 'RetireDeclarationSdkTests.cs','WebTlsTests.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ } }
+$sharedTests += 'CleanupTests.cs','WebApiTests.cs','WebCredentialTests.cs','WebOpsTests.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
 & $csc @flags /main:OpennessDesk.Tests "/out:$tests" @testRefs @appSources $testFile @sharedTests
 if ($LASTEXITCODE -ne 0) { throw 'Test build failed' }
 $fixtures = Join-Path $build ('tests-' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($fixtures)
-& $tests $fixtures
+$priorLoopback = $env:OPENNESSDESK_TEST_LOOPBACK
+try {
+    $env:OPENNESSDESK_TEST_LOOPBACK = if ($LoopbackTests) { '1' } else { '0' }
+    & $tests $fixtures
+} finally {
+    $env:OPENNESSDESK_TEST_LOOPBACK = $priorLoopback
+}
 if ($LASTEXITCODE -ne 0) { throw 'Offline tests failed' }
 
 if ($UiTests) {

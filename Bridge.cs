@@ -175,7 +175,7 @@ namespace OpennessDesk
                     default:
                         void Execute()
                         {
-                            if (plan.Hardware != null) plan.Hardware.Execute(sw, cpu, devices, project, Guard);
+                            if (plan.Hardware != null) plan.Hardware.Execute(sw, cpu, devices, project, Guard, Report);
                             else if (plan.ProgramEdit != null) plan.ProgramEdit.Execute(sw, Guard, Report);
                             else throw new UnauthorizedAccessException("直接命令无效。");
                         }

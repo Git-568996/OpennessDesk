@@ -106,7 +106,7 @@ namespace OpennessDesk
                         };
                     }
                     hint.Text = project.Items.Length == 0 ? "请先在“项目设置”中读取工程 PLC。" :
-                        "点击“指定地址”选择绑定方式和目标。逐台核对后，点击“保存设置”。";
+                        "点击“指定地址”选择目标，按需设置下载密码或 Web API 凭据。核对后点击“保存设置”。";
                     table.ResumeLayout();
                 };
             }
@@ -154,6 +154,12 @@ namespace OpennessDesk
             private readonly Button accept = Button("确定", Accent);
             private readonly TextBox password = new TextBox { AccessibleName = "PLC 访问密码",
                 UseSystemPasswordChar = true, MaxLength = 256, AllowDrop = false };
+            private readonly TextBox webUser = new TextBox { AccessibleName = "Web API 用户名", AllowDrop = false };
+            private readonly TextBox webPassword = new TextBox { AccessibleName = "Web API 密码",
+                UseSystemPasswordChar = true, AllowDrop = false };
+            private readonly TextBox webPin = new TextBox { AccessibleName = "服务器证书 SHA-256 指纹", AllowDrop = false };
+            private bool removingWeb;
+            private bool WebInput => webUser.TextLength > 0 || webPassword.TextLength > 0 || webPin.TextLength > 0;
             private bool busy, updating, removing;
             private NetworkCard Card => cards.SelectedItem as NetworkCard;
             private bool MissingCard => Card != null && cache.Refreshed &&
@@ -256,9 +262,64 @@ namespace OpennessDesk
                 }
                 forget.Click += (s, e) => ForgetPassword();
                 PasswordState();
+                var web = Group(page);
+                var webNote = Note("", Ink, true);
+                var clearWeb = Button("清除 Web 凭据");
+                Row(web, webNote, clearWeb);
+                Row(web, Note("仅连接绑定 IP 的 HTTPS 443 端口。请使用独立的 Web API 账户，三项留空保留同一目标的凭据。", Muted));
+                var login = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, RowCount = 2 };
+                login.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+                login.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+                login.Controls.Add(Note(webUser.AccessibleName, Ink), 0, 0);
+                login.Controls.Add(Note(webPassword.AccessibleName, Ink), 1, 0);
+                var userFrame = Inset(webUser);
+                userFrame.Margin = new Padding(0, 0, 12, 0);
+                login.Controls.Add(userFrame, 0, 1);
+                login.Controls.Add(Inset(webPassword), 1, 1);
+                Row(web, login);
+                var load = Button("导入 .cer");
+                Row(web, Note(webPin.AccessibleName, Ink), load);
+                Row(web, Inset(webPin));
+                Row(web, Note("请核对 64 位十六进制指纹，或从已核实的本地公开证书计算。更换目标后须重新填写。", Muted));
+                void WebState()
+                {
+                    webNote.Text = "PLC Web API（可选）    " + (WebInput ? "三项须一起更新" : removingWeb ?
+                        "保存后清除" : plc.WebBlob.Length > 0 ? "已加密保存" : "未设置");
+                    clearWeb.Enabled = WebInput || (plc.WebBlob.Length > 0 && !removingWeb);
+                }
+                void ClearWeb()
+                {
+                    removingWeb = plc.WebBlob.Length > 0;
+                    foreach (var box in new[] { webUser, webPassword, webPin })
+                    {
+                        box.Clear();
+                        box.ClearUndo();
+                    }
+                    WebState();
+                }
+                foreach (var input in new[] { webUser, webPassword, webPin })
+                    input.TextChanged += (s, e) => WebState();
+                clearWeb.Click += (s, e) => ClearWeb();
+                WebState();
                 var error = Note("", Warning);
                 error.MaximumSize = new Size(650, 0);
-                Row(credentials, error);
+                Row(page, error);
+                load.Click += (s, e) => {
+                    using (var file = new OpenFileDialog {
+                        Title = "选择已核实的 PLC 服务器公开证书", Filter = "X.509 公开证书 (*.cer)|*.cer",
+                        CheckFileExists = true, RestoreDirectory = true, Multiselect = false, DereferenceLinks = false
+                    })
+                    {
+                        if (file.ShowDialog(parent) != DialogResult.OK) return;
+                        webPin.Clear();
+                        try
+                        {
+                            webPin.Text = WebCredential.FromCertificate(file.FileName);
+                            error.Text = "";
+                        }
+                        catch (Exception ex) { error.Text = ex.Message; scroll.ScrollControlIntoView(error); }
+                    }
+                };
                 accept.Click += (s, e) => {
                     try
                     {
@@ -268,10 +329,11 @@ namespace OpennessDesk
                     catch (Exception ex) { error.Text = ex.Message; scroll.ScrollControlIntoView(error); }
                 };
                 Station filled = null;
-                ip.TextChanged += (s, e) => { filled = null; error.Text = ""; };
-                mac.TextChanged += (s, e) => { filled = null; error.Text = ""; };
+                ip.TextChanged += (s, e) => { filled = null; ClearWeb(); error.Text = ""; };
+                mac.TextChanged += (s, e) => { filled = null; ClearWeb(); error.Text = ""; };
                 cards.SelectedIndexChanged += (s, e) => {
                     if (updating) return;
+                    ClearWeb();
                     Clear(true);
                     error.Text = "";
                     if (filled == null) return;
@@ -315,12 +377,13 @@ namespace OpennessDesk
                     if (!initial)
                     {
                         ForgetPassword();
+                        ClearWeb();
                         ip.Clear();
                         mac.Clear();
                         error.Text = "";
                     }
                     caption.Text = IsSoftbus ? "绑定方式    ·    本机 PLCSIM Advanced" : "绑定方式    ·    PN/IE 网卡";
-                    network.Visible = manual.Visible = !IsSoftbus;
+                    web.Visible = network.Visible = manual.Visible = !IsSoftbus;
                     simulation.Visible = IsSoftbus;
                     cleared = false;
                     LoadCards(initial ? plc.Adapter : "", plc.Number);
@@ -367,9 +430,13 @@ namespace OpennessDesk
                     return target;
                 }
                 var draft = Target(next);
-                if (!removing && PlcPassword.SameTarget(Target(plc), draft)) next.PasswordBlob = plc.PasswordBlob;
+                bool same = PlcPassword.SameTarget(Target(plc), draft);
+                if (!removing && same) next.PasswordBlob = plc.PasswordBlob;
+                if (!removingWeb && same) next.WebBlob = plc.WebBlob;
                 draft.Validate();
                 if (password.TextLength > 0) next.PasswordBlob = PlcPassword.Seal(draft, password.Text);
+                if (WebInput)
+                    next.WebBlob = WebCredential.Seal(draft, webUser.Text, webPassword.Text, webPin.Text);
                 plc.Kind = next.Kind;
                 plc.InstanceName = next.InstanceName;
                 plc.SimInterface = next.SimInterface;
@@ -378,6 +445,7 @@ namespace OpennessDesk
                 plc.IP = next.IP;
                 plc.Mac = next.Mac;
                 plc.PasswordBlob = next.PasswordBlob;
+                plc.WebBlob = next.WebBlob;
             }
 
             private string Conflict(string address, string hardware)

@@ -192,7 +192,8 @@ namespace OpennessDesk
                 Rule(permissions);
                 Row(permissions, Note(editScope, Warning));
                 Row(permissions, Note("离线编译不含下载。仿真和实机的编译下载包括网络访问及下载时启停。", Muted));
-                Row(permissions, Note("仿真编译下载还允许读写仿真变量、启停虚拟 CPU 和上下电。", Muted));
+                Row(permissions, Note("仿真和实机编译下载还允许独立 RUN/STOP、运行值读写和诊断，不含强制。", Warning));
+                Row(permissions, Note("仅 Web API 命令需独立凭据。Softbus 使用本机接口，还允许上下电。", Muted));
                 Row(permissions, Note("随修改保存沿用操作权限。单独保存整个工程需离线硬件组态和代码修改两项。", Muted));
                 var limits = Group(grants);
                 Row(limits, Note("仿真和实机直接授权期限", Ink, true), expiry);
@@ -373,14 +374,14 @@ namespace OpennessDesk
                         {
                             var before = !bindingChanged || string.IsNullOrWhiteSpace(policy.Project) ? "" : "\r\n\r\n原设置\r\n" + Binding(policy);
                             var details = scope + "\r\n" + Binding(draft) +
-                                "\r\n绑定方式或目标改变时将清除对应的旧密码。\r\n\r\n" +
+                                "\r\n绑定方式或目标改变时将清除对应的旧密码和 Web 凭据。\r\n\r\n" +
                                 string.Join("\r\n", Policy.Actions.Select(op => op.Title + "    " + choices[op.Key].SelectedItem)) +
                                 "\r\n\r\n" + editScope + "\r\n单独保存覆盖整个工程，包括其他 PLC 和已有的未保存修改。";
                             if (newFieldGrant)
                                 details += "\r\n\r\n仿真和实机直接授权有效期    " + Deadline(draft.Until) +
                                     "\r\n当前 Windows 用户下的其他程序也能调用这些操作。\r\n" +
                                     string.Join("\r\n", direct.Select(op => "• " + op.Title + "    " + op.Detail)) +
-                                    "\r\n仿真权限不适用于实机。实机下载及启停可能影响设备动作。";
+                                    "\r\n仿真权限不适用于实机。实机下载、启停和写值可能影响设备动作。";
                             if (policy.FieldReview)
                                 details = "升级后九项权限均已重置。请核对每台 PLC 的绑定及本次选择。\r\n\r\n" + details;
                             details += "\r\n\r\n如需调整授权，请取消并检查“操作权限”。" + before;
@@ -430,14 +431,16 @@ namespace OpennessDesk
             x.Adapter == y.Adapter && x.Number == y.Number && x.IP == y.IP && x.Mac == y.Mac;
 
         internal static bool SamePlcs(PlcInfo[] a, PlcInfo[] b) =>
-            a.Length == b.Length && a.Zip(b, (x, y) => SameTarget(x, y) && x.PasswordBlob == y.PasswordBlob).All(equal => equal);
+            a.Length == b.Length && a.Zip(b, (x, y) => SameTarget(x, y) &&
+                x.PasswordBlob == y.PasswordBlob && x.WebBlob == y.WebBlob).All(equal => equal);
 
         private static string Binding(Policy p) =>
             $"工程    {p.Project}\r\n默认 PLC    {p.PlcName}\r\n" +
             "源目录    " + (string.IsNullOrEmpty(p.SourceRoot) ? "未设置" : p.SourceRoot) + "\r\n" +
             $"共享权限的 PLC（{p.Plcs.Length} 台）\r\n" +
             string.Join("\r\n", p.Plcs.Select(plc => $"{plc.Name}    {plc.CpuType}    {plc.Target}" +
-                (plc.PasswordBlob.Length > 0 ? "    已设密码" : "")));
+                (plc.PasswordBlob.Length > 0 ? "    已设密码" : "") +
+                (plc.WebBlob.Length > 0 ? "    已设 Web 凭据" : "")));
 
         private static TableLayoutPanel Strip()
         {
@@ -904,7 +907,7 @@ namespace OpennessDesk
             {
                 var warning = Notice(trialDownload
                     ? "仅下载到本机 Softbus，可能改变虚拟 CPU 的数据和运行状态"
-                    : simulation ? "仅下载到仿真 PLC，可能改变虚拟 CPU 的数据和运行状态"
+                    : simulation ? "仅限仿真 PLC，可能改变虚拟 CPU 的数据和运行状态"
                     : "现场操作可能影响真实设备");
                 warning.Font = Strong;
                 warning.Dock = DockStyle.Top;
