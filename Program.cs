@@ -366,10 +366,12 @@ namespace OpennessDesk
                     Console.WriteLine("分两次事务导入，中间仅编译类型组，不保存。apply 此模式每次确认，后段失败可能留有已提交的类型修改。");
                     Console.WriteLine("inspect / trial --plc <名称> [--compile-types] [--review-retire 候选.tsv | --retire 受审.tsv] [输入...]");
                     Console.WriteLine("inspect 只检查文件。trial --review-retire 仅预审，核对副本后输出 RetireReview.tsv。");
-                    Console.WriteLine("候选表头 " + RetirePlan.Selection + "   支持 OB、InstanceDB、FB、FC，调用者在前。");
-                    Console.WriteLine("受审表头 " + RetirePlan.Header + "   ReferencedBy 填 - 或前序引用方，如 OB#30,InstanceDB#12。");
+                    Console.WriteLine("候选表头 " + RetirePlan.Selection + "   支持 OB、InstanceDB、GlobalDB、FB、FC、UDT，引用方在前。");
+                    Console.WriteLine("GlobalDB 按实际块号填写，与 InstanceDB 共用编号。UDT 的 Number 填 -，外层类型先于内层类型。");
+                    Console.WriteLine("受审表头 " + RetirePlan.Header + "   ReferencedBy 为 - 或前序引用方，如 GlobalDB#12,UDT#Frame。");
                     Console.WriteLine("扩展候选表头 " + RetirePlan.ExtendedSelection + "   可混合 Tag，填变量表相对路径，块的附加列填 -。");
                     Console.WriteLine("扩展受审表头 " + RetirePlan.ExtendedHeader);
+                    Console.WriteLine("若确认局部成员投影，四列候选也会生成扩展受审表。OwnerReadsSHA256 绑定局部读写证据，请原样保留。");
                     Console.WriteLine("清单用源目录内相对路径和 UTF-8。trial / trial-download --retire 仅删除副本对象，拒绝清单外引用、apply 和常规下载。");
                     Console.WriteLine("cleanup --plc <名称> --retire <受审.tsv>  需要 code-edit、copy-edit、trial、archive、compile。副本验证后清理并保存离线原工程，不接受导入或下载。");
                     Console.WriteLine("pwm-status --plc <名称>  导出能力与证据。pwm-preview / pwm-verify / pwm-apply --plc <名称> <相对.tsv>");

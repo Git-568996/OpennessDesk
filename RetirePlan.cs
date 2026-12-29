@@ -10,7 +10,7 @@ using System.Text.RegularExpressions;
 namespace OpennessDesk
 {
     // Both selection formats are non-executable. Keep the original block format
-    // and require a separate evidence column for jointly retired owner reads.
+    // and bind proven local instance projections to a separate evidence column.
     internal sealed class RetirePlan
     {
         internal const int MaxBytes = 1024 * 1024;
@@ -32,21 +32,23 @@ namespace OpennessDesk
                     DataType = fields[5];
                     Address = fields[6];
                 }
-                Key = Kind + "#" + (Address ?? fields[2]);
-                Slot = Kind == "Tag" ? Key : NumberSlot(Kind, fields[2]);
+                Key = Kind == "UDT" ? TypeKey(Name) : Kind + "#" + (Address ?? fields[2]);
+                Slot = Kind == "Tag" || Kind == "UDT" ? Key : NumberSlot(Kind, fields[2]);
                 int count = extended ? 7 : 4;
                 prefix = string.Join("\t", fields.Take(count));
                 Identity = fields.ElementAtOrDefault(count);
                 Callers = fields.ElementAtOrDefault(count + 1);
                 OwnerReads = fields.ElementAtOrDefault(count + 2);
             }
-            internal string Line(string identity, string callers, string ownerReads) =>
-                prefix + "\t" + identity + "\t" + callers + (ownerReads == null ? "" : "\t" + ownerReads);
+            internal string Line(string identity, string callers, string ownerReads, bool promote = false) =>
+                prefix + (promote ? "\t-\t-\t-" : "") + "\t" + identity + "\t" + callers +
+                (ownerReads == null ? "" : "\t" + ownerReads);
         }
 
         internal readonly string Plc, Path, Hash;
         internal readonly bool Review, Extended, Cleanup;
         internal bool HasTags => Rows.Any(r => r.Kind == "Tag");
+        internal bool HasTypes => Rows.Any(r => r.Kind == "UDT");
         private readonly byte[] manifest;
         internal readonly IReadOnlyList<Row> Rows;
         private RetirePlan(Request request, byte[] raw, List<Row> rows, bool extended)
@@ -87,7 +89,8 @@ namespace OpennessDesk
         internal string Summary =>
             (Review ? "--review-retire  仅在副本预审，不删除、不下载。" : Cleanup ?
                 "清理原工程并保存。先归档并在副本实删、编译、保存和重开验证。随后在离线原工程删除以下对象。禁止下载。提交后失败不会自动还原。" :
-                "--retire  仅在新还原的副本按以下顺序删除。OB 对应事件处理和实例数据将被移除。原工程不写回。") +
+                "--retire  仅在新还原的副本按以下顺序删除。原工程不写回。") +
+            (Review ? "" : "\r\n删除会移除清单中 OB 的事件处理、DB 数据和类型定义。请核对使用方及工具无法检测的外部访问。") +
             $"\r\nPLC={Plc}  {Path}  共 {Rows.Count} 项  SHA-256 {Hash}\r\n" +
             string.Join("\r\n", Rows.Select((r, i) => $"{i + 1}. {r.Key}  {r.Name}" +
                 (r.Kind == "Tag" ? $"  Table={r.Table} DataType={r.DataType} Address={r.Address}" : "") +
@@ -102,6 +105,10 @@ namespace OpennessDesk
         // Global, array and instance DBs share the DB number space.
         internal static string NumberSlot(string kind, string number) =>
             (kind.EndsWith("DB", StringComparison.Ordinal) ? "DB" : kind) + "#" + number;
+
+        // A PLC type has no block number. Escape delimiters in ReferencedBy,
+        // including '%' itself. Accept only the canonical key of a prior row.
+        internal static string TypeKey(string name) => "UDT#" + Uri.EscapeDataString(name);
 
         private static bool Valid(string name) =>
             !string.IsNullOrWhiteSpace(name) && name == name.Trim() && !name.Any(ImportSyntax.UnsafeChar) &&
@@ -123,6 +130,7 @@ namespace OpennessDesk
                     " 或 " + (review ? ExtendedSelection : ExtendedHeader));
             var rows = new List<Row>();
             var names = new HashSet<string>(imports, StringComparer.OrdinalIgnoreCase);
+            var slots = new HashSet<string>(StringComparer.Ordinal);
             var order = new Dictionary<string, int>(StringComparer.Ordinal);
             for (int i = 1; i < lines.Length; i++)
             {
@@ -131,6 +139,8 @@ namespace OpennessDesk
                 if (fields.Length != (extended ? (review ? 7 : 10) : (review ? 4 : 6)) ||
                     !Valid(fields[0]) || fields[0] != request.PlcName)
                     throw Error("列数或 PLC 不符。");
+                if (!Valid(fields[3]) || (fields[1] == "UDT" && (fields[3] == "-" || fields[3].Length > 1024)))
+                    throw Error("对象名无效。");
                 var row = new Row(fields, extended);
                 if (row.Kind == "Tag" && extended)
                 {
@@ -140,13 +150,19 @@ namespace OpennessDesk
                     try { RetireTagRules.ValidateAddress(row.DataType, row.Address); }
                     catch (InvalidDataException e) { throw Error(e.Message); }
                 }
-                else if ((row.Kind != "OB" && row.Kind != "InstanceDB" && row.Kind != "FB" && row.Kind != "FC") ||
-                    (extended && fields.Skip(4).Take(3).Any(v => v != "-")) ||
+                else if (extended && fields.Skip(4).Take(3).Any(v => v != "-"))
+                    throw Error("块和 UDT 的 Table、DataType、Address 均填 -。");
+                else if (row.Kind == "UDT")
+                {
+                    if (fields[2] != "-") throw Error("UDT 没有块号，Number 填 -。");
+                }
+                else if ((row.Kind != "OB" && row.Kind != "InstanceDB" && row.Kind != "GlobalDB" &&
+                    row.Kind != "FB" && row.Kind != "FC") ||
                     !int.TryParse(fields[2], NumberStyles.None, CultureInfo.InvariantCulture, out int number) ||
                     number <= 0 || fields[2] != number.ToString(CultureInfo.InvariantCulture))
-                    throw Error("仅支持正整数编号的 OB、InstanceDB、FB、FC 或扩展格式的 Tag。块的标签列填 -。");
-                if (!Valid(row.Name) || !names.Add(row.Name) || order.ContainsKey(row.Key))
-                    throw Error("块名无效、名号重复或与导入冲突。");
+                    throw Error("仅支持正整数编号的 OB、InstanceDB、GlobalDB、FB、FC，无编号 UDT 或扩展格式的 Tag。");
+                if (!names.Add(row.Name) || !slots.Add(row.Slot))
+                    throw Error("对象名称或编号重复，或与导入冲突。");
                 if (!review)
                 {
                     if (!Regex.IsMatch(row.Identity, @"\A[A-F0-9]{64}\z"))

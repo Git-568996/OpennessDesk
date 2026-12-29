@@ -19,8 +19,10 @@ namespace OpennessDesk
             Kind = kind;
             DataType = dataType;
             Address = address;
-            Key = kind + "#" + (kind == "Tag" ? address : number.ToString(CultureInfo.InvariantCulture));
-            Slot = kind == "Tag" ? Key : RetirePlan.NumberSlot(kind, number.ToString(CultureInfo.InvariantCulture));
+            Key = kind == "UDT" ? RetirePlan.TypeKey(name) :
+                kind + "#" + (kind == "Tag" ? address : number.ToString(CultureInfo.InvariantCulture));
+            Slot = kind == "Tag" || kind == "UDT" ? Key :
+                RetirePlan.NumberSlot(kind, number.ToString(CultureInfo.InvariantCulture));
             Group = group;
             InstanceOf = instanceOf;
             Identity = identity;
@@ -44,7 +46,7 @@ namespace OpennessDesk
             if (parts.Length == 0 || parts.Any(p => string.IsNullOrWhiteSpace(p.Id) || string.IsNullOrWhiteSpace(p.Value)) ||
                 parts.Select(p => p.Id).Distinct().Count() != parts.Length ||
                 ((kind == "OB" || kind == "FB" || kind == "FC") && !parts.Any(p => p.Id == "Code" || p.Id == "ProgramCode")) ||
-                (kind == "InstanceDB" && !parts.Any(p => p.Id == "Interface")))
+                ((kind == "InstanceDB" || kind == "GlobalDB" || kind == "UDT") && !parts.Any(p => p.Id == "Interface")))
                 throw new InvalidDataException("无法取得完整的块指纹 " + name);
             using (var stream = new MemoryStream())
             using (var writer = new BinaryWriter(stream, new UTF8Encoding(false, true)))
@@ -64,22 +66,22 @@ namespace OpennessDesk
     {
         internal enum Relation { Uses, UsedBy, InstanceType, TypeInstance }
         internal readonly string From, To, Evidence;
-        internal readonly bool Reoriented, OwnerRead;
+        internal readonly bool Reoriented, LocalProjection;
 
-        internal RetireEdge(string from, string to, string evidence, bool reoriented = false, bool ownerRead = false)
+        internal RetireEdge(string from, string to, string evidence, bool reoriented = false, bool localProjection = false)
         {
             From = from;
             To = to;
             Evidence = evidence;
             Reoriented = reoriented;
-            OwnerRead = ownerRead;
+            LocalProjection = localProjection;
         }
 
-        internal static RetireEdge Instance(RetireBlock db, RetireBlock fb)
+        internal static RetireEdge Instance(RetireBlock db, RetireBlock owner)
         {
-            if (!db.IsInstanceOf(fb))
-                throw new InvalidDataException($"无法核实实例归属 {db.Key} {db.Name} InstanceOfName={db.InstanceOf} {fb.Key} {fb.Name}");
-            return new RetireEdge(db.Name, fb.Name, $"Inventory={db.Key} InstanceOfName={db.InstanceOf} Owner={fb.Key}");
+            if (!db.IsInstanceOf(owner) && !(db.Kind == "InstanceDB" && owner.Kind == "UDT" && db.InstanceOf == owner.Name))
+                throw new InvalidDataException($"无法核实实例归属 {db.Key} {db.Name} InstanceOfName={db.InstanceOf} {owner.Key} {owner.Name}");
+            return new RetireEdge(db.Name, owner.Name, $"Inventory={db.Key} InstanceOfName={db.InstanceOf} Owner={owner.Key}");
         }
 
         // Only a whole-block type declaration can stand for the DB's ownership.
@@ -187,9 +189,12 @@ namespace OpennessDesk
             }
         }
 
-        private bool JointRead(RetireEdge edge, RetireBlock db, RetireBlock fb)
+        private bool JointProjection(RetireEdge edge, RetireBlock db, RetireBlock fb)
         {
-            return plan.Extended && edge.OwnerRead && !edge.Reoriented && !string.IsNullOrWhiteSpace(edge.Evidence) &&
+            // A four-column selection can be promoted during review. A signed-off
+            // six-column list can never absorb a new projection without evidence.
+            return (plan.Extended || plan.Review) && edge.LocalProjection && !edge.Reoriented &&
+                !string.IsNullOrWhiteSpace(edge.Evidence) &&
                 db.IsInstanceOf(fb) && db.Name == edge.To && fb.Name == edge.From &&
                 plan.Rows.Any(r => r.Name == db.Name && r.Key == db.Key) &&
                 plan.Rows.Any(r => r.Name == fb.Name && r.Key == fb.Key);
@@ -227,10 +232,10 @@ namespace OpennessDesk
             {
                 if (idle.Contains(edge.From) || idle.Contains(edge.To))
                     throw new InvalidDataException($"标签仍有引用 {edge.From} → {edge.To} {edge.Evidence}");
-                if (edge.OwnerRead && names.TryGetValue(edge.To, out var db) && names.TryGetValue(edge.From, out var fb)
-                    && JointRead(edge, db, fb))
+                if (edge.LocalProjection && names.TryGetValue(edge.To, out var db) && names.TryGetValue(edge.From, out var fb)
+                    && JointProjection(edge, db, fb))
                 {
-                    audit($"stage={stage} JointOwnerRead={edge.From}→{edge.To} {edge.Evidence}");
+                    audit($"stage={stage} LocalProjection={edge.From}→{edge.To} {edge.Evidence}");
                     reads[edge.To].Add(edge.Evidence);
                     return;
                 }
@@ -246,21 +251,27 @@ namespace OpennessDesk
                     (row.Kind == "Tag" && (block.Group != row.Table || block.DataType != row.DataType || block.Address != row.Address)) ||
                     string.IsNullOrEmpty(block.Identity) || (!plan.Review && row.Identity != block.Identity))
                     throw new InvalidDataException("退役对象不存在或类型、编号、名称、表、地址或身份摘要不符 " + row.Key + " " + row.Name);
+                if (row.Kind == "UDT") RetireTypeRules.RequireNoTagUse(row.Name, blocks);
                 foreach (var edge in store.References(row.Name)) Add(edge);
             }
             // An instance DB is a dependent even if no code calls it.
             var retainedOwners = new HashSet<string>(StringComparer.Ordinal);
             foreach (var block in blocks.Where(b => b.InstanceOf != null))
-                if (names.TryGetValue(block.InstanceOf, out var fb) && fb.Kind == "FB" &&
-                    (callers.ContainsKey(fb.Name) || callers.ContainsKey(block.Name)))
+                if (names.TryGetValue(block.InstanceOf, out var owner) && (owner.Kind == "FB" || owner.Kind == "UDT") &&
+                    (callers.ContainsKey(owner.Name) || callers.ContainsKey(block.Name)))
                 {
-                    Add(RetireEdge.Instance(block, fb));
-                    if (!callers.ContainsKey(fb.Name)) retainedOwners.Add(fb.Name);
+                    Add(RetireEdge.Instance(block, owner));
+                    if (owner.Kind == "FB" && !callers.ContainsKey(owner.Name)) retainedOwners.Add(owner.Name);
                 }
             foreach (var owner in retainedOwners)
                 foreach (var edge in store.References(owner)) Add(edge);
 
-            var lines = new List<string> { plan.Extended ? RetirePlan.ExtendedHeader : RetirePlan.Header };
+            bool promote = plan.Review && !plan.Extended && reads.Values.Any(list => list.Count != 0);
+            if (promote) audit($"stage={stage} ReviewFormat=Extended Reason=LocalProjection");
+            // Report all known offending pairs together. Never infer absence of
+            // an edge when acquisition failed or a location was unresolvable.
+            int conflicts = 0;
+            string firstConflict = null;
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var row in plan.Rows)
             {
@@ -282,24 +293,31 @@ namespace OpennessDesk
                     }
                     string detail = $"{reason} {name} → {row.Name} {edge.Evidence}{reverse}";
                     audit($"stage={stage} Check=Rejected {detail}");
-                    throw new InvalidDataException(detail);
+                    if (conflicts++ == 0) firstConflict = detail;
                 }
+                seen.Add(row.Name);
+            }
+            if (conflicts != 0)
+                throw new InvalidDataException(firstConflict + (conflicts == 1 ? "" : $"。共 {conflicts} 组冲突，详见 Check=Rejected。"));
+            var lines = new List<string> { plan.Extended || promote ? RetirePlan.ExtendedHeader : RetirePlan.Header };
+            foreach (var row in plan.Rows)
+            {
+                var incoming = callers[row.Name];
                 string expected = incoming.Count == 0 ? "-" :
                     string.Join(",", plan.Rows.Where(r => incoming.ContainsKey(r.Name)).Select(r => r.Key));
                 if (!plan.Review && row.Callers != expected)
                     throw new InvalidDataException($"退役引用关系不符 {row.Name}  实际 ReferencedBy={expected}");
-                seen.Add(row.Name);
-                string ownerReads = plan.Extended ? OwnerDigest(reads[row.Name]) : null;
+                string ownerReads = plan.Extended || promote ? OwnerDigest(reads[row.Name]) : null;
                 if (!plan.Review && row.OwnerReads != ownerReads)
-                    throw new InvalidDataException("实例成员引用位置或归属变化 " + row.Name);
-                string line = row.Line(names[row.Name].Identity, expected, ownerReads);
+                    throw new InvalidDataException("实例成员投影位置、方向或归属变化 " + row.Name);
+                string line = row.Line(names[row.Name].Identity, expected, ownerReads, promote);
                 lines.Add(line);
                 audit($"stage={stage} {line}");
             }
             string result = string.Join("\r\n", lines) + "\r\n";
             if (afterImport)
             {
-                if (result != reviewed) throw new InvalidDataException("增量导入后退役块身份或引用关系发生变化。");
+                if (result != reviewed) throw new InvalidDataException("两次预检的退役对象身份或引用关系发生变化。");
                 foreach (var block in blocks) remaining.Add(block.Name, block);
                 prepared = true;
             }
@@ -327,13 +345,14 @@ namespace OpennessDesk
                 var reads = new List<string>();
                 foreach (var edge in edges.Where(e => row.Kind == "Tag" || e.To == row.Name))
                 {
-                    if (!remaining.TryGetValue(edge.From, out var fb) || !JointRead(edge, block, fb))
+                    if (!remaining.TryGetValue(edge.From, out var fb) || !JointProjection(edge, block, fb))
                         throw new InvalidDataException($"删除前仍有引用 {edge.From} → {row.Name} {edge.Evidence}");
                     reads.Add(edge.Evidence);
                 }
                 if (plan.Extended && OwnerDigest(reads) != row.OwnerReads)
-                    throw new InvalidDataException("删除前实例成员读取关系已变化 " + row.Name);
-                if (block.Kind == "FB" && remaining.Values.Any(b =>
+                    throw new InvalidDataException("删除前实例成员投影已变化 " + row.Name);
+                if (row.Kind == "UDT") RetireTypeRules.RequireNoTagUse(row.Name, remaining.Values);
+                if ((block.Kind == "FB" || block.Kind == "UDT") && remaining.Values.Any(b =>
                     string.Equals(b.InstanceOf, row.Name, StringComparison.OrdinalIgnoreCase)))
                     throw new InvalidDataException("删除前仍有实例指向 " + row.Name);
                 audit($"stage=DeletePending {row.Key} {row.Name} IdentitySHA256={row.Identity} ReferencedBy={row.Callers}");

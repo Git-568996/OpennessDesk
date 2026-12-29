@@ -13,6 +13,9 @@ namespace OpennessDesk
         private static void CheckRetirement(string directory)
         {
             CheckCleanup(directory);
+            CheckRetireTypes();
+            CheckRetireFlow(directory);
+            CheckRetireProjection();
             CheckPwm(directory);
             var root = Paths.NewFolder(directory, "retire-plan");
             var lists = Paths.NewFolder(root.FullName, "lists");
@@ -88,7 +91,7 @@ namespace OpennessDesk
                 candidates.Replace(ob, ob + "\t"), candidates.Replace(db, ""), candidates.Replace(fb, "Lab\tFB\t12"),
                 candidates.Replace(db, db.Replace("Lab", "lab")), candidates.Replace(fb, fb.Replace("Lab", "Other")),
                 candidates + "\n" + ob, candidates + "\nLab\tFB\t13\toldcycle", candidates + "\nLab\tOB\t30\tOther",
-                candidates.Replace("InstanceDB", "GlobalDB"), candidates.Replace("InstanceDB", "DB"),
+                candidates.Replace("InstanceDB", "ArrayDB"), candidates.Replace("InstanceDB", "DB"),
                 candidates.Replace("FB", "SFB"), candidates.Replace("OB", "ob"), candidates.Replace("OB", "*")
             })
             {

@@ -295,7 +295,7 @@ namespace OpennessDesk
                     check();
                     trialCopy.RequirePath(owner.project.Path);
                     owner.Offline();
-                });
+                }, folder);
             }
             using (var tia = new TiaPortal(TiaPortalMode.WithoutUserInterface))
             {
@@ -405,7 +405,7 @@ namespace OpennessDesk
             Ready();
             plan.SaveEvidence(folder);
             var original = RetireRun.ForCleanup(plan, req, sw.Name, Audit);
-            var store = new PlcRetireStore(policy.Project, cpu.TypeIdentifier, sw, plan, Guard);
+            var store = new PlcRetireStore(policy.Project, cpu.TypeIdentifier, sw, plan, Guard, folder);
             var run = new ImportRun(false, () => project.IsModified, Audit);
             FileInfo before = null;
             try

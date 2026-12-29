@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using Siemens.Engineering;
 using Siemens.Engineering.CrossReference;
 using Siemens.Engineering.SW;
 using Siemens.Engineering.SW.Blocks;
@@ -20,27 +21,37 @@ namespace OpennessDesk
         private readonly RetirePlan plan;
         private readonly Action guard;
         private readonly RetireTags tags;
+        private readonly RetireTypes typeStore;
+        private readonly DirectoryInfo scratch;
+        private readonly Dictionary<string, (string Db, string OwnerName, string Owner, RetireProjection Proof)> projections =
+            new Dictionary<string, (string, string, string, RetireProjection)>(StringComparer.Ordinal);
+        private bool canExport;
         private readonly Dictionary<string, PlcBlock> blocks = new Dictionary<string, PlcBlock>(StringComparer.Ordinal);
         private readonly Dictionary<string, RetireBlock> inventory = new Dictionary<string, RetireBlock>(StringComparer.Ordinal);
-        private readonly Dictionary<string, RetireBlock> extended = new Dictionary<string, RetireBlock>(StringComparer.Ordinal);
+        private readonly Dictionary<string, RetireBlock> selectedBlocks = new Dictionary<string, RetireBlock>(StringComparer.Ordinal);
         private readonly Dictionary<string, RetireBlock[]> declarations = new Dictionary<string, RetireBlock[]>(StringComparer.Ordinal);
         private ILookup<string, PlcType> types;
         private ILookup<string, PlcType> Types => types ??
             (types = Portal.Types(software.TypeGroup).ToLookup(t => t.Name, StringComparer.Ordinal));
         public string Plc => software.Name;
 
-        internal PlcRetireStore(string original, string cpu, PlcSoftware software, RetirePlan plan, Action guard)
+        internal PlcRetireStore(string original, string cpu, PlcSoftware software, RetirePlan plan, Action guard,
+            DirectoryInfo scratch)
         {
             this.original = original;
             this.cpu = cpu;
             this.software = software;
             this.plan = plan;
             this.guard = guard;
-            if (plan.HasTags || plan.Cleanup) tags = new RetireTags(software, original, cpu, plan, guard);
+            this.scratch = scratch;
+            if (plan.HasTypes || plan.Rows.Any(r => r.Kind == "GlobalDB"))
+                typeStore = new RetireTypes(software, original, cpu, plan, guard);
+            if (plan.HasTags || plan.Cleanup || typeStore != null)
+                tags = new RetireTags(software, original, cpu, plan, guard);
         }
 
         private static bool Supported(PlcBlock block) =>
-            (block is OB || block is FB || block is FC || block is InstanceDB) && !block.IsKnowHowProtected &&
+            (block is OB || block is FB || block is FC || block is InstanceDB || block is GlobalDB) && !block.IsKnowHowProtected &&
             new[] { "STL", "LAD", "FBD", "SCL", "GRAPH", "DB", "FBD_IEC", "LAD_IEC" }
                 .Contains(block.ProgrammingLanguage.ToString());
 
@@ -51,9 +62,15 @@ namespace OpennessDesk
             var result = new List<RetireBlock>();
             blocks.Clear();
             inventory.Clear();
-            extended.Clear();
+            selectedBlocks.Clear();
             declarations.Clear();
             types = null; // Never carry type proxies across an import or a deletion.
+            canExport = fingerprints;
+            if (fingerprints) projections.Clear();
+            // Inside the transaction we can only reuse a preflight proof if
+            // both current fingerprints still match the exact XML witnesses.
+            string proofOwner = target != null && projections.ContainsKey(target)
+                ? projections[target].OwnerName : null;
             void Walk(PlcBlockGroup group, string path)
             {
                 foreach (var b in group.Blocks)
@@ -65,15 +82,19 @@ namespace OpennessDesk
                     if (b is InstanceDB && string.IsNullOrWhiteSpace(instance))
                         throw new InvalidDataException("无法确认实例 DB 的所属类型 " + name);
                     string identity = null;
-                    if (fingerprints || target == name)
+                    if (fingerprints || target == name || proofOwner == name)
                     {
-                        if (!b.IsConsistent || (plan.Rows.Any(r => r.Name == name) && !Supported(b)))
+                        bool retiring = plan.Rows.Any(r => r.Name == name);
+                        if (!b.IsConsistent || (retiring && !Supported(b)))
                             throw new InvalidDataException("块不一致，或退役目标受保护、类型或语言不受支持 " + name);
+                        if (retiring && b is GlobalDB global) RetireTypes.RequireGlobal(global);
                         var service = b.GetService<FingerprintProvider>() ??
                             throw new InvalidDataException("缺少块指纹服务 " + name);
+                        var parts = service.GetFingerprints().Select(f => (Id: f.Id.ToString(), f.Value)).ToArray();
+                        if (retiring && b is GlobalDB && parts.Any(p => p.Id == "LibraryType"))
+                            throw new InvalidDataException("GlobalDB 仍关联库类型，无法核实库外依赖 " + name);
                         identity = RetireBlock.Fingerprint(original, cpu, plc, path, name, kind, number,
-                            b.ProgrammingLanguage.ToString(), instance,
-                            service.GetFingerprints().Select(f => (f.Id.ToString(), f.Value)));
+                            b.ProgrammingLanguage.ToString(), b is GlobalDB ? b.Namespace : instance, parts);
                     }
                     var entry = new RetireBlock(name, kind, number, path, instance, identity);
                     inventory.Add(name, entry);
@@ -82,11 +103,10 @@ namespace OpennessDesk
                 foreach (var child in group.Groups) Walk(child, path + "/" + Uri.EscapeDataString(child.Name));
             }
             Walk(software.BlockGroup, "");
-            if (plan.Extended)
-                foreach (var row in plan.Rows)
-                    if (inventory.TryGetValue(row.Name, out var item) && row.Key == item.Key &&
-                        result.Count(b => b.Slot == item.Slot) == 1)
-                        extended.Add(item.Name, item);
+            foreach (var row in plan.Rows)
+                if (inventory.TryGetValue(row.Name, out var item) && row.Key == item.Key &&
+                    result.Count(b => b.Slot == item.Slot) == 1)
+                    selectedBlocks.Add(item.Name, item);
             // InstanceOfName can also designate a UDT. Do not decide ownership
             // from a display name, or when the type namespace is ambiguous.
             var selected = new HashSet<string>(plan.Rows.Select(r => r.Name), StringComparer.Ordinal);
@@ -104,6 +124,14 @@ namespace OpennessDesk
                     result.Count(b => b.Slot == owner.Slot) != 1))
                     throw new InvalidDataException($"所属 FB 不唯一或不一致 {db.Name} InstanceOfName={db.InstanceOf} Owner={owner.Key}");
             }
+            if (typeStore != null)
+                foreach (var item in typeStore.Read(fingerprints, target))
+                {
+                    if (inventory.ContainsKey(item.Name))
+                        throw new InvalidDataException("块与 UDT 同名，无法确认引用对象 " + item.Name);
+                    inventory.Add(item.Name, item);
+                    result.Add(item);
+                }
             if (tags != null) result.AddRange(tags.Read());
             return result.ToArray();
         }
@@ -111,11 +139,14 @@ namespace OpennessDesk
         private static string Field(string value) => Uri.EscapeDataString(value ?? "");
 
         private static IEnumerable<(SourceObject Source, int Depth, string Path, bool Identified)> Descendants(
-            SourceObject source, PlcBlock target, int depth = 0, string parent = null, bool identified = true)
+            SourceObject source, object target, int depth = 0, string parent = null, bool identified = true)
         {
             var underlying = source.UnderlyingObject;
             identified &= !string.IsNullOrWhiteSpace(source.Name) &&
-                (underlying == null || target.Equals(underlying) || underlying is Siemens.Engineering.SW.Blocks.Interface.Member);
+                (underlying == null || target.Equals(underlying) ||
+                 (underlying is Siemens.Engineering.SW.Blocks.Interface.Member member && target is DataBlock db &&
+                  depth == 1 && source.Name == "\"" + db.Name + "\"." + member.Name &&
+                  member.Equals(db.Interface.Members.Find(member.Name))));
             string path = (parent == null ? "" : parent + "/") + Field(source.Name);
             yield return (source, depth, path, identified);
             foreach (var child in source.Children)
@@ -148,16 +179,18 @@ namespace OpennessDesk
         // Only a verified type dependency is exempt from the block-instance check.
         internal static IEnumerable<RetireEdge> BlockEdges(RetireBlock target, RetireBlock other, Peer peer,
             bool root, IEnumerable<(ReferenceType Type, Access Access, string Location, bool Direct)> locations, string context,
-            bool member = false, Func<RetireBlock, RetireBlock, string> instancePath = null)
+            Func<RetireBlock, RetireBlock, string> instancePath = null)
         {
             bool any = false;
             foreach (var location in locations)
             {
                 any = true;
                 var type = location.Type;
-                if ((type == ReferenceType.Uses || type == ReferenceType.InstanceType) && peer == Peer.LocalUdt) continue;
+                if ((type == ReferenceType.Uses || type == ReferenceType.InstanceType) && peer == Peer.LocalUdt &&
+                    other == null && target.Kind != "UDT" && target.Kind != "GlobalDB") continue;
                 // Preserve the existing handling of outgoing tags and text-only member uses.
-                if (type == ReferenceType.Uses && (peer == Peer.Other || peer == Peer.Missing)) continue;
+                if (type == ReferenceType.Uses && (peer == Peer.Other || peer == Peer.Missing) &&
+                    target.Kind != "UDT" && target.Kind != "GlobalDB") continue;
                 string detail = $"Query={target.Key} {target.Name} ReferenceType={type} Access={location.Access} " +
                     $"Peer={peer} {context} Direct={location.Direct} {location.Location}";
                 Relation relation;
@@ -169,9 +202,23 @@ namespace OpennessDesk
                     case ReferenceType.InstanceType: relation = Relation.InstanceType; break;
                     default: throw new InvalidDataException("无法判定引用方向 " + detail);
                 }
-                if (peer != Peer.LocalBlock || other == null)
+                if (other == null || (peer != Peer.LocalBlock && peer != Peer.LocalUdt) ||
+                    (other.Kind == "UDT") != (peer == Peer.LocalUdt))
                     throw new InvalidDataException("外部或无法定位的交叉引用 " + detail);
                 string evidence = $"{detail} Other={other.Key} {other.Name} InstanceOfName={target.InstanceOf ?? other.InstanceOf ?? "-"}";
+                if ((target.Kind == "UDT" || other.Kind == "UDT" ||
+                    target.Kind == "GlobalDB" || other.Kind == "GlobalDB") &&
+                    (location.Access == Access.Unknown || location.Access == Access.Undefined ||
+                     !Enum.IsDefined(typeof(Access), location.Access)))
+                    throw new InvalidDataException("数据块或类型缺少明确的访问方式 " + evidence);
+                if (target.Kind == "UDT" || other.Kind == "UDT")
+                {
+                    if ((type == ReferenceType.TypeInstance && target.Kind != "UDT") ||
+                        (type == ReferenceType.InstanceType && other.Kind != "UDT"))
+                        throw new InvalidDataException("UDT 类型关系与引用方向不符 " + evidence);
+                    yield return RetireEdge.Location(target, other, relation, false, false, evidence);
+                    continue;
+                }
                 // In an extended root query, a quoted/mismatched peer name
                 // or an unresolved alias must not fall through as a member.
                 if (instancePath != null && (!root || !location.Direct) &&
@@ -179,14 +226,6 @@ namespace OpennessDesk
                     ((target.Kind == "InstanceDB" && other.Kind == "FB") ||
                      (target.Kind == "FB" && other.Kind == "InstanceDB")))
                     throw new InvalidDataException("根对象实例关系名称或别名无法核实 " + evidence);
-                // This may be a genuine read of a fully qualified DB member.
-                // Keep its direction and its own evidence, including duplicates.
-                if (member && !root && location.Direct && !string.IsNullOrWhiteSpace(location.Location) &&
-                    type == ReferenceType.UsedBy && location.Access == Access.Read && target.IsInstanceOf(other))
-                {
-                    yield return new RetireEdge(other.Name, target.Name, "Rule=OwnerRead " + evidence, ownerRead: true);
-                    continue;
-                }
                 // A nested FB is not the DB's owner. Only an independently
                 // corroborated DB -> FB declaration may bypass the owner test.
                 if (root && location.Direct && instancePath != null &&
@@ -211,15 +250,19 @@ namespace OpennessDesk
             if (!any) throw new InvalidDataException($"交叉引用缺少位置 {target.Name} Peer={peer} {context}");
         }
 
+        private object Target(string name) => blocks.TryGetValue(name, out var block) ? (object)block :
+            typeStore?.Find(name) ?? throw new InvalidDataException("交叉引用目标未清点 " + name);
+
         private SourceObject Query(string name)
         {
             guard();
-            var target = blocks[name];
-            var service = target.GetService<CrossReferenceService>() ??
+            var target = Target(name);
+            var service = (target is PlcType type ? type.GetService<CrossReferenceService>() :
+                ((PlcBlock)target).GetService<CrossReferenceService>()) ??
                 throw new InvalidDataException("缺少交叉引用服务 " + name);
             var result = service.GetCrossReferences(CrossReferenceFilter.AllObjects);
             if (result?.Sources == null || result.Sources.Count != 1 || !target.Equals(result.Sources[0].UnderlyingObject) ||
-                (plan.Extended && result.Sources[0].Name != name))
+                ((plan.Extended || typeStore != null) && result.Sources[0].Name != name))
                 throw new InvalidDataException("交叉引用根对象缺失或不符 " + name);
             return result.Sources[0];
         }
@@ -236,8 +279,8 @@ namespace OpennessDesk
                 if (!identified) continue;
                 foreach (var reference in source.References)
                 {
-                    if (!(reference.UnderlyingObject is FB child) || Resolve(child) != Peer.LocalBlock ||
-                        reference.Name != child.Name || !extended.TryGetValue(child.Name, out var local) ||
+                    if (!(reference.UnderlyingObject is FB child) || Resolve(child) != Peer.LocalBlock || reference.Device != Plc ||
+                        reference.Name != child.Name || !selectedBlocks.TryGetValue(child.Name, out var local) ||
                         !child.IsConsistent) continue;
                     if (reference.Locations.Any(l => l.ReferenceType == ReferenceType.InstanceType &&
                         RetireRelations.Declaration(l.Access) &&
@@ -249,7 +292,57 @@ namespace OpennessDesk
         }
 
         private string InstancePath(RetireBlock db, RetireBlock nested) =>
-            RetireRelations.InstancePath(db, nested, extended, Declarations);
+            RetireRelations.InstancePath(db, nested, selectedBlocks, Declarations);
+
+        private bool Ownership(SourceObject root, RetireBlock db, RetireBlock fb) =>
+            root.Name == db.Name && db.IsInstanceOf(fb) &&
+            root.References.Any(r => r.Name == fb.Name && r.Device == Plc &&
+                blocks[fb.Name].Equals(r.UnderlyingObject) && r.Locations.Any(l =>
+                    l.ReferenceType == ReferenceType.InstanceType &&
+                    (l.Access == Access.InstanceDB || l.Access == Access.Declaration) &&
+                    RetireRelations.Direct(l.ReferencedAs, l.ReferencedAsName, blocks[db.Name], db.Name, blocks[fb.Name], fb.Name)));
+
+        private RetireProjection Projection(RetireBlock db, RetireBlock fb)
+        {
+            if (string.IsNullOrEmpty(db.Identity) || string.IsNullOrEmpty(fb.Identity))
+                throw new InvalidDataException("成员访问缺少实例或 FB 指纹。");
+            if (projections.TryGetValue(db.Name, out var saved))
+            {
+                if (saved.Db != db.Identity || saved.OwnerName != fb.Name || saved.Owner != fb.Identity)
+                    throw new InvalidDataException("实例或所属 FB 指纹已变，不能复用局部位置证据。");
+                return saved.Proof;
+            }
+            if (!canExport) throw new InvalidDataException("删除前出现预审未覆盖的成员投影。");
+            guard();
+            var folder = Paths.NewFolder(scratch.FullName, "proof-" + Guid.NewGuid().ToString("N"));
+            string instance = Path.Combine(folder.FullName, "instance.xml");
+            string owner = Path.Combine(folder.FullName, "owner.xml");
+            FileStream Export(RetireBlock block, string path)
+            {
+                guard();
+                Paths.RejectLink(folder.FullName);
+                blocks[block.Name].Export(new FileInfo(path), ExportOptions.WithDefaults);
+                Paths.RejectLink(path);
+                return File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None);
+            }
+            try
+            {
+                using (var a = Export(db, instance))
+                using (var b = Export(fb, owner))
+                {
+                    var proof = RetireProjection.Load(db, fb, a, b);
+                    projections.Add(db.Name, (db.Identity, fb.Name, fb.Identity, proof));
+                    return proof;
+                }
+            }
+            finally
+            {
+                Paths.RejectLink(folder.FullName);
+                File.Delete(instance);
+                File.Delete(owner);
+                folder.Delete(false);
+            }
+        }
 
         public IEnumerable<RetireEdge> References(string name)
         {
@@ -258,47 +351,82 @@ namespace OpennessDesk
                 tags.RequireUnused(name);
                 yield break;
             }
-            var target = blocks[name];
+            var target = Target(name);
+            var item = inventory[name];
+            var query = Query(name);
             // Children (e.g. members of a DB) can be text-only. Still inspect every
             // location. A name alone can never grant membership of this PLC.
-            foreach (var (source, depth, path, identified) in Descendants(Query(name), target))
+            foreach (var (source, depth, path, identified) in Descendants(query, target))
                 foreach (var reference in source.References)
                 {
                     var underlying = reference.UnderlyingObject;
                     var peer = Resolve(underlying);
+                    if (peer == Peer.Other || peer == Peer.Missing)
+                    {
+                        RetireRelations.RejectUnresolved(plan.Rows, name, reference.Name);
+                        foreach (var l in reference.Locations)
+                            RetireRelations.RejectUnresolved(plan.Rows, name, l.ReferencedAsName,
+                                (l.ReferencedAs as PlcBlock)?.Name, (l.ReferencedAs as PlcType)?.Name);
+                        if (!(underlying is PlcTag) && !(underlying is PlcConstant) && item.Kind == "FB" &&
+                            selectedBlocks.Values.Any(b => b.IsInstanceOf(item)))
+                            throw new InvalidDataException($"所属 FB 的引用缺少可核实的对象 {item.Key} {path} {reference.Name}");
+                    }
                     if (plan.HasTags && (peer == Peer.Other || peer == Peer.Missing))
                     {
                         RetireTagRules.RejectMention(plan.Rows, name, reference.Name, (underlying as PlcTag)?.Name);
                         foreach (var l in reference.Locations)
                             RetireTagRules.RejectMention(plan.Rows, name, l.ReferencedAsName, (l.ReferencedAs as PlcTag)?.Name);
                     }
-                    var other = peer == Peer.LocalBlock ? inventory[((PlcBlock)underlying).Name] : null;
+                    var other = peer == Peer.LocalBlock ? inventory[((PlcBlock)underlying).Name] :
+                        peer == Peer.LocalUdt && typeStore != null ? inventory[((PlcType)underlying).Name] : null;
                     bool exact = other != null && reference.Name == other.Name;
                     bool root = depth == 0 && source.Name == name && exact;
-                    bool joint = identified && exact && extended.ContainsKey(name) && extended.ContainsKey(other.Name);
+                    bool joint = exact && selectedBlocks.ContainsKey(name) && selectedBlocks.ContainsKey(other.Name);
                     string context = $"Scope={(depth == 0 ? "Root" : "Member")} Depth={depth} Source={path} " +
                         $"Device={Field(reference.Device)} Name={Field(reference.Name)} TypeName={Field(reference.TypeName)} " +
                         $"Underlying={underlying?.GetType().Name ?? "null"} BlockRoots={root}";
-                    foreach (var edge in BlockEdges(inventory[name], other, peer, root,
-                        reference.Locations.Select(l => {
-                            var alias = l.ReferencedAs;
-                            string aliasName = l.ReferencedAsName;
-                            bool direct = plan.Extended
-                                ? RetireRelations.Direct(alias, aliasName, target, name, underlying, other?.Name)
-                                : alias == null || target.Equals(alias) || (underlying != null && underlying.Equals(alias));
-                            if (depth > 0 && string.IsNullOrWhiteSpace(l.Name) && string.IsNullOrWhiteSpace(l.ReferenceLocation))
-                                direct = false;
-                            return (l.ReferenceType, l.Access,
-                                $"Location={Field(l.Name)} ReferenceLocation={Field(l.ReferenceLocation)} Address={Field(l.Address)} " +
-                                $"ReferencedAs={alias?.GetType().Name ?? "-"} AliasName={Field(aliasName)}", direct);
-                        }), context, joint && depth > 0,
-                        plan.Extended && depth == 0 ? (Func<RetireBlock, RetireBlock, string>)InstancePath : null))
-                        yield return edge;
+                    if (other != null && (!string.IsNullOrEmpty(reference.Device) && reference.Device != Plc ||
+                        !string.IsNullOrEmpty(source.Device) && source.Device != Plc))
+                        throw new InvalidDataException($"交叉引用的 PLC 不一致 {item.Key} SourceDevice={Field(source.Device)} {context}");
+                    if (reference.Locations.Count == 0)
+                        throw new InvalidDataException($"交叉引用缺少位置 {name} Peer={peer} {context}");
+                    foreach (var l in reference.Locations)
+                    {
+                        var alias = l.ReferencedAs;
+                        string aliasName = l.ReferencedAsName;
+                        bool direct = RetireRelations.Direct(alias, aliasName, target, name, underlying, other?.Name);
+                        string details = $"Location={Field(l.Name)} ReferenceLocation={Field(l.ReferenceLocation)} Address={Field(l.Address)} " +
+                            $"ReferencedAs={alias?.GetType().Name ?? "-"} AliasName={Field(aliasName)}";
+                        bool dataTarget = item.Kind == "UDT" || item.Kind == "GlobalDB";
+                        bool relative = dataTarget && alias == null &&
+                            (l.ReferenceType == ReferenceType.UsedBy || l.ReferenceType == ReferenceType.TypeInstance) &&
+                            RetireRelations.MemberPath(name, path, depth, aliasName);
+                        if (typeStore != null && (dataTarget || other?.Kind == "UDT" || other?.Kind == "GlobalDB") &&
+                            (!identified || !exact || reference.Device != Plc || !(direct || relative)))
+                            throw new InvalidDataException($"数据块或类型的 PLC、成员、对象或别名未核实 {item.Key} " +
+                                $"ReferenceType={l.ReferenceType} Access={l.Access} {context} {details}");
+                        foreach (var edge in BlockEdges(item, other, peer, root,
+                            new[] { (l.ReferenceType, l.Access, details, direct) }, context,
+                            plan.Extended && depth == 0 ? (Func<RetireBlock, RetireBlock, string>)InstancePath : null))
+                        {
+                            if (joint && depth > 0 && item.IsInstanceOf(other) && l.ReferenceType == ReferenceType.UsedBy &&
+                                (l.Access == Access.Read || l.Access == Access.Write))
+                                yield return RetireRelations.Project(item, other, edge, identified, Ownership(query, item, other),
+                                    depth, path, Plc, reference.Device, alias, aliasName, l.Address, l.Name,
+                                    () => Projection(item, other).Prove(source.Name, aliasName, l.ReferenceLocation, l.Access.ToString()));
+                            else yield return edge;
+                        }
+                    }
                 }
         }
 
         public void Delete(RetirePlan.Row target)
         {
+            if (target.Kind == "UDT")
+            {
+                typeStore.Delete(target);
+                return;
+            }
             if (target.Kind == "Tag")
             {
                 tags.Delete(target);
@@ -308,6 +436,7 @@ namespace OpennessDesk
                 !Supported(block) || !block.IsConsistent || block.Name != target.Name ||
                 block.GetType().Name + "#" + block.Number != target.Key)
                 throw new InvalidDataException("删除前无法确认退役块 " + target.Name);
+            if (block is GlobalDB global) RetireTypes.RequireGlobal(global);
             guard();
             block.Delete();
         }

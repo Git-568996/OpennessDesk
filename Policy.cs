@@ -109,7 +109,7 @@ namespace OpennessDesk
             new Operation("trial", "副本验证", "从归档还原，在副本中预审、编译、保存和重开核对"),
             new Operation("copy-edit", "副本修改", "仅在副本导入程序、变量或接口，删除时每次确认"),
             new Operation("compile", "编译原工程", "先归档，再编译并保存原工程"),
-            new Operation("code-edit", "代码修改", "在原工程增改程序块、类型和变量。按清单删除块或变量时每次确认"),
+            new Operation("code-edit", "代码修改", "在原工程增改块、类型和变量。按清单删除时每次确认"),
             new Operation("configure", "组态配置", "在原工程修改硬件组态或 OPC UA 接口，每次确认，不含下载"),
             new Operation("download-changes", "软件增量下载", "更新有变化的程序，可能立即影响运行", true),
             new Operation("download-software", "完整软件下载", "下载全部软件，可能改变数据及输出", true),

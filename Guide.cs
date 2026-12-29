@@ -80,6 +80,7 @@ namespace OpennessDesk
             b.AppendLine("& \"" + exe + "\" inspect scl:examples/Echo.scl");
             b.AppendLine("trial 可不带输入或带相同格式的清单，只对归档副本导入和复编。compile 编译并保存原工程。apply 必须有清单，会自动先试编副本，再写回原工程。按依赖顺序列出文件，检查名称和哈希。");
             b.AppendLine("只有明确交办退役时才使用以下功能。inspect --plc <名称> --review-retire 候选.tsv [输入...] 只检查文件。trial 用同样参数在新副本预审，生成 RetireReview.tsv，不删除。请人工核对事件、外部访问、身份摘要、引用关系和顺序。");
+            b.AppendLine("退役可列 OB、FC、FB、InstanceDB、GlobalDB 和 UDT。UDT 的 Number 填 -，使用者排在被引用类型之前。单个闲置标签用扩展候选。若预审识别出局部成员投影，保留扩展受审表的 OwnerReadsSHA256 读写证据。");
             b.AppendLine("受审清单放在源目录内，用 inspect --plc <名称> --retire 受审.tsv [输入...] 核对文件摘要。trial 和本机 Softbus 的 trial-download 带 --retire 时只在本次副本按顺序删除清单对象，须有 copy-edit 且每次本人确认。不可用于 apply 或常规下载。预审不授予删除或下载权限。");
             b.AppendLine("只有我明确要求从原工程删除受审对象时，才可使用 cleanup --plc <名称> --retire 受审.tsv。它先在副本验证，再删除原工程对象、编译并保存。禁止附加导入、下载、启停或其他选项。");
             b.AppendLine("原工程清理默认禁止，须同时具备 code-edit、copy-edit、trial、archive、compile 权限，每次本人确认。允许普通导入不能跳过删除确认。副本验证或仿真下载获准不代表允许改动原工程。");

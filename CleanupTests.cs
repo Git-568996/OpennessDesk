@@ -26,8 +26,8 @@ namespace OpennessDesk
                 ("Measure", "Convert"), ("State", "Stage"), ("State", "Step"), ("Control", "Stage"),
                 ("Stage", "Step"), ("Step", "Convert") });
             var reads = new[] {
-                new RetireEdge("Control", "State", "Source=State/Phase/Done Location=Network3", ownerRead: true),
-                new RetireEdge("Control", "State", "Source=State/Phase/Index Location=Network5", ownerRead: true)
+                new RetireEdge("Control", "State", "Member=Phase.Done Ln=3 Cl=8 Access=Read", localProjection: true),
+                new RetireEdge("Control", "State", "Member=Phase.Index Ln=5 Cl=8 Access=Write", localProjection: true)
             };
             if (reverseReads) Array.Reverse(reads);
             store.Locations = name => name == "State" ? reads : Array.Empty<RetireEdge>();
@@ -82,8 +82,29 @@ namespace OpennessDesk
             Check(paired.Rows.Single(r => r.Name == "State").Callers == "OB#30,FC#10,FC#12" &&
                 paired.Rows.Count(r => r.DataType == "Bool") == 2, "two FCs share an instance and retire two independent bits");
             var legacy = new SimulatedBlocks { Locations = CleanupModel().Locations };
-            Reject<InvalidDataException>(() => Review(RetirePlan.Selection +
-                "\nLab\tOB\t30\tCycle\nLab\tInstanceDB\t10\tState\nLab\tFB\t10\tControl").Inspect(legacy, false));
+            string simple = "\nLab\tOB\t30\tCycle\nLab\tInstanceDB\t10\tState\nLab\tFB\t10\tControl";
+            var promoted = Review(RetirePlan.Selection + simple);
+            promoted.Inspect(legacy, false);
+            promoted.Inspect(legacy, true);
+            promoted.Verify(legacy, "Reopened");
+            var promotedRoot = Paths.NewFolder(root.FullName, "promoted");
+            promoted.PublishReview(promotedRoot);
+            var promotedPlan = Imports.Load(trial, promotedRoot).Retirement;
+            Check(promotedPlan.Extended && promotedPlan.Rows[1].OwnerReads.Length == 64,
+                "four-column review binds local projections in the ten-column approved list");
+            string six = RetirePlan.Header + "\n" + string.Join("\n", File.ReadAllLines(
+                Path.Combine(promotedRoot.FullName, trial.RetirePath)).Skip(1).Select(line => {
+                    var fields = line.Split('\t');
+                    return string.Join("\t", fields.Take(4).Concat(fields.Skip(7).Take(2)));
+                }));
+            Reject<InvalidDataException>(() => new RetireRun(ReadPlan(trial, six), trial, copy, "Lab", log.Add)
+                .Inspect(legacy, false));
+            var local = new RetireRun(promotedPlan, trial, copy, "Lab", log.Add);
+            local.Inspect(legacy, false);
+            local.Inspect(legacy, true);
+            legacy.Edges.Add(("Control", "State"));
+            Reject<InvalidDataException>(() => local.Delete(legacy, () => { }));
+            Check(legacy.Deleted.SequenceEqual(new[] { "Cycle" }), "explicit use still blocks the DB alongside projections");
             Reject<InvalidDataException>(() => RetireBlock.Fingerprint("P", "CPU", "Lab", "", "Measure", "FC", 10,
                 "SCL", null, new[] { ("Interface", "only") }));
             var preview = Review(selection);
@@ -134,8 +155,8 @@ namespace OpennessDesk
                 s => s.Edges.Add(("Keep", "Count")), s => s.Edges.Add(("Step", "Stage")),
                 s => s.Edges.Add(("Lamp", "Keep")),
                 s => s.Edges.Remove(("State", "Step")), s => s.Unknown = true,
-                s => s.Locations = n => new[] { new RetireEdge("Keep", "State", "foreign", ownerRead: true) },
-                s => s.Locations = n => new[] { new RetireEdge("Control", "State", "changed", ownerRead: true) }
+                s => s.Locations = n => new[] { new RetireEdge("Keep", "State", "foreign", localProjection: true) },
+                s => s.Locations = n => new[] { new RetireEdge("Control", "State", "changed", localProjection: true) }
             })
             {
                 var store = CleanupModel();

@@ -110,7 +110,7 @@ namespace OpennessDesk
                     var raw = reader.ReadBytes((int)length);
                     if (raw.Length != length) throw new IOException("退役清单读取不完整。");
                     batch.Retirement = RetirePlan.Parse(request, raw,
-                        batch.items.Where(i => i.Category == "block").Select(i => i.Name));
+                        batch.items.Where(i => i.Category == "block" || i.Category == "type").Select(i => i.Name));
                     if (batch.Retirement.HasTags && batch.items.Any(i => i.Kind == "tags"))
                         throw new InvalidDataException("包含单个标签退役的操作不能同时导入变量表。");
                     foreach (var item in batch.items.Where(i => i.BlockSlot != null))
