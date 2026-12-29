@@ -25,6 +25,8 @@ namespace OpennessDesk
         private readonly DirectoryInfo scratch;
         private readonly Dictionary<string, (string Db, string OwnerName, string Owner, RetireProjection Proof)> projections =
             new Dictionary<string, (string, string, string, RetireProjection)>(StringComparer.Ordinal);
+        private readonly Dictionary<string, (string Identity, RetireDeclarationXml Xml)> declarationXml =
+            new Dictionary<string, (string, RetireDeclarationXml)>(StringComparer.Ordinal);
         private bool canExport;
         private readonly Dictionary<string, PlcBlock> blocks = new Dictionary<string, PlcBlock>(StringComparer.Ordinal);
         private readonly Dictionary<string, RetireBlock> inventory = new Dictionary<string, RetireBlock>(StringComparer.Ordinal);
@@ -66,7 +68,11 @@ namespace OpennessDesk
             declarations.Clear();
             types = null; // Never carry type proxies across an import or a deletion.
             canExport = fingerprints;
-            if (fingerprints) projections.Clear();
+            if (fingerprints)
+            {
+                projections.Clear();
+                declarationXml.Clear();
+            }
             // Inside the transaction we can only reuse a preflight proof if
             // both current fingerprints still match the exact XML witnesses.
             string proofOwner = target != null && projections.ContainsKey(target)
@@ -82,7 +88,7 @@ namespace OpennessDesk
                     if (b is InstanceDB && string.IsNullOrWhiteSpace(instance))
                         throw new InvalidDataException("无法确认实例 DB 的所属类型 " + name);
                     string identity = null;
-                    if (fingerprints || target == name || proofOwner == name)
+                    if (fingerprints || target == name || proofOwner == name || declarationXml.ContainsKey(name))
                     {
                         bool retiring = plan.Rows.Any(r => r.Name == name);
                         if (!b.IsConsistent || (retiring && !Supported(b)))
@@ -125,7 +131,8 @@ namespace OpennessDesk
                     throw new InvalidDataException($"所属 FB 不唯一或不一致 {db.Name} InstanceOfName={db.InstanceOf} Owner={owner.Key}");
             }
             if (typeStore != null)
-                foreach (var item in typeStore.Read(fingerprints, target))
+                foreach (var item in typeStore.Read(fingerprints, target,
+                    new HashSet<string>(declarationXml.Keys, StringComparer.Ordinal)))
                 {
                     if (inventory.ContainsKey(item.Name))
                         throw new InvalidDataException("块与 UDT 同名，无法确认引用对象 " + item.Name);
@@ -139,10 +146,11 @@ namespace OpennessDesk
         private static string Field(string value) => Uri.EscapeDataString(value ?? "");
 
         private static IEnumerable<(SourceObject Source, int Depth, string Path, bool Identified)> Descendants(
-            SourceObject source, object target, int depth = 0, string parent = null, bool identified = true)
+            SourceObject source, object target, string plc, int depth = 0, string parent = null, bool identified = true)
         {
             var underlying = source.UnderlyingObject;
-            identified &= !string.IsNullOrWhiteSpace(source.Name) &&
+            identified &= (string.IsNullOrEmpty(source.Device) || source.Device == plc) &&
+                !string.IsNullOrWhiteSpace(source.Name) &&
                 (underlying == null || target.Equals(underlying) ||
                  (underlying is Siemens.Engineering.SW.Blocks.Interface.Member member && target is DataBlock db &&
                   depth == 1 && source.Name == "\"" + db.Name + "\"." + member.Name &&
@@ -150,7 +158,7 @@ namespace OpennessDesk
             string path = (parent == null ? "" : parent + "/") + Field(source.Name);
             yield return (source, depth, path, identified);
             foreach (var child in source.Children)
-                foreach (var item in Descendants(child, target, depth + 1, path, identified)) yield return item;
+                foreach (var item in Descendants(child, target, plc, depth + 1, path, identified)) yield return item;
         }
 
         internal enum Peer { Missing, Other, LocalBlock, ExternalBlock, LocalUdt, UnverifiedUdt }
@@ -274,7 +282,7 @@ namespace OpennessDesk
             if (!(target is FB) || !target.IsConsistent)
                 throw new InvalidDataException("无法确认多重实例声明所属 FB " + fb.Name);
             var found = new HashSet<RetireBlock>();
-            foreach (var (source, _, _, identified) in Descendants(Query(fb.Name), target))
+            foreach (var (source, _, _, identified) in Descendants(Query(fb.Name), target, Plc))
             {
                 if (!identified) continue;
                 foreach (var reference in source.References)
@@ -295,7 +303,7 @@ namespace OpennessDesk
             RetireRelations.InstancePath(db, nested, selectedBlocks, Declarations);
 
         private bool Ownership(SourceObject root, RetireBlock db, RetireBlock fb) =>
-            root.Name == db.Name && db.IsInstanceOf(fb) &&
+            root.Name == db.Name && (string.IsNullOrEmpty(root.Device) || root.Device == Plc) && db.IsInstanceOf(fb) &&
             root.References.Any(r => r.Name == fb.Name && r.Device == Plc &&
                 blocks[fb.Name].Equals(r.UnderlyingObject) && r.Locations.Any(l =>
                     l.ReferenceType == ReferenceType.InstanceType &&
@@ -313,35 +321,86 @@ namespace OpennessDesk
                 return saved.Proof;
             }
             if (!canExport) throw new InvalidDataException("删除前出现预审未覆盖的成员投影。");
+            var proof = WithXml(db, a => WithXml(fb, b => RetireProjection.Load(db, fb, a, b)));
+            projections.Add(db.Name, (db.Identity, fb.Name, fb.Identity, proof));
+            return proof;
+        }
+
+        private T WithXml<T>(RetireBlock block, Func<Stream, T> load)
+        {
+            if (!canExport) throw new InvalidDataException("事务内不能导出新的 XML 证据 " + block.Key);
             guard();
             var folder = Paths.NewFolder(scratch.FullName, "proof-" + Guid.NewGuid().ToString("N"));
-            string instance = Path.Combine(folder.FullName, "instance.xml");
-            string owner = Path.Combine(folder.FullName, "owner.xml");
-            FileStream Export(RetireBlock block, string path)
-            {
-                guard();
-                Paths.RejectLink(folder.FullName);
-                blocks[block.Name].Export(new FileInfo(path), ExportOptions.WithDefaults);
-                Paths.RejectLink(path);
-                return File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None);
-            }
+            string path = Path.Combine(folder.FullName, "object.xml");
             try
             {
-                using (var a = Export(db, instance))
-                using (var b = Export(fb, owner))
-                {
-                    var proof = RetireProjection.Load(db, fb, a, b);
-                    projections.Add(db.Name, (db.Identity, fb.Name, fb.Identity, proof));
-                    return proof;
-                }
+                var target = Target(block.Name);
+                guard();
+                Paths.RejectLink(folder.FullName);
+                if (target is PlcType type) type.Export(new FileInfo(path), ExportOptions.WithDefaults);
+                else ((PlcBlock)target).Export(new FileInfo(path), ExportOptions.WithDefaults);
+                Paths.RejectLink(folder.FullName);
+                Paths.RejectLink(path);
+                using (var input = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+                    return load(input);
             }
             finally
             {
                 Paths.RejectLink(folder.FullName);
-                File.Delete(instance);
-                File.Delete(owner);
+                File.Delete(path);
                 folder.Delete(false);
             }
+        }
+
+        private RetireDeclarationXml DeclarationXml(RetireBlock block)
+        {
+            if (string.IsNullOrEmpty(block.Identity) || !inventory.TryGetValue(block.Name, out var current) ||
+                current != block)
+                throw new InvalidDataException("UDT 声明缺少本轮清点身份或指纹 " + block.Key);
+            if (declarationXml.TryGetValue(block.Name, out var cached))
+            {
+                if (cached.Identity != block.Identity)
+                    throw new InvalidDataException("UDT 声明证据的身份已变化 " + block.Key);
+                return cached.Xml;
+            }
+            if (!canExport) throw new InvalidDataException("删除前出现预审未覆盖的声明对象 " + block.Key);
+            var obj = Target(block.Name);
+            bool valid = obj is PlcType type
+                ? type is PlcStruct && Resolve(type) == Peer.LocalUdt && !type.IsKnowHowProtected &&
+                    string.IsNullOrEmpty(type.Namespace)
+                : obj is PlcBlock b && Supported(b) && b.IsConsistent && string.IsNullOrEmpty(b.Namespace);
+            if (!valid)
+                throw new InvalidDataException("声明对象须为本 PLC 一致、未保护、无命名空间的块或 PlcStruct " + block.Key);
+            var xml = WithXml(block, stream => RetireDeclarationXml.Load(block, stream));
+            declarationXml.Add(block.Name, (block.Identity, xml));
+            return xml;
+        }
+
+        private (string Proof, string[] Via) ProveDeclaration(SourceObject query, RetireBlock consumer, RetireBlock udt, string member)
+        {
+            RetireBlock owner = null;
+            if (consumer.Kind == "InstanceDB")
+            {
+                var root = query.Name == consumer.Name ? query : Query(consumer.Name);
+                if (string.IsNullOrWhiteSpace(consumer.InstanceOf) ||
+                    !inventory.TryGetValue(consumer.InstanceOf, out owner) || !consumer.IsInstanceOf(owner) ||
+                    inventory.Values.Count(b => b.Slot == owner.Slot) != 1 ||
+                    Types.Any(g => string.Equals(g.Key, owner.Name, StringComparison.OrdinalIgnoreCase)) ||
+                    !Ownership(root, consumer, owner))
+                    throw new InvalidDataException("缺少唯一所属 FB、InstanceOfName 或根 InstanceType 证据 " + consumer.Key);
+            }
+            var via = new List<string>();
+            RetireDeclarationXml Intermediate(string name)
+            {
+                if (!inventory.TryGetValue(name, out var type) || type.Kind != "UDT")
+                    throw new InvalidDataException("当前 PLC 缺少唯一的中间 UDT " + name);
+                via.Add(name);
+                return DeclarationXml(type);
+            }
+            var proof = DeclarationXml(consumer).Prove(member, udt,
+                owner == null ? null : DeclarationXml(owner), DeclarationXml(udt), Intermediate);
+            return ($"{proof} ConsumerSHA256={consumer.Identity} OwnerSHA256={owner?.Identity ?? "-"} TypeSHA256={udt.Identity}",
+                via.ToArray());
         }
 
         public IEnumerable<RetireEdge> References(string name)
@@ -356,7 +415,7 @@ namespace OpennessDesk
             var query = Query(name);
             // Children (e.g. members of a DB) can be text-only. Still inspect every
             // location. A name alone can never grant membership of this PLC.
-            foreach (var (source, depth, path, identified) in Descendants(query, target))
+            foreach (var (source, depth, path, identified) in Descendants(query, target, Plc))
                 foreach (var reference in source.References)
                 {
                     var underlying = reference.UnderlyingObject;
@@ -398,18 +457,16 @@ namespace OpennessDesk
                         string details = $"Location={Field(l.Name)} ReferenceLocation={Field(l.ReferenceLocation)} Address={Field(l.Address)} " +
                             $"ReferencedAs={alias?.GetType().Name ?? "-"} AliasName={Field(aliasName)}";
                         bool dataTarget = item.Kind == "UDT" || item.Kind == "GlobalDB";
-                        bool relative = dataTarget && alias == null &&
-                            (l.ReferenceType == ReferenceType.UsedBy || l.ReferenceType == ReferenceType.TypeInstance) &&
-                            RetireRelations.MemberPath(name, path, depth, aliasName);
-                        if (typeStore != null && (dataTarget || other?.Kind == "UDT" || other?.Kind == "GlobalDB") &&
-                            (!identified || !exact || reference.Device != Plc || !(direct || relative)))
-                            throw new InvalidDataException($"数据块或类型的 PLC、成员、对象或别名未核实 {item.Key} " +
-                                $"ReferenceType={l.ReferenceType} Access={l.Access} {context} {details}");
                         foreach (var edge in BlockEdges(item, other, peer, root,
                             new[] { (l.ReferenceType, l.Access, details, direct) }, context,
                             plan.Extended && depth == 0 ? (Func<RetireBlock, RetireBlock, string>)InstancePath : null))
                         {
-                            if (joint && depth > 0 && item.IsInstanceOf(other) && l.ReferenceType == ReferenceType.UsedBy &&
+                            if (typeStore != null && (dataTarget || other?.Kind == "UDT" || other?.Kind == "GlobalDB"))
+                                yield return RetireRelations.BindData(edge, item, other, l.ReferenceType, l.Access,
+                                    direct, identified, exact, depth, path, Plc, reference.Device, alias, aliasName,
+                                    l.Address, l.Name, l.ReferenceLocation,
+                                    (consumer, udt, member) => ProveDeclaration(query, consumer, udt, member));
+                            else if (joint && depth > 0 && item.IsInstanceOf(other) && l.ReferenceType == ReferenceType.UsedBy &&
                                 (l.Access == Access.Read || l.Access == Access.Write))
                                 yield return RetireRelations.Project(item, other, edge, identified, Ownership(query, item, other),
                                     depth, path, Plc, reference.Device, alias, aliasName, l.Address, l.Name,

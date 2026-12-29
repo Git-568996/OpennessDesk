@@ -32,7 +32,9 @@ namespace OpennessDesk
             draft.Modes["status"] = draft.Modes["download-software"] = Mode.Allow;
             draft.Modes["trial-download"] = draft.Modes["start"] = Mode.Ask;
             draft.Modes["copy-edit"] = draft.Modes["code-edit"] = Mode.Allow;
-            draft.Modes["configure"] = Mode.Ask;
+            draft.Modes["configure"] = draft.Modes["save"] = Mode.Allow;
+            draft.Modes["sim-download"] = draft.Modes["sim-stop"] = Mode.Allow;
+            draft.Modes["sim-start"] = Mode.Ask;
             draft.Modes["compile"] = Mode.Deny;
             var saved = store.Save(draft, Policy.NoFile);
             string xml = Directory.GetFiles(root, "project-*.xml").Single();
@@ -50,7 +52,7 @@ namespace OpennessDesk
                 Policy.Actions.All(a => bare.Modes[a.Key] == (a.DefaultDeny ? Mode.Deny : Mode.Ask)),
                 "project XML round trip retains descriptors only");
             Check(draft.Plcs.All(p => !text.Contains(p.PasswordBlob)) &&
-                !new[] { sample, "PasswordBlob=", "Until=", "trial-download", "download-software", "copy-edit=", "code-edit=", "configure=", "Revision=" }
+                !new[] { sample, "PasswordBlob=", "Until=", "trial-download", "download-software", "copy-edit=", "code-edit=", "configure=", "save=", "sim-download=", "Revision=" }
                     .Any(text.Contains), "no secrets or authorization in XML");
             Reject<InvalidDataException>(() => ProjectXml.Encode(new Policy()));
             Reject<InvalidDataException>(() => ProjectXml.Decode(Encoding.Unicode.GetBytes(text)));
@@ -105,7 +107,8 @@ namespace OpennessDesk
                 }
             }
             RejectHeader(grants, "OpennessDesk/".Length, 'X');
-            RejectHeader(grants, "OpennessDesk/1".Length, '1');
+            RejectHeader(grants, "OpennessDesk/1".Length, '2');
+            RejectHeader(grants, "OpennessDesk/1".Length, '0');
             RejectHeader(grants, 0, 'X');
             RejectHeader(grants, 5, 'X');
 
@@ -125,34 +128,44 @@ namespace OpennessDesk
                     Encoding.UTF8.GetBytes(version + exe.ToUpperInvariant() + "\npermissions"),
                     DataProtectionScope.CurrentUser)).ToArray();
             const string version7 = "OpennessDesk/7\n", version8 = "OpennessDesk/8\n", version9 = "OpennessDesk/9\n",
-                currentVersion = "OpennessDesk/10\n";
+                version10 = "OpennessDesk/10\n", currentVersion = "OpennessDesk/11\n";
             string v8 = v7.Replace("compile=", "retire=Ask\ncompile=");
             string v9 = v8.Replace("compile=", "cleanup=Ask\npwm-apply=Ask\ncompile=");
             string v10 = v7.Replace("compile=Allow\napply=Allow",
                 "copy-edit=Allow\ncompile=Allow\ncode-edit=Allow\nconfigure=Ask");
-            string[] editKeys = { "copy-edit", "code-edit", "configure" };
-            File.WriteAllBytes(priorFile, Pack(v10, currentVersion));
+            string v11 = v10.Replace("configure=Ask", "configure=Allow\nsave=Allow") +
+                "\nsim-download=Allow\nsim-stop=Deny\nsim-start=Ask";
+            string[] editKeys = { "copy-edit", "code-edit", "configure", "save" };
+            File.WriteAllBytes(priorFile, Pack(v11, currentVersion));
             var current = oldStore.Read();
             Check(!current.NeedsUpgrade && !current.FieldReview && current.Modes["copy-edit"] == Mode.Allow &&
-                current.Modes["code-edit"] == Mode.Allow && current.Modes["configure"] == Mode.Ask &&
+                current.Modes["code-edit"] == Mode.Allow && current.Modes["configure"] == Mode.Allow &&
+                current.Modes["save"] == Mode.Allow && current.Modes["sim-download"] == Mode.Allow &&
+                current.Modes["sim-stop"] == Mode.Deny && current.Modes["sim-start"] == Mode.Ask &&
+                current.Modes["stop"] == Mode.Ask && current.Modes["start"] == Mode.Allow &&
                 !new[] { "apply", "retire", "cleanup", "pwm-apply" }.Any(current.Modes.ContainsKey),
-                "v10 recognizes only the current permission categories");
+                "v11 separates save, configuration and simulation from hardware grants");
             foreach (var invalid in new[] { Pack(v8, version7), Pack(v7, version8), Pack(v9, version8),
                 Pack(v8, version9), Pack(v9.Replace("cleanup=Ask", "cleanup=Allow"), version9),
                 Pack(v9.Replace("pwm-apply=Ask", "pwm-apply=Allow"), version9),
                 Pack(v9.Replace("apply=Allow", "code-edit=Allow"), version9),
                 Pack(v9.Replace("apply=Allow", "apply=Invalid"), version9),
                 Pack(v9, currentVersion), Pack(v10, version9), Pack(v8, currentVersion),
-                Pack(v10.Replace("copy-edit=Allow", "retire=Ask"), currentVersion),
-                Pack(v10.Replace("code-edit=Allow", "apply=Allow"), currentVersion),
-                Pack(v10.Replace("configure=Ask", "configure=Allow"), currentVersion) })
+                Pack(v10, currentVersion), Pack(v11, version10),
+                Pack(v10.Replace("copy-edit=Allow", "retire=Ask"), version10),
+                Pack(v10.Replace("code-edit=Allow", "apply=Allow"), version10),
+                Pack(v10.Replace("configure=Ask", "configure=Allow"), version10),
+                Pack(v11.Replace("save=Allow", "code-edit=Allow"), currentVersion),
+                Pack(v11.Replace("sim-stop=Deny", "stop=Deny"), currentVersion),
+                Pack(v11.Replace("sim-start=Ask", "sim-start=Unknown"), currentVersion) })
             {
                 File.WriteAllBytes(priorFile, invalid);
                 Reject<PolicyReadException>(() => oldStore.Read());
             }
-            foreach (var version in new[] { version7, version8, version9 })
+            foreach (var version in new[] { version7, version8, version9, version10 })
             {
-                var oldGrants = Pack(version == version7 ? v7 : version == version8 ? v8 : v9, version);
+                var oldGrants = Pack(version == version7 ? v7 : version == version8 ? v8 :
+                    version == version9 ? v9 : v10, version);
                 RejectHeader(oldGrants, "OpennessDesk/".Length, '6');
                 RejectHeader(oldGrants, 0, 'X');
                 File.WriteAllBytes(priorFile, oldGrants);

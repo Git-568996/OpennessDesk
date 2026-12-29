@@ -118,7 +118,7 @@ namespace OpennessDesk
                     e.SuppressKeyPress = true;
                     ShowRootStatus(true);
                 };
-                const string scope = "列表中所有 PLC 共用权限和有效期。每台 PLC 单独指定真实设备或仿真实例及访问密码。";
+                const string scope = "列表中所有 PLC 共用离线权限。真实设备和仿真分别授权，每台 PLC 单独指定目标及访问密码。";
                 var scopeNotice = Notice(scope);
                 Row(settings, scopeNotice);
                 Row(settings, Note(Updates.StorageNotice, Muted));
@@ -141,10 +141,11 @@ namespace OpennessDesk
                 var shortcuts = Group(offline);
                 Row(shortcuts, Note("读取、导出、归档和副本验证", Ink, true), allowReads);
                 Row(shortcuts, Note("所有 PLC 共用权限。直接授权后，当前用户下的其他程序也可调用。", Muted));
-                Row(shortcuts, Note("副本或原工程删除、原工程分段导入始终需要本人确认。", Warning));
+                const string editScope = "副本修改和代码修改均包含删除。所需权限全部直接授权后，执行时不再确认。";
+                Row(shortcuts, Note(editScope, Warning));
                 Label ReviewNotice(TableLayoutPanel page, string name)
                 {
-                    var note = Notice("升级后已禁止下载（含副本）和启停。请核对 PLC 绑定，在“现场权限”重新选择并保存。副本修改、代码修改和组态配置已禁止，可在“离线工程”分别设置。博图允许列表需单独核对。");
+                    var note = Notice("升级后已禁止下载（含副本）和启停。请核对 PLC 绑定，在“现场权限”分别授权仿真和真实设备。副本修改、代码修改、组态配置和工程保存已禁止，可在“离线工程”分别设置。博图允许列表需单独核对。");
                     note.AccessibleName = name;
                     note.Visible = policy.FieldReview;
                     Row(page, note);
@@ -154,41 +155,41 @@ namespace OpennessDesk
                 var overviewReview = ReviewNotice(overview, "状态页升级提示");
                 var fieldReview = ReviewNotice(field, "现场权限升级提示");
                 var limits = Group(field);
-                Row(limits, Note("工程中已保存的 PLC 共用以下权限。", Ink, true), denyAll);
+                Row(limits, Note("同类目标共用权限，仿真和真实设备共用有效期。", Ink, true), denyAll);
                 Rule(limits);
                 Row(limits, Note("现场直接授权期限", Ink, true), expiry);
                 limits.SizeChanged += (s, e) => expiry.Width = Math.Min(expiry.DropDownWidth, limits.Width / 2);
                 Row(limits, Note("下载需工程归档权限，目标核对失败即中止。启停仅限下载流程。", Muted));
-                Row(limits, Note("副本仿真下载仅限本机 Softbus。所需的完整软件下载权限和可选的启停权限也适用于已绑定的真实设备。", Warning));
+                Row(limits, Note("仿真权限不授予真实设备访问。副本仿真下载仅限本机 Softbus。", Muted));
                 var expiryHint = Note("", Muted);
                 expiryHint.AccessibleName = "授权期限提示";
                 Row(limits, expiryHint);
 
-                TableLayoutPanel OfflineGroup(string title)
+                TableLayoutPanel PermissionGroup(TableLayoutPanel page, string title)
                 {
-                    var group = Group(offline);
+                    var group = Group(page);
                     Row(group, Note(title, Accent, true));
                     return group;
                 }
-                var projectActions = OfflineGroup("工程资料");
-                var copyActions = OfflineGroup("还原副本");
-                var originalActions = OfflineGroup("原工程");
+                var projectActions = PermissionGroup(offline, "工程资料");
+                var copyActions = PermissionGroup(offline, "还原副本");
+                var originalActions = PermissionGroup(offline, "原工程");
                 var edits = Policy.Actions.Where(op => op.DefaultDeny && !op.Field).ToArray();
-                var fieldActions = Group(field);
+                var simActions = PermissionGroup(field, "仿真 PLC");
+                var fieldActions = PermissionGroup(field, "真实设备");
                 fieldActions.Margin = Padding.Empty;
-                int SavedChoice(Operation op) => (int)(op.ConfirmOnly
-                    ? policy.Effective(op, DateTime.UtcNow.Ticks) : policy.Modes[op.Key]);
-                foreach (var op in Policy.Actions)
+                int SavedChoice(Operation op) => (int)policy.Modes[op.Key];
+                // Put the additional copy-download permission after the general simulation grants.
+                foreach (var op in Policy.Actions.OrderBy(op => op.Key == "trial-download"))
                 {
-                    var choice = op.ConfirmOnly ? Options(SavedChoice(op), "禁止", "每次确认") :
-                        Options(SavedChoice(op), "禁止", "每次确认", "直接授权");
+                    var choice = Options(SavedChoice(op), "禁止", "每次确认", "直接授权");
                     choice.AccessibleName = op.Title;
                     choices.Add(op.Key, choice);
                     var description = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Top, ColumnCount = 1 };
                     description.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
                     description.Controls.Add(Note(op.Title, Ink, true));
                     description.Controls.Add(Note(op.Detail, Muted));
-                    var group = op.Field ? fieldActions :
+                    var group = op.Field ? (op.Simulation ? simActions : fieldActions) :
                         op.Key == "trial" || op.Key == "copy-edit" ? copyActions :
                         op.Key == "compile" || op.DefaultDeny ? originalActions : projectActions;
                     if (group.RowCount > 0) Rule(group);
@@ -309,7 +310,7 @@ namespace OpennessDesk
                     }
                     // Saving changes the baseline even when the path in the editor stays the same.
                     scopeNotice.Text = other && policy.Project.Length > 0 ? scope +
-                        "\r\n已重置新工程的现场权限、副本修改、代码修改和组态配置权限。源目录沿用当前填写值，请在保存前核对。" : scope;
+                        "\r\n已重置新工程的现场权限、副本修改、代码修改、组态配置和工程保存权限。源目录沿用当前填写值，请在保存前核对。" : scope;
                     currentPath = project.Project;
                     ShowRootStatus(false);
                     Summary();
@@ -344,12 +345,12 @@ namespace OpennessDesk
                         {
                             var allowed = Policy.Actions.Where(op => draft.Modes[op.Key] == Mode.Allow).Select(op => op.Title).ToArray();
                             var before = !bindingChanged || string.IsNullOrWhiteSpace(policy.Project) ? "" : "\r\n\r\n原设置\r\n" + Binding(policy);
-                            var details = "保存后，以下所有 PLC 共用一套权限和有效期。\r\n" + Binding(draft) +
+                            var details = scope + "\r\n" + Binding(draft) +
                                 "\r\n绑定方式或目标改变时将清除对应的旧密码。\r\n\r\n直接授权的操作    " +
                                 (allowed.Length == 0 ? "无" : string.Join("、", allowed)) +
                                 "\r\n\r\n" + string.Join("\r\n", edits.Select(op =>
                                     op.Title + "    " + choices[op.Key].SelectedItem)) +
-                                "\r\n副本或原工程删除、原工程分段导入始终需要本人确认。";
+                                "\r\n" + editScope + "\r\n工程保存覆盖整个工程，包括其他 PLC 和已有的未保存修改。";
                             if (policy.FieldReview)
                             {
                                 var ask = live.Where(op => draft.Modes[op.Key] == Mode.Ask).Select(op => op.Title).ToArray();
@@ -364,17 +365,20 @@ namespace OpennessDesk
                             string title = replacing ? "确认覆盖旧配置" : policy.FieldReview ? "核对升级后的工程和现场权限" : "确认项目与权限范围";
                             if (!Desktop.ConfirmSettings(title, details, false, form)) return;
                         }
-                        if (direct.Length > 0)
+                        if (direct.Length > 0 && (bindingChanged || policy.FieldReview || policy.Until != draft.Until ||
+                            direct.Any(op => policy.Modes[op.Key] != Mode.Allow)))
                         {
-                            var details = "在授权有效期内，所有列出的 PLC 共用以下直接授权。\r\n" +
+                            var details = "在授权有效期内，同类目标共用以下直接授权。\r\n" +
                                 "此 Windows 用户下的其他程序也能通过该工具调用这些操作。\r\n\r\n" +
                                 Binding(draft) + "\r\n" +
                                 "只有完整绑定网络目标或 Softbus 实例的 PLC 才能核对或下载。\r\n" +
                                 $"有效期    {Deadline(draft.Until)}\r\n\r\n" +
-                                string.Join("\r\n", direct.Select(op => "• " + op.Title + "    " + op.Detail)) +
-                                "\r\n\r\n副本仿真下载仅限本机 Softbus。常规下载和启停权限也适用于列表中的真实设备。" +
+                                string.Join("\r\n", direct.Select(op => (op.Simulation ? "• 仿真    " : "• 真实设备    ") +
+                                    op.Title + "    " + op.Detail)) +
+                                "\r\n\r\n副本仿真下载仅限本机 Softbus。仿真权限不授予真实设备访问。" +
                                 "\r\n我已核实绑定方式和目标，已确认设备状态和现场安全条件。";
-                            if (!Desktop.ConfirmSettings("确认现场直接授权", details, true, form)) return;
+                            if (!Desktop.ConfirmSettings("确认现场直接授权", details, true, form,
+                                simulation: direct.All(op => op.Simulation))) return;
                         }
                         savePolicy(draft);
                         replacing = false;
@@ -783,7 +787,7 @@ namespace OpennessDesk
         private static extern bool IsWindowVisible(IntPtr window);
 
         internal static bool Confirm(string title, string details, bool field, Form owner = null, bool trialDownload = false,
-            string acceptText = "确认允许", Action<bool> shown = null)
+            string acceptText = "确认允许", Action<bool> shown = null, bool simulation = false)
         {
             if (!Environment.UserInteractive) return false;
             Exception failure = null;
@@ -794,7 +798,7 @@ namespace OpennessDesk
                 catch (Exception ex) { failure = ex; window.DialogResult = DialogResult.Cancel; }
             }
             using (var icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath))
-            using (var form = ConfirmationWindow(title, details, field, trialDownload, acceptText, Report))
+            using (var form = ConfirmationWindow(title, details, field, trialDownload, acceptText, Report, simulation))
             {
                 form.Icon = icon ?? SystemIcons.Application;
                 var answer = owner == null ? form.ShowDialog() : form.ShowDialog(owner);
@@ -804,7 +808,7 @@ namespace OpennessDesk
         }
 
         internal static Form ConfirmationWindow(string title, string details, bool field, bool trialDownload, string acceptText,
-            Action<Form, bool> report)
+            Action<Form, bool> report, bool simulation = false)
         {
             // CLI prompts are independent of the tray process and its guide window.
             var form = Window("OpennessDesk  ·  " + title, 730, 510);
@@ -821,7 +825,7 @@ namespace OpennessDesk
             var accept = Button(acceptText, field ? Warning : Accent);
             accept.DialogResult = DialogResult.OK;
             accept.Enabled = false;
-            AddFrame(form, title, accept, field, trialDownload);
+            AddFrame(form, title, accept, field, trialDownload, simulation);
             var cancel = (Button)form.CancelButton;
             form.AcceptButton = cancel;
             form.ActiveControl = cancel;
@@ -872,7 +876,7 @@ namespace OpennessDesk
             return form;
         }
 
-        private static void AddFrame(Form form, string caption, Button primary, bool field, bool trialDownload = false)
+        private static void AddFrame(Form form, string caption, Button primary, bool field, bool trialDownload = false, bool simulation = false)
         {
             var title = Note(caption, Ink);
             title.Font = Heading;
@@ -882,6 +886,7 @@ namespace OpennessDesk
             {
                 var warning = Notice(trialDownload
                     ? "仅下载到本机 Softbus，可能改变虚拟 CPU 的数据和运行状态"
+                    : simulation ? "仅下载到仿真 PLC，可能改变虚拟 CPU 的数据和运行状态"
                     : "现场操作可能影响真实设备");
                 warning.Font = Strong;
                 warning.Dock = DockStyle.Top;

@@ -80,7 +80,7 @@ namespace OpennessDesk
             bool requested = false;
             try
             {
-                Stage = name == "Retire" ? "Retire" : "Import" + name;
+                Stage = name == "Retire" || name == "Delete" ? name : "Import" + name;
                 work();
                 Stage = "CheckCommit";
                 guard();
@@ -123,6 +123,13 @@ namespace OpennessDesk
             Part("Batch", guard, open, () => apply(inputs.TypeCount, inputs.Count), canCommit, commit);
         }
 
+        internal void DirectDelete<T>(Action guard, Func<string, T> open, Action execute,
+            Func<T, bool> canCommit, Action<T> commit) where T : IDisposable
+        {
+            if (scope != "Original") throw new InvalidOperationException("直接删除仅适用于当前原工程。");
+            Part("Delete", guard, open, execute, canCommit, commit);
+        }
+
         internal void Retire<T>(RetireRun retirement, IRetireStore store, Action guard, Func<string, T> open,
             Func<T, bool> canCommit, Action<T> commit) where T : IDisposable
         {
@@ -140,6 +147,12 @@ namespace OpennessDesk
             if (expected != null && expected != actual)
                 throw new InvalidOperationException("原工程的块和类型与副本清单不符。");
             Mark("BeforeSave");
+            Save(guard, save, verify);
+            return actual;
+        }
+
+        internal void Save(Action guard, Action save, Action verify)
+        {
             guard();
             Stage = "Save";
             saved = "Called";
@@ -149,7 +162,6 @@ namespace OpennessDesk
             verify();
             saved = "Verified";
             Mark("AfterSave");
-            return actual;
         }
 
         // A read-only comparison of identity and consistency, never a source checksum.

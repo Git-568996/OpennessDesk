@@ -12,6 +12,8 @@ namespace OpennessDesk
         // Shared by the hosted and SDK builds. No Siemens objects or installed settings.
         private static void CheckRetirement(string directory)
         {
+            CheckDeclarationXml();
+            CheckDeclarationFlow(directory);
             CheckCleanup(directory);
             CheckRetireTypes();
             CheckRetireFlow(directory);
@@ -175,8 +177,8 @@ namespace OpennessDesk
                 "\nLab\tOB\t30\tCycle\nLab\tInstanceDB\t10\tState\nLab\tFB\t10\tControl"), Array.Empty<string>());
             var importingReview = new Request(new[] { "trial", "--plc", "Lab", "--review-retire", "candidates.tsv", "scl:New.scl" });
             Check(!inspect.Includes("copy-edit") && importingReview.Includes("copy-edit") &&
-                !importingReview.Deletes && !importingReview.AlwaysConfirm && execute.Deletes && execute.AlwaysConfirm,
-                "review with imports and deletion share a copy grant but have distinct confirmation rules");
+                !importingReview.Deletes && execute.Deletes && execute.Includes("copy-edit") && !execute.Includes("save"),
+                "review with imports and deletion share a copy grant without saving the original");
             preview.RequireScope(importingReview, copy, "Lab");
             var review = new RetireRun(preview, inspect, copy, "Lab", log.Add);
             var store = new SimulatedBlocks();

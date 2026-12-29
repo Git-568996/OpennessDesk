@@ -24,8 +24,8 @@ namespace OpennessDesk
             form.Shown += (s, e) => tray.Visible = true;
             Application.Run(form);
         }
-        internal static bool ConfirmSettings(string title, string details, bool field, Form owner) =>
-            Panel.Confirm(title, details, field, owner);
+        internal static bool ConfirmSettings(string title, string details, bool field, Form owner, bool simulation = false) =>
+            Panel.Confirm(title, details, field, owner, simulation: simulation);
         internal static void SaveError(Form owner, Exception error) =>
             MessageBox.Show(owner, error.Message, error is PolicyReadException e && e.Phase == PolicyPhase.AfterSave
                 ? "设置已写入，尚未核实" : "无法保存设置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -180,7 +180,7 @@ namespace OpennessDesk
                 "Policy=Readable  已读取工具配置。请核对工程、PLC 绑定及有效权限。") +
             (p.Generation == null ? "" : "\nProjectConfig=project-" + p.Generation + ".xml") +
             (p.NeedsUpgrade ? "\n请打开 settings 完成配置迁移，工程和 PLC 绑定将明文保存。" : "") +
-            (p.FieldReview ? "\nFieldReview=Required  副本修改、代码修改、组态配置、下载和启停已禁止。其他离线直接授权已改为逐次确认。请核对工程绑定和权限。" : "") +
+            (p.FieldReview ? "\nFieldReview=Required  副本修改、代码修改、组态配置、工程保存、下载和启停已禁止。其他离线直接授权已改为逐次确认。请核对工程绑定和权限。" : "") +
             "\n" + Guide.AskOrder;
 
         // Invoked only by an explicit project selection or refresh in the settings panel.
@@ -262,8 +262,6 @@ namespace OpennessDesk
                 throw new UnauthorizedAccessException(PolicyReadException.Describe(PolicyPhase.Recheck, PolicyStep.Changed));
             if (req.PlcName != null) p = p.ForPlc(req.PlcName);
             bool ask = req.NeedsConfirmation(p, DateTime.UtcNow.Ticks);
-            if (req.AlwaysConfirm && !ask)
-                throw new UnauthorizedAccessException("此操作必须逐次确认。");
             p.RequireProject();
             var pwm = req.PwmPath == null ? null : PwmPlan.Load(req, p.Sources(), p.CpuType);
             if (pwm != null) Paths.Log(req.Command, pwm.Summary);
@@ -282,7 +280,9 @@ namespace OpennessDesk
                 (req.Download ? "下载前" + verification + "未唯一匹配则中止。\r\n" : "") +
                 (req.Command == "adapters" ? "读取本机 PN/IE 网卡和工程 CPU 型号，不搜索网络。" :
                     req.Command == "probe" ? verification :
-                    string.Join("\r\n", req.Required.Select(op => op.Title + "    " + op.Detail))) +
+                    string.Join("\r\n", req.RequiredFor(p).Select(op => op.Title + "    " + op.Detail))) +
+                (req.Bridge == null ? "" : "\r\n" + req.Bridge.Summary) +
+                (req.ExportCurrent ? "\r\n--current 包含当前会话未保存的修改。" : "") +
                 (inputs == null ? "" : "\r\n" + inputs.Summary) +
                 (pwm == null ? "" : "\r\n" + pwm.Summary) +
                 (req.PwmVerify ? "\r\n只对新还原副本编译硬件和软件、保存及重开比对。原工程不写回。" : "") +
@@ -296,9 +296,10 @@ namespace OpennessDesk
                     string title = "每次确认  ·  " + ConfirmationTitle(req) + " (" + req.Command + ")";
                     ConfirmOnce(Environment.UserInteractive,
                         shown => Panel.Confirm(title, details, req.Field, trialDownload: req.TrialDownload,
-                            acceptText: req.Cleanup ? "删除并保存原工程" : req.PwmApply ? "确认硬件预检" :
+                            acceptText: req.Bridge != null ? req.Bridge.Title :
+                                req.Cleanup ? "删除并保存原工程" : req.PwmApply ? "确认硬件预检" :
                                 req.Deletes ? (req.Download ? "删除并仿真下载" : "确认副本删除") : "确认允许",
-                            shown: shown),
+                            shown: shown, simulation: req.Download && p.Kind != BindingKind.Physical),
                         phase => {
                             Paths.Log(req.Command, phase);
                             Console.WriteLine(req.Command + " " + phase);
@@ -315,6 +316,7 @@ namespace OpennessDesk
 
         internal static string ConfirmationTitle(Request req)
         {
+            if (req.Bridge != null) return req.Bridge.Title;
             if (req.Cleanup) return "删除并保存原工程";
             if (req.Deletes) return req.Download ? "副本删除及仿真下载" : "副本删除";
             if (req.PwmApply) return "组态配置预检";
@@ -326,7 +328,7 @@ namespace OpennessDesk
 
         private static int ReportExit(string command, int code)
         {
-            if (command == "cleanup" || command == "pwm-apply" || command == "pwm-verify")
+            if (BridgeRequest.Supports(command) || command == "cleanup" || command == "pwm-apply" || command == "pwm-verify")
                 try { Paths.Log(command, "ExitCode=" + code); }
                 catch (Exception e) { Console.Error.WriteLine("未记录退出码 " + e.GetType().Name); }
             return code;
@@ -350,20 +352,22 @@ namespace OpennessDesk
                 {
                     Console.WriteLine("OpennessDesk " + Version + "  ·  V21\n--version | settings | setup [工程.ap21 [源目录]] | doctor | permissions | guide | inspect <输入...>");
                     Console.WriteLine("instances             列出本机已上电的 PLCSIM Advanced Softbus 实例，不搜索网络");
-                    Console.WriteLine("命令后用 --plc <名称> 选一台已保存的 PLC。trial-download、退役、清理、预审和 PWM 命令必须指定，其他命令可用默认项。");
+                    Console.WriteLine("命令后用 --plc <名称> 选一台已保存的 PLC。直接命令、trial-download、退役、清理、预审和 PWM 命令必须指定。");
+                    Console.WriteLine(Guide.BridgeHelp);
                     Console.WriteLine("adapters              列出本机 PN/IE 网卡及工程 CPU 型号，无需工具授权");
                     Console.WriteLine("search                在指定 PLC 已保存的网卡上搜索可访问设备，无需工具授权");
                     Console.WriteLine("probe                 核对已绑定的网络设备或 Softbus 实例，无需工具授权。下载前始终强制核对");
-                    foreach (var op in Policy.Actions.Where(a => !a.DefaultDeny || a.Field))
+                    foreach (var op in Policy.Actions.Where(a => !a.DefaultDeny || (a.Field && !a.Key.StartsWith("sim-", StringComparison.Ordinal))))
                         Console.WriteLine("{0,-21} {1}   {2}", op.Key == "stop" || op.Key == "start" ? "  --" + op.Key : op.Key,
                             op.Title, op.Detail);
                     Console.WriteLine("apply [--plc <名称>] [--compile-types] <输入...>  验证副本后写回原工程。");
                     Console.WriteLine(Guide.PermissionRules);
-                    Console.WriteLine("trial-download --plc <名称> [--stop] [--start] [--retire 受审.tsv] [输入...]  仅限本机 Softbus，另需 trial 和 download-software。");
+                    Console.WriteLine("仿真目标下载和启停使用 sim-download、sim-stop、sim-start，与真实设备权限隔离。");
+                    Console.WriteLine("trial-download --plc <名称> [--stop] [--start] [--retire 受审.tsv] [输入...]  仅限本机 Softbus，另需 trial 和 sim-download。");
                     Console.WriteLine("所有下载均需工程归档权限，提交前自动核对目标，无需预先执行 search 或 probe。");
                     Console.WriteLine("permissions 可检查源文件根目录。导入前可用 inspect <输入...> 只读预检，不连接博图。");
                     Console.WriteLine("inspect、trial、apply 可在清单前加 --compile-types，先列全部 udt/type，再列其他输入。");
-                    Console.WriteLine("分两次事务导入，中间仅编译类型组，不保存。apply 此模式每次确认，后段失败可能留有已提交的类型修改。");
+                    Console.WriteLine("分两次事务导入，中间仅编译类型组，不保存。apply 后段失败可能留有已提交的类型修改。");
                     Console.WriteLine("inspect / trial --plc <名称> [--compile-types] [--review-retire 候选.tsv | --retire 受审.tsv] [输入...]");
                     Console.WriteLine("inspect 只检查文件。trial --review-retire 仅预审，核对副本后输出 RetireReview.tsv。");
                     Console.WriteLine("候选表头 " + RetirePlan.Selection + "   支持 OB、InstanceDB、GlobalDB、FB、FC、UDT，引用方在前。");
@@ -372,8 +376,10 @@ namespace OpennessDesk
                     Console.WriteLine("扩展候选表头 " + RetirePlan.ExtendedSelection + "   可混合 Tag，填变量表相对路径，块的附加列填 -。");
                     Console.WriteLine("扩展受审表头 " + RetirePlan.ExtendedHeader);
                     Console.WriteLine("若确认局部成员投影，四列候选也会生成扩展受审表。OwnerReadsSHA256 绑定局部读写证据，请原样保留。");
+                    Console.WriteLine("含 UDT 成员声明证据的受审表头 " + RetirePlan.DeclarationHeader);
+                    Console.WriteLine("DeclarationSHA256 绑定声明位置和类型身份。实例 DB、所属 FB 都在所用 UDT 之前。缺列或证据变化须从候选表重新预审。");
                     Console.WriteLine("清单用源目录内相对路径和 UTF-8。trial / trial-download --retire 仅删除副本对象，拒绝清单外引用、apply 和常规下载。");
-                    Console.WriteLine("cleanup --plc <名称> --retire <受审.tsv>  需要 code-edit、copy-edit、trial、archive、compile。副本验证后清理并保存离线原工程，不接受导入或下载。");
+                    Console.WriteLine("cleanup --plc <名称> --retire <受审.tsv>  需要 code-edit、copy-edit、trial、archive、compile、save。副本验证后清理并保存离线原工程，不接受导入或下载。");
                     Console.WriteLine("pwm-status --plc <名称>  导出能力与证据。pwm-preview / pwm-verify / pwm-apply --plc <名称> <相对.tsv>");
                     Console.WriteLine("读取和预览需 status、export。副本核验再需 archive、trial。写入预检另需 configure、compile。本版缺少 G2 写入映射，拒绝自动写入。");
                     Console.WriteLine("PWM 表头 " + PwmPlan.Header);
@@ -428,7 +434,7 @@ namespace OpennessDesk
                     }
                     foreach (var op in Policy.Actions)
                         Console.WriteLine("{0,-21} {1,-6}  {2}", op.Key, p.Effective(op, DateTime.UtcNow.Ticks), op.Title);
-                    Console.WriteLine("apply --compile-types 涉及两次导入事务，须满足全部依赖权限，且每次由本人确认。");
+                    Console.WriteLine("仿真下载和启停使用 sim-download、sim-stop、sim-start。真实目标使用独立的下载和启停权限。");
                     Console.WriteLine(Guide.PermissionRules);
                     if (p.Until != 0) Console.WriteLine("Field expiry " + new DateTime(p.Until, DateTimeKind.Utc).ToLocalTime().ToString("s"));
                     return 0;

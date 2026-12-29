@@ -66,15 +66,19 @@ namespace OpennessDesk
     {
         internal enum Relation { Uses, UsedBy, InstanceType, TypeInstance }
         internal readonly string From, To, Evidence;
-        internal readonly bool Reoriented, LocalProjection;
+        internal readonly IReadOnlyList<string> Via;
+        internal readonly bool Reoriented, LocalProjection, TypeDeclaration;
 
-        internal RetireEdge(string from, string to, string evidence, bool reoriented = false, bool localProjection = false)
+        internal RetireEdge(string from, string to, string evidence, bool reoriented = false, bool localProjection = false,
+            bool typeDeclaration = false, string[] via = null)
         {
             From = from;
             To = to;
             Evidence = evidence;
             Reoriented = reoriented;
             LocalProjection = localProjection;
+            TypeDeclaration = typeDeclaration;
+            Via = via == null ? Array.Empty<string>() : via.ToArray();
         }
 
         internal static RetireEdge Instance(RetireBlock db, RetireBlock owner)
@@ -124,6 +128,7 @@ namespace OpennessDesk
         private readonly RetirePlan plan;
         private readonly Action<string> audit;
         private readonly Dictionary<string, RetireBlock> remaining = new Dictionary<string, RetireBlock>(StringComparer.Ordinal);
+        private Dictionary<string, RetireEdge[]> declarations;
         private string reviewed, baseline;
         private bool prepared, executed, verified, copyProven, consumed, compiled, saved, reopenedClean;
         internal readonly bool Original;
@@ -177,7 +182,7 @@ namespace OpennessDesk
             }
         }
 
-        private static string OwnerDigest(List<string> locations)
+        private static string LocationDigest(List<string> locations)
         {
             if (locations.Count == 0) return "-";
             using (var stream = new MemoryStream())
@@ -187,6 +192,36 @@ namespace OpennessDesk
                 writer.Flush();
                 return RetirePlan.Digest(stream.ToArray());
             }
+        }
+
+        private static string DeclarationDigest(IEnumerable<RetireEdge> edges) =>
+            LocationDigest(edges.Where(e => e.TypeDeclaration)
+                .Select(e => e.From + "\0" + e.To + "\0" + string.Join("\0", e.Via) + "\0" + e.Evidence).ToList());
+
+        // The Openness adapter yields locations lazily. Include errors raised
+        // while enumerating, not just failures to create the query.
+        private IEnumerable<RetireEdge> Query(IRetireStore store, RetireBlock block, string stage)
+        {
+            T Read<T>(Func<T> action)
+            {
+                try { return action(); }
+                catch (Exception ex)
+                {
+                    string id = $"Query={block.Key} {block.Name} ";
+                    audit($"stage={stage} Check=Rejected " + (ex.Message.Contains(id) ? "" : id) +
+                        $"Exception={ex.GetType().Name} {ex.Message}");
+                    throw;
+                }
+            }
+            using (var iterator = Read(() => store.References(block.Name).GetEnumerator()))
+                while (Read(iterator.MoveNext)) yield return Read(() => iterator.Current);
+        }
+
+        private InvalidDataException Reject(string stage, RetireBlock block, string reason)
+        {
+            var detail = $"Query={block.Key} {block.Name} {reason}";
+            audit($"stage={stage} Check=Rejected {detail}");
+            return new InvalidDataException(detail);
         }
 
         private bool JointProjection(RetireEdge edge, RetireBlock db, RetireBlock fb)
@@ -224,7 +259,23 @@ namespace OpennessDesk
                 baseline = fingerprint;
                 audit($"stage={stage} BaselineSHA256={baseline}");
             }
+            string result = Evaluate(store, blocks, stage, out var observed);
+            if (afterImport)
+            {
+                if (result != reviewed) throw new InvalidDataException("两次预检的退役对象身份或引用关系发生变化。");
+                foreach (var block in blocks) remaining.Add(block.Name, block);
+                declarations = observed;
+                prepared = true;
+            }
+            else reviewed = result;
+        }
+
+        private string Evaluate(IRetireStore store, RetireBlock[] blocks, string stage,
+            out Dictionary<string, RetireEdge[]> observed)
+        {
             var names = blocks.ToDictionary(b => b.Name, StringComparer.OrdinalIgnoreCase);
+            var proofs = new Dictionary<string, RetireEdge[]>(StringComparer.Ordinal);
+            observed = proofs;
             var callers = plan.Rows.ToDictionary(r => r.Name, r => new Dictionary<string, RetireEdge>(StringComparer.Ordinal));
             var reads = plan.Rows.ToDictionary(r => r.Name, r => new List<string>());
             var idle = new HashSet<string>(plan.Rows.Where(r => r.Kind == "Tag").Select(r => r.Name), StringComparer.OrdinalIgnoreCase);
@@ -244,6 +295,52 @@ namespace OpennessDesk
                 if (callers.TryGetValue(edge.To, out var incoming) && !incoming.ContainsKey(edge.From))
                     incoming.Add(edge.From, edge);
             }
+            void Collect(RetireBlock query)
+            {
+                var locations = new List<RetireEdge>();
+                foreach (var edge in Query(store, query, stage))
+                {
+                    if (edge.TypeDeclaration)
+                    {
+                        if (edge.LocalProjection || edge.Reoriented || string.IsNullOrWhiteSpace(edge.Evidence) ||
+                            (edge.From != query.Name && edge.To != query.Name) ||
+                            !names.TryGetValue(edge.From, out var consumer) || consumer.Name != edge.From ||
+                            !names.TryGetValue(edge.To, out var udt) || udt.Name != edge.To || udt.Kind != "UDT")
+                            throw Reject(stage, query, "UDT 声明端点或证据不符 " + edge.Evidence);
+                        audit($"stage={stage} Declaration={edge.From}→{edge.To} {edge.Evidence}");
+                        locations.Add(edge);
+                        // For a flattened location such as Container.Field.Item,
+                        // retain the intervening named declarations as well.
+                        string inner = udt.Name;
+                        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { consumer.Name, udt.Name };
+                        foreach (string name in edge.Via.Reverse())
+                        {
+                            if (string.IsNullOrWhiteSpace(name) || !visited.Add(name) ||
+                                !names.TryGetValue(name, out var type) || type.Name != name || type.Kind != "UDT")
+                                throw Reject(stage, query, "中间 UDT 缺失、类型不符或存在循环 " + edge.Evidence);
+                            Add(new RetireEdge(name, inner, "Rule=NestedDeclaration " + edge.Evidence));
+                            audit($"stage={stage} NestedDeclaration={name}→{inner}");
+                            inner = name;
+                        }
+                        if (inner != udt.Name)
+                            Add(new RetireEdge(consumer.Name, inner, "Rule=NestedDeclaration " + edge.Evidence));
+                        // A field of an instance DB is also declared by its FB.
+                        // Keep both users even if only the DB reports the location.
+                        if (consumer.Kind == "InstanceDB")
+                        {
+                            if (string.IsNullOrEmpty(consumer.InstanceOf) ||
+                                !names.TryGetValue(consumer.InstanceOf, out var owner) || !consumer.IsInstanceOf(owner))
+                                throw Reject(stage, query, "声明缺少实例所属 FB " + edge.Evidence);
+                            Add(new RetireEdge(owner.Name, udt.Name, "Rule=OwnerDeclaration " + edge.Evidence));
+                            if (inner != udt.Name)
+                                Add(new RetireEdge(owner.Name, inner, "Rule=OwnerDeclaration " + edge.Evidence));
+                            audit($"stage={stage} OwnerDeclaration={owner.Name}→{udt.Name} Instance={consumer.Key}");
+                        }
+                    }
+                    Add(edge);
+                }
+                proofs.Add(query.Name, locations.ToArray());
+            }
             foreach (var row in plan.Rows)
             {
                 if (!names.TryGetValue(row.Name, out var block) || block.Name != row.Name || block.Key != row.Key ||
@@ -252,7 +349,7 @@ namespace OpennessDesk
                     string.IsNullOrEmpty(block.Identity) || (!plan.Review && row.Identity != block.Identity))
                     throw new InvalidDataException("退役对象不存在或类型、编号、名称、表、地址或身份摘要不符 " + row.Key + " " + row.Name);
                 if (row.Kind == "UDT") RetireTypeRules.RequireNoTagUse(row.Name, blocks);
-                foreach (var edge in store.References(row.Name)) Add(edge);
+                Collect(block);
             }
             // An instance DB is a dependent even if no code calls it.
             var retainedOwners = new HashSet<string>(StringComparer.Ordinal);
@@ -264,10 +361,20 @@ namespace OpennessDesk
                     if (owner.Kind == "FB" && !callers.ContainsKey(owner.Name)) retainedOwners.Add(owner.Name);
                 }
             foreach (var owner in retainedOwners)
-                foreach (var edge in store.References(owner)) Add(edge);
+                Collect(names[owner]);
 
-            bool promote = plan.Review && !plan.Extended && reads.Values.Any(list => list.Count != 0);
-            if (promote) audit($"stage={stage} ReviewFormat=Extended Reason=LocalProjection");
+            // An owner outside the selection has no row of its own. Bind the
+            // additional query to each reviewed instance that required it.
+            IEnumerable<RetireEdge> Evidence(string name)
+            {
+                string owner = names[name].InstanceOf;
+                return owner != null && retainedOwners.Contains(owner)
+                    ? proofs[name].Concat(proofs[owner]) : proofs[name];
+            }
+            bool declared = proofs.Values.Any(p => p.Length != 0);
+            bool promote = plan.Review && !plan.Extended && (declared || reads.Values.Any(list => list.Count != 0));
+            if (declared) audit($"stage={stage} ReviewFormat=Declaration Reason=UdtDeclaration");
+            else if (promote) audit($"stage={stage} ReviewFormat=Extended Reason=LocalProjection");
             // Report all known offending pairs together. Never infer absence of
             // an edge when acquisition failed or a location was unresolvable.
             int conflicts = 0;
@@ -299,7 +406,8 @@ namespace OpennessDesk
             }
             if (conflicts != 0)
                 throw new InvalidDataException(firstConflict + (conflicts == 1 ? "" : $"。共 {conflicts} 组冲突，详见 Check=Rejected。"));
-            var lines = new List<string> { plan.Extended || promote ? RetirePlan.ExtendedHeader : RetirePlan.Header };
+            var lines = new List<string> { declared ? RetirePlan.DeclarationHeader :
+                plan.Extended || promote ? RetirePlan.ExtendedHeader : RetirePlan.Header };
             foreach (var row in plan.Rows)
             {
                 var incoming = callers[row.Name];
@@ -307,21 +415,29 @@ namespace OpennessDesk
                     string.Join(",", plan.Rows.Where(r => incoming.ContainsKey(r.Name)).Select(r => r.Key));
                 if (!plan.Review && row.Callers != expected)
                     throw new InvalidDataException($"退役引用关系不符 {row.Name}  实际 ReferencedBy={expected}");
-                string ownerReads = plan.Extended || promote ? OwnerDigest(reads[row.Name]) : null;
+                string ownerReads = plan.Extended || promote ? LocationDigest(reads[row.Name]) : null;
                 if (!plan.Review && row.OwnerReads != ownerReads)
                     throw new InvalidDataException("实例成员投影位置、方向或归属变化 " + row.Name);
-                string line = row.Line(names[row.Name].Identity, expected, ownerReads, promote);
+                string declaration = declared ? DeclarationDigest(Evidence(row.Name)) : null;
+                if (!plan.Review && row.DeclarationDigest != declaration)
+                    throw Reject(stage, names[row.Name], "UDT 声明位置、身份或摘要不符，请重新预审。");
+                string line = row.Line(names[row.Name].Identity, expected, ownerReads, promote, declaration);
                 lines.Add(line);
                 audit($"stage={stage} {line}");
             }
-            string result = string.Join("\r\n", lines) + "\r\n";
-            if (afterImport)
-            {
-                if (result != reviewed) throw new InvalidDataException("两次预检的退役对象身份或引用关系发生变化。");
-                foreach (var block in blocks) remaining.Add(block.Name, block);
-                prepared = true;
-            }
-            else reviewed = result;
+            return string.Join("\r\n", lines) + "\r\n";
+        }
+
+        private RetireEdge[] BeforeDelete(IRetireStore store, RetireBlock block, string consumer = null)
+        {
+            var current = Query(store, block, "DeleteCheck").ToArray();
+            // Previously deleted consumers no longer appear on the UDT side.
+            // Outgoing declarations and all remaining locations must still match.
+            var expected = declarations[block.Name].Where(e => remaining.ContainsKey(e.From));
+            bool Relevant(RetireEdge e) => consumer == null || e.From == consumer;
+            if (DeclarationDigest(expected.Where(Relevant)) != DeclarationDigest(current.Where(Relevant)))
+                throw Reject("DeleteCheck", block, "删除前 UDT 声明位置、数量或身份变化。");
+            return current;
         }
 
         // The caller owns the transaction. Check the full structural delta before
@@ -338,10 +454,16 @@ namespace OpennessDesk
                 // A previous delete could have changed this block without renaming it.
                 Compare(store, false, row.Name);
                 var block = remaining[row.Name];
-                var edges = store.References(row.Name);
+                IEnumerable<RetireEdge> edges = BeforeDelete(store, block);
                 if (block.InstanceOf != null && remaining.TryGetValue(block.InstanceOf, out var owner) &&
                     block.IsInstanceOf(owner))
-                    edges = edges.Concat(store.References(owner.Name));
+                    edges = edges.Concat(BeforeDelete(store, owner));
+                // A type can be the only reporter of a declaration. Compare
+                // its inbound locations before this consumer can disappear.
+                if (block.Kind != "Tag")
+                    foreach (var type in plan.Rows.Where(r => r.Kind == "UDT" && r.Name != row.Name &&
+                        remaining.ContainsKey(r.Name)))
+                        edges = edges.Concat(BeforeDelete(store, remaining[type.Name], row.Name));
                 var reads = new List<string>();
                 foreach (var edge in edges.Where(e => row.Kind == "Tag" || e.To == row.Name))
                 {
@@ -349,7 +471,7 @@ namespace OpennessDesk
                         throw new InvalidDataException($"删除前仍有引用 {edge.From} → {row.Name} {edge.Evidence}");
                     reads.Add(edge.Evidence);
                 }
-                if (plan.Extended && OwnerDigest(reads) != row.OwnerReads)
+                if (plan.Extended && LocationDigest(reads) != row.OwnerReads)
                     throw new InvalidDataException("删除前实例成员投影已变化 " + row.Name);
                 if (row.Kind == "UDT") RetireTypeRules.RequireNoTagUse(row.Name, remaining.Values);
                 if ((block.Kind == "FB" || block.Kind == "UDT") && remaining.Values.Any(b =>
@@ -364,7 +486,7 @@ namespace OpennessDesk
             Compare(store, true);
         }
 
-        private void Compare(IRetireStore store, bool proof, string target = null)
+        private RetireBlock[] Compare(IRetireStore store, bool proof, string target = null)
         {
             RequirePlc(store);
             var current = store.Read(proof, target);
@@ -373,9 +495,10 @@ namespace OpennessDesk
             foreach (var b in current)
                 if (!remaining.TryGetValue(b.Name, out var old) || old.Key != b.Key || old.Group != b.Group ||
                     old.InstanceOf != b.InstanceOf || old.DataType != b.DataType || old.Address != b.Address ||
-                    ((proof || target == b.Name || b.Kind == "Tag") &&
+                    ((proof || target == b.Name || b.Kind == "Tag" || b.Identity != null) &&
                     (string.IsNullOrEmpty(old.Identity) || b.Identity != old.Identity)))
                     throw new InvalidDataException("出现非预期的对象或保留对象发生变化 " + b.Name);
+            return current;
         }
 
         internal void Verify(IRetireStore store, string stage)
@@ -387,7 +510,11 @@ namespace OpennessDesk
                 (stage == "Reopened" && !reopenedClean)))
                 throw new InvalidOperationException("缺少本次副本编译、保存或重开校验。");
             audit($"stage={stage} Check=Started");
-            Compare(store, true);
+            var current = Compare(store, true);
+            if (plan.Review && stage == "Reopened" && (plan.HasTypes || plan.Rows.Any(r => r.Kind == "GlobalDB") ||
+                declarations.Values.Any(d => d.Length != 0)) &&
+                Evaluate(store, current, stage, out _) != reviewed)
+                throw new InvalidDataException("重开后声明、身份或引用已变化，不能生成受审表。");
             audit($"stage={stage} Check=Passed Removed={(plan.Review ? 0 : plan.Rows.Count)} Remaining={remaining.Count}");
             if (stage == "Compiled") compiled = true;
             if (stage == "Saved") saved = true;

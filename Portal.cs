@@ -475,9 +475,14 @@ namespace OpennessDesk
                 (req.RetirePath != null && req.Command != "trial" && !req.TrialDownload && !req.Cleanup))
                 throw new UnauthorizedAccessException("退役请求与副本操作不符。");
             Action trialGuard = req.RetirePath == null ? check : (Action)OriginalReady;
+            if (req.Bridge != null)
+            {
+                RunBridge(req, inputs, access, CheckOriginal);
+                return;
+            }
             if (req.Command == "status") { Status(); return; }
             trace?.RequireClean("ControllerSelected");
-            Offline(true);
+            Offline(!req.ExportCurrent);
             if (req.Command == "probe") { Field.Run(cpu, req, policy, check, trace, OriginalReady); return; }
             string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N").Substring(0, 6);
             if (req.Pwm)
@@ -489,12 +494,19 @@ namespace OpennessDesk
             }
             if (req.Command == "export")
             {
+                CheckOriginal();
+                bool modified = project.IsModified;
                 var root = OutputRoot("Exports");
                 var output = Paths.NewFolder(root.FullName, stamp);
                 Console.WriteLine("EXPORT " + output.FullName);
-                Paths.Log("export", output.FullName);
+                string state = $"CurrentSession={req.ExportCurrent} Modified={modified}";
+                Console.WriteLine(state);
+                Paths.Log("export", state + " " + output.FullName);
                 Snapshot.Export(sw, devices, output);
-                Offline(true);
+                CheckOriginal();
+                Offline(!req.ExportCurrent);
+                if (project.IsModified != modified)
+                    throw new InvalidOperationException("导出期间工程修改标志变化，请核对结果。");
                 return;
             }
             string note = req.TrialDownload
@@ -678,7 +690,8 @@ namespace OpennessDesk
         {
             p.RequireProject();
             NetworkResult result = null;
-            WithProject(p.Project, request.Field || request.Cleanup || request.PwmApply, request.Command, check, (original, access, trace) =>
+            WithProject(p.Project, request.Field || request.Cleanup || request.PwmApply || request.Bridge != null || request.ExportCurrent,
+                request.Command, check, (original, access, trace) =>
             {
                 var portal = new Portal(original, p);
                 check();

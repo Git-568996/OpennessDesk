@@ -79,15 +79,19 @@ namespace OpennessDesk
                 .Replace("\ncompile=", "\ncleanup=Deny\npwm-apply=Deny\ncompile=");
             string v10 = v6.Replace("OpennessDesk/6", "OpennessDesk/10").Replace("\ncompile=Deny\napply=Ask",
                 "\ncopy-edit=Deny\ncompile=Deny\ncode-edit=Deny\nconfigure=Deny");
-            string[] editKeys = { "copy-edit", "code-edit", "configure" };
-            Check(Encoding.UTF8.GetString(decoded.Encode()) == v10, "legacy decoder recognizes old grants before review");
+            string v11 = v10.Replace("OpennessDesk/10", "OpennessDesk/11").Replace("\nconfigure=Deny",
+                "\nconfigure=Deny\nsave=Deny").Replace("\nstart=Allow", "\nstart=Allow\nsim-download=Deny\nsim-stop=Deny\nsim-start=Deny");
+            string[] editKeys = { "copy-edit", "code-edit", "configure", "save", "sim-download", "sim-stop", "sim-start" };
+            Check(Encoding.UTF8.GetString(decoded.Encode()) == v11, "legacy decoder recognizes old grants before review");
             foreach (string previous in new[] { v5, v6, v8.Replace("retire=Deny", "retire=Ask"),
                 v9.Replace("retire=Deny", "retire=Ask").Replace("cleanup=Deny", "cleanup=Ask")
-                    .Replace("pwm-apply=Deny", "pwm-apply=Ask").Replace("\napply=Ask", "\napply=Allow") })
+                    .Replace("pwm-apply=Deny", "pwm-apply=Ask").Replace("\napply=Ask", "\napply=Allow"),
+                v10.Replace("copy-edit=Deny", "copy-edit=Allow").Replace("code-edit=Deny", "code-edit=Allow")
+                    .Replace("configure=Deny", "configure=Ask") })
             {
                 var previousPolicy = Policy.Decode(Encoding.UTF8.GetBytes(previous));
                 Check(editKeys.All(k => previousPolicy.Modes[k] == Mode.Deny) &&
-                    Encoding.UTF8.GetString(previousPolicy.Encode()) == v10,
+                    Encoding.UTF8.GetString(previousPolicy.Encode()) == v11,
                     "old apply and per-command permissions do not authorize any new edit category");
                 foreach (string key in editKeys)
                     Reject<InvalidDataException>(() => Policy.Decode(Encoding.UTF8.GetBytes(

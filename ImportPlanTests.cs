@@ -45,19 +45,21 @@ namespace OpennessDesk
 
             var p = new Policy { Project = Path.Combine(root.FullName, "Example.ap21"), SourceRoot = root.FullName };
             p.SetPlcs(new[] { new PlcInfo("Lab", "Example CPU") }, "Lab");
-            var grants = new[] { "code-edit", "copy-edit", "trial", "compile", "archive" };
+            var grants = new[] { "code-edit", "copy-edit", "trial", "compile", "archive", "save" };
             Check(trial.Required.Select(op => op.Key).SequenceEqual(new[] { "trial", "copy-edit", "archive" }) &&
                 apply.Required.Select(op => op.Key).SequenceEqual(grants) && normal.Required.SequenceEqual(apply.Required),
                 "writeback requires original and copy software changes");
             foreach (string key in grants) p.Modes[key] = Mode.Allow;
             Check(!trial.NeedsConfirmation(p, 0) && !normal.NeedsConfirmation(p, 0) &&
-                apply.NeedsConfirmation(p, 0) && apply.NeedsConfirmation(p, 1), "only staged writeback always asks");
+                !apply.NeedsConfirmation(p, 0) && !apply.NeedsConfirmation(p, 1),
+                "direct grants cover staged and ordinary writeback");
             foreach (string key in grants)
             {
                 p.Modes[key] = Mode.Deny;
                 Reject<UnauthorizedAccessException>(() => apply.NeedsConfirmation(p, 0));
                 if (trial.Includes(key)) Reject<UnauthorizedAccessException>(() => trial.NeedsConfirmation(p, 0));
                 p.Modes[key] = Mode.Ask;
+                Check(apply.NeedsConfirmation(p, 0) && normal.NeedsConfirmation(p, 0), "writeback asks for " + key);
                 Check(trial.NeedsConfirmation(p, 0) == trial.Includes(key), "trial permission " + key);
                 p.Modes[key] = Mode.Allow;
             }
@@ -66,7 +68,7 @@ namespace OpennessDesk
             Reject<ArgumentException>(() => ImportSyntax.WritePermission("unknown"));
             Reject<ArgumentException>(() => new Request(new[] { "apply", scl, "unknown:Input.xml" }));
             var uaOnly = new Request(new[] { "apply", ua });
-            Check(uaOnly.Required.Select(a => a.Key).SequenceEqual(new[] { "configure", "copy-edit", "trial", "compile", "archive" }) &&
+            Check(uaOnly.Required.Select(a => a.Key).SequenceEqual(new[] { "configure", "copy-edit", "trial", "compile", "archive", "save" }) &&
                 new Request(new[] { "trial", ua }).Required.SequenceEqual(trial.Required),
                 "OPC UA modifies original configuration only on writeback");
             foreach (var spec in specs)
@@ -76,7 +78,7 @@ namespace OpennessDesk
                 var reversed = new Request(new[] { "apply", spec, ua });
                 Check(code.Required.SequenceEqual(normal.Required) && mixed.Required.SequenceEqual(reversed.Required) &&
                     mixed.Required.Select(a => a.Key).SequenceEqual(new[] { "code-edit", "configure", "copy-edit",
-                        "trial", "compile", "archive" }), "classify all inputs independent of order " + spec);
+                        "trial", "compile", "archive", "save" }), "classify all inputs independent of order " + spec);
                 Check(!code.NeedsConfirmation(p, 0), "allow code with configure denied " + spec);
                 Reject<UnauthorizedAccessException>(() => mixed.NeedsConfirmation(p, 0));
                 Reject<UnauthorizedAccessException>(() => uaOnly.NeedsConfirmation(p, 0));
@@ -86,7 +88,12 @@ namespace OpennessDesk
                 Check(uaOnly.NeedsConfirmation(p, 0), "OPC UA needs only configuration permission on original");
                 Reject<UnauthorizedAccessException>(() => code.NeedsConfirmation(p, 0));
                 Reject<UnauthorizedAccessException>(() => reversed.NeedsConfirmation(p, 0));
+                p.Modes["configure"] = Mode.Allow;
+                Check(!uaOnly.NeedsConfirmation(p, 0), "direct OPC UA configuration independent of code grant");
+                Reject<UnauthorizedAccessException>(() => mixed.NeedsConfirmation(p, 0));
                 p.Modes["code-edit"] = Mode.Allow;
+                Check(!mixed.NeedsConfirmation(p, 0) && !reversed.NeedsConfirmation(p, 0),
+                    "direct mixed grants independent of input order " + spec);
                 p.Modes["configure"] = Mode.Deny;
             }
 

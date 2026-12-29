@@ -153,7 +153,7 @@ namespace OpennessDesk
             string[] order, List<string> log)
         {
             var plan = Imports.Load(trial, root).Retirement;
-            Check(trial.AlwaysConfirm && trial.Includes("copy-edit") && !trial.Includes("code-edit"),
+            Check(trial.Deletes && trial.Includes("copy-edit") && !trial.Includes("code-edit") && !trial.Includes("save"),
                 "copy retirement never grants original writes");
             RetireRun Start() => new RetireRun(plan, trial, copy, "Lab", log.Add);
             foreach (var change in new Action<SimulatedBlocks>[] {
@@ -217,8 +217,8 @@ namespace OpennessDesk
             string[] order, List<string> log)
         {
             var clean = Imports.Load(cleanup, root).Retirement;
-            Check(cleanup.AlwaysConfirm && cleanup.Includes("code-edit") && cleanup.Includes("copy-edit"),
-                "original cleanup needs both write scopes and explicit confirmation");
+            Check(cleanup.Deletes && cleanup.Includes("code-edit") && cleanup.Includes("copy-edit") && cleanup.Includes("save"),
+                "original cleanup needs both write scopes and save");
             foreach (bool changed in new[] { true, false })
             {
                 var target = TypeGraph();

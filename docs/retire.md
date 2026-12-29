@@ -1,8 +1,8 @@
 # 退役 PLC 块、UDT 和单个变量
 
-从 1.6.0 起支持 `GlobalDB`、`UDT` 和局部成员投影的结构化核验。请先核对当前程序的 `help`，升级后用候选文件重新预审。
+本文介绍可选的受审清单流程。若 AI 已确定删除范围和顺序，可改用[直接查询与删除](bridge.md)，无需生成受审表。直接删除只操作当前打开的离线原工程，默认不保存。它不执行下述工程依赖核验。
 
-**只有 `cleanup` 会删除并保存原工程中的对象。** `trial` 和 `trial-download` 只修改本次还原副本。后者会向已绑定的本机 Softbus 实例下载副本的全部软件。请按任务选用，切勿把下面的示例连成批处理。
+**在受审清单流程中，`cleanup` 会删除并保存原工程中的对象。** `trial` 和 `trial-download` 只修改本次还原副本。后者会向已绑定的本机 Softbus 实例下载副本的全部软件。请按任务选用，切勿把下面的示例连成批处理。
 
 | 操作 | 工具权限 | 结果 |
 | --- | --- | --- |
@@ -10,12 +10,12 @@
 | `trial --review-retire` | `trial`、`archive` | 只预审候选清单，在副本生成受审清单，不删除 |
 | `trial --review-retire` 另带导入文件 | `trial`、`archive`、`copy-edit` | 在副本导入并复核，生成受审清单，不删除 |
 | `trial --retire` | `trial`、`archive`、`copy-edit` | 只在副本删除、编译、保存和重开验证 |
-| `trial-download --retire` | 上一行另加 `trial-download`、`download-software` | 副本验证通过后仿真下载。若指定启停选项，另需对应的 `stop`、`start` 权限 |
-| `cleanup --retire` | `code-edit`、`copy-edit`、`trial`、`archive`、`compile` | 本次副本实际删除并验证通过后，清理离线原工程，不下载 |
+| `trial-download --retire` | 上一行另加 `trial-download`、`sim-download` | 副本验证通过后仿真下载。若指定启停选项，另需对应的 `sim-stop`、`sim-start` 权限 |
+| `cleanup --retire` | `code-edit`、`copy-edit`、`trial`、`archive`、`compile`、`save` | 本次副本实际删除并验证通过后，清理并保存整个离线原工程，不下载 |
 
-从 1.5.0 起，“副本验证”对应 `trial`，“副本修改”对应 `copy-edit`，“代码修改”对应 `code-edit`。只在副本操作时无需开启原工程的代码修改或编译权限。原工程清理需要先在新副本实际删除并验证，因此同时检查两项修改权限。
+“副本验证”对应 `trial`，“副本修改”对应 `copy-edit`，“代码修改”对应 `code-edit`。只在副本操作时无需开启原工程的代码修改、编译或保存权限。`cleanup` 需要先在新副本实际删除并验证，因此同时检查两项修改权限。
 
-两项修改权限默认禁止，可选“禁止”“每次确认”或“直接授权”。**副本和原工程中的删除一律须本人逐次确认**，即使修改权限已设为直接授权。请逐项核对确认窗口中的工程、PLC、范围、顺序及摘要。升级后原有的 `retire`、`cleanup`、`apply` 权限不会自动开启新权限。
+两项修改权限和工程保存权限默认禁止。自 1.7.0 起，全部所需权限为 `Allow` 时直接执行，包括受审删除。有 `Ask` 时，同一请求合并确认一次，有 `Deny` 或授权到期则中止。请在执行前核对工程、PLC、范围、顺序和摘要。升级后用 `permissions` 核对生效的权限，并从候选表重新预审。
 
 ## 1. 准备候选清单
 
@@ -58,13 +58,14 @@ Lab	Tag	-	Lamp	Area/Flags	Bool	%M4.0
 & $desk trial --plc Lab --review-retire Old.tsv
 ```
 
-`trial` 从本次归档还原，检查导入前基线及编译后的身份和依赖。预审通过后在本次 `trial` 目录生成 `RetireReview.tsv`。按 `ReviewOnly` 日志中的路径和 SHA-256 找到文件。四列候选表通常生成六列受审表。若有已证实的局部成员投影，日志记录 `ReviewFormat=Extended`，自动补齐占位列，生成十列受审表。七列候选表始终生成十列受审表。缺少必要证据的旧受审表必须重新预审。
+`trial` 从本次归档还原，检查导入前基线及编译后的身份和依赖。预审通过后在本次 `trial` 目录生成 `RetireReview.tsv`。按 `ReviewOnly` 日志中的路径和 SHA-256 找到文件。四列候选表通常生成六列受审表，七列候选表通常生成十列受审表。四列候选若有已证实的局部成员投影，会自动补齐占位列，生成扩展受审表。遇到下述 UDT 成员声明证据时，两种候选表都会生成十一列受审表。缺少必要证据的旧受审表必须重新预审。
 
 | 受审列 | 复核内容 |
 | --- | --- |
 | `IdentitySHA256` | 64 位大写十六进制。绑定原工程路径、CPU、PLC 和对象身份。块包括组路径、名称、种类、编号、语言、实例归属和全部[V21 块指纹](https://docs.tia.siemens.cloud/r/en-us/v21/tia-portal-openness-api-for-automation-of-engineering-workflows/tia-portal-openness-api/functions-for-accessing-the-data-of-a-plc-device/blocks/changing-blocks-using-fingerprints)。变量包括表路径、名称、类型、地址、访问标记及多语言注释 |
 | `ReferencedBy` | 按清单顺序用英文逗号连接直接引用方。块用 `Kind#Number`，类型用 `UDT#` 加转义后的名称，如 `UDT#Frame`。名称中的逗号和百分号分别编码为 `%2C` 和 `%25`。无引用填 `-`。标签必须为 `-` |
 | `OwnerReadsSHA256` | 保留原列名，现绑定实例 DB 上已证明的局部读取及写入，包括成员路径、行列、方向和重复位置。其他行填 `-` |
+| `DeclarationSHA256` | 按查询对象记录 UDT 成员声明摘要，保留位置、方向、重复次数和相关对象身份。若另查了清单外的所属 FB，该查询也计入相应实例行。没有声明证据的行填 `-` |
 
 **引用方在前。** 假定示例中 `Cycle` 调用 `Measure`，两者都使用 `State` 并调用 `Control`，`State` 是 `Control` 的实例。则 `State` 的 `ReferencedBy` 为 `OB#30,FC#10`，`Control` 的为 `OB#30,FC#10,InstanceDB#10`。重复调用同一目标只计一个引用方。即使没有调用点，也要检查实例 DB 对所属 FB 的依赖。
 
@@ -80,7 +81,20 @@ Lab	Tag	-	Lamp	Area/Flags	Bool	%M4.0
 - **位置证据。** 工具在事务外临时导出两个块的 V21 XML。只支持优化访问的单编译单元 SCL FB、简单 ASCII 标识符、双方声明一致的 `Static`、`Output` 及可展开的嵌套结构。用 `Ln`、`Cl` 精确匹配结构化 `LocalVariable`、路径和读写方向。顶层坐标在 `#`，嵌套坐标在末级成员起点。核实后记录 `Rule=LocalProjection`，单独绑定证据，删除前复查两个块的指纹、引用和位置摘要。
 - **拒绝边界。** 显式全限定实例访问、另一个实例、FB 侧另报的实际访问和外部使用者不能按局部投影折叠。缺少坐标、代理冲突、路径不全、动态局部下标、复合写入、不支持的语法或无法证明的别名都不能获得该例外。不要通过删除证据列、倒排真实环或放宽权限规避检查。
 
-人工检查 OB 的事件替代逻辑、实例数据、动态寻址、HMI、外部访问和订阅。交叉引用只能反映工具能读取的关系。核准后将受审文件原样复制到已保存的源目录，再运行 `& $desk inspect --plc Lab --retire RetireReview.tsv`。文件哈希用于比对原始字节，不能代替本人确认。
+核对 OB 的事件替代逻辑、实例数据、动态寻址、HMI、外部访问和订阅。交叉引用只能反映工具能读取的关系。核对后将受审文件原样复制到已保存的源目录，再运行 `& $desk inspect --plc Lab --retire RetireReview.tsv`。文件哈希用于比对原始字节，不能代替操作授权。
+
+### UDT 成员声明核验
+
+1.7.0 新增 UDT 成员声明核验。可在 `help` 中查找 `DeclarationSHA256` 确认程序是否包含这项变更。仍使用上面的四列或七列候选表。只预审时，执行完第 2 节的 `inspect` 和 `trial --review-retire` 后停下，核对 `ReviewOnly` 和受审表。没有生成表时，从候选表重新开始。
+
+例如实例 DB `State` 的所属 FB 为 `Control`，两者的静态成员 `Memo` 都声明为 `"Packet"`。交叉引用可能把 `Memo` 写在 `ReferencedAsName` 中，同时给出 `@"Control".Memo ▶ Data type`。工具按位置逐条检查。
+
+1. 使用方的 `InstanceType` 或类型根的反向 `TypeInstance` 必须带 `Declaration`。核实当前 PLC 根对象、对端代理、精确名称、方向及成员路径。相对名不能带别名代理、地址或其他位置。单独出现同名成员不能证明归属。显式读写和其他位置分别处理。
+2. 用本次 V21 单对象 XML 核对接口分区、成员层级、类型名及有序字段布局。实例 DB 还需要唯一所属 FB、直接根实例关系、`InstanceOfName` 及一致的成员声明子树。FC 可核对 `InOut` 和 `Temp`。全局 DB、UDT 和嵌套结构逐层核对。经过具名 UDT 时，每层都须取得对应的独立类型定义和指纹。
+3. 日志中的 `Rule=UdtDeclaration` 保留原始方向、位置和类型。示例中即使只有实例 DB 报告，仍记录 `State → Packet` 和 `Control → Packet`，并保留 `State → Control`。若全部获准退役，顺序为 `State → Control → Packet`。若保留 FB，须保留它使用的类型。中间类型的依赖见 `NestedDeclaration`。同一类型用在多个字段时，`ReferencedBy` 只列一次引用方，摘要保留每个位置。
+4. 预审通过时查找 `ReviewFormat=Declaration`。工具在两次预检、预审副本重开后核对证据。执行受审清单时在逐项删除前复核仍应存在的声明，包括只有类型侧报告的位置。事务内只复用与当前指纹匹配的本次证据，禁止补导 XML。`cleanup` 仍须通过本次副本实删复核并具备原工程修改、编译和保存权限。
+
+当前仅核验明确的相对成员路径、带引号的无命名空间类型及定长一维 UDT 数组声明，如 `Array[1..5] of "Packet"`。不解析动态下标或猜测其他语言的位置格式。缺少成员层级、类型身份、代理或一致的 XML 时停止，检查 `Check=Rejected`、`Query`、`Source`、`AliasName` 和 `ReferenceLocation`。若实际接口返回了其他形态，保留本地诊断供核查。预审失败不代表后续行已查完。
 
 ## 3. 按目标执行
 

@@ -18,11 +18,11 @@ namespace OpennessDesk
                 trial.NeedsConfirmation(policy, 0), "default reads and trial request confirmation");
             string instructions = Guide.Text(() => policy, "mock.exe");
             Check(instructions.Contains("--review-retire") && instructions.Contains("--retire") &&
-                instructions.Contains("预审不授予删除或下载权限") && instructions.Contains("每次本人确认"),
+                instructions.Contains("预审不授予删除或下载权限") && !instructions.Contains("且每次本人确认"),
                 "guide separates retirement preview, approval and trial download");
             Check(instructions.Contains("cleanup --plc <名称> --retire 受审.tsv") &&
-                instructions.Contains("原工程清理默认禁止") && instructions.Contains("code-edit、copy-edit、trial、archive、compile") &&
-                instructions.Contains("禁止附加导入、下载、启停") && instructions.Contains("允许普通导入不能跳过删除确认"),
+                instructions.Contains("code-edit、copy-edit、trial、archive、compile、save") &&
+                instructions.Contains("禁止附加导入、下载、启停") && !instructions.Contains("不能跳过删除确认"),
                 "guide distinguishes explicit original cleanup from import or retirement on a copy");
             Check(instructions.Contains("pwm-status --plc <名称>") &&
                 instructions.Contains("pwm-preview --plc <名称> <相对.tsv>") && instructions.Contains("均需 status、export 权限") &&
@@ -30,7 +30,7 @@ namespace OpennessDesk
                 instructions.Contains("pwm-verify --plc <名称> <相对.tsv> 需要 status、export、archive、trial 权限") &&
                 instructions.Contains("仅在还原副本编译硬件和软件") && instructions.Contains("不写回原工程") &&
                 instructions.Contains("pwm-apply --plc <名称> <相对.tsv>") &&
-                instructions.Contains("configure、status、export、archive、trial、compile 权限，每次本人确认") &&
+                instructions.Contains("configure、status、export、archive、trial、compile") &&
                 instructions.Contains("授权和副本核验均不能证明字段可写"),
                 "guide distinguishes read-only PWM queries, copy verification and write permissions");
             Check(instructions.Contains(Guide.PermissionRules) && instructions.Contains("混合输入两者都要") &&
@@ -53,7 +53,7 @@ namespace OpennessDesk
                 !instructions.Contains("遇到 Ask，等待"), "host permission then launch then desktop confirmation");
             Check(instructions.Contains("宿主拦截启动") && instructions.Contains("不代表获准") &&
                 instructions.Contains("不重试、不放宽权限") && instructions.Contains("不得代替操作者点击") &&
-                instructions.Contains("Modified=True") && instructions.Contains("不得代为保存或丢弃改动"),
+                instructions.Contains("Modified=True") && instructions.Contains("丢弃"),
                 "host block, desktop decision and unsaved changes are separate");
 
             var phases = new List<string>();
@@ -113,6 +113,47 @@ namespace OpennessDesk
             Check(!status.NeedsConfirmation(policy, 0) && trial.NeedsConfirmation(policy, 0), "Ask dependency remains in force");
             policy.Modes["archive"] = Mode.Deny;
             Reject<UnauthorizedAccessException>(() => trial.NeedsConfirmation(policy, 0));
+
+            // One decision covers the request, including staged inputs and all
+            // the dependencies introduced by writing back the original.
+            foreach (var request in new[] {
+                new Request(new[] { "apply", "--compile-types", "udt:A.udt", "scl:B.scl", "ua:U.xml:Server" }),
+                new Request(new[] { "compile" })
+            })
+            {
+                var direct = new Policy();
+                var keys = request.RequiredFor(direct).Select(o => o.Key).ToArray();
+                Check(keys.Contains("save") && keys.Contains("compile") && keys.Contains("archive"),
+                    "saving commands include save and archive " + request.Command);
+                int dialogs = 0;
+                void Decide()
+                {
+                    if (request.NeedsConfirmation(direct, 0))
+                        Program.ConfirmOnce(true, shown => { ++dialogs; shown(true); return true; }, _ => { });
+                }
+                foreach (var key in keys) direct.Modes[key] = Mode.Allow;
+                Decide();
+                Decide();
+                Check(dialogs == 0, "repeated requests with direct grants run without confirmation " + request.Command);
+                foreach (var key in keys)
+                {
+                    direct.Modes[key] = Mode.Ask;
+                    Decide();
+                    Check(dialogs == 1, "single Ask prompts once for " + key);
+                    dialogs = 0;
+                    direct.Modes[key] = Mode.Allow;
+                }
+                foreach (var key in keys) direct.Modes[key] = Mode.Ask;
+                Decide();
+                Check(dialogs == 1, "all Ask dependencies combined into one confirmation " + request.Command);
+                foreach (var key in keys)
+                {
+                    direct.Modes[key] = Mode.Deny;
+                    Reject<UnauthorizedAccessException>(Decide);
+                    Check(dialogs == 1, "denial blocks before any extra confirmation " + key);
+                    direct.Modes[key] = Mode.Ask;
+                }
+            }
         }
     }
 }

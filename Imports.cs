@@ -125,8 +125,9 @@ namespace OpennessDesk
         // boundary as well as when capturing the CLI request.
         internal void RequirePermissions(Request request)
         {
-            if (Count != request.Sources.Length || (Count > 0 && !request.Includes("copy-edit")) ||
-                (request.Command == "apply" && items.Any(i => !request.Includes(ImportSyntax.WritePermission(i.Kind)))))
+            bool direct = request.Command == "import";
+            if (Count != request.Sources.Length || (Count > 0 && !direct && !request.Includes("copy-edit")) ||
+                ((request.Command == "apply" || direct) && items.Any(i => !request.Includes(ImportSyntax.WritePermission(i.Kind)))))
                 throw new UnauthorizedAccessException("导入内容与已核对的修改权限不符。");
         }
 
@@ -236,12 +237,13 @@ namespace OpennessDesk
             throw new InvalidDataException("XML 对象与指定类型不符。");
         }
 
-        internal void Apply(PlcSoftware sw, DirectoryInfo staging, int start, int end, ImportRun run)
+        internal void Apply(PlcSoftware sw, DirectoryInfo staging, int start, int end, ImportRun run, Action guard = null)
         {
             RejectLink(staging.FullName);
             var before = BlockIdentities(sw.BlockGroup);
             for (int index = start; index < end; index++)
             {
+                guard?.Invoke();
                 var item = items[index];
                 run.Item(index + 1, Count, item.Kind, item.Name);
                 var file = new FileInfo(Path.Combine(staging.FullName, (index + 1).ToString("D3") + item.Extension));

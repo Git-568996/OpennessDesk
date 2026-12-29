@@ -64,8 +64,8 @@ namespace OpennessDesk
     {
         internal readonly string Key, Title, Detail;
         internal readonly bool Field;
-        internal bool ConfirmOnly => Key == "configure";
-        internal bool DefaultDeny => Field || Key == "copy-edit" || Key == "code-edit" || ConfirmOnly;
+        internal bool Simulation => Key == "trial-download" || Key.StartsWith("sim-", StringComparison.Ordinal);
+        internal bool DefaultDeny => Field || Key == "copy-edit" || Key == "code-edit" || Key == "configure" || Key == "save";
         internal Operation(string key, string title, string detail, bool field = false)
         {
             Key = key; Title = title; Detail = detail; Field = field;
@@ -107,20 +107,28 @@ namespace OpennessDesk
             new Operation("export", "导出快照", "导出程序、变量表、接口、硬件信息和地址"),
             new Operation("archive", "工程归档", "生成新的 .zap21 文件，不覆盖旧归档"),
             new Operation("trial", "副本验证", "从归档还原，在副本中预审、编译、保存和重开核对"),
-            new Operation("copy-edit", "副本修改", "仅在副本导入程序、变量或接口，删除时每次确认"),
-            new Operation("compile", "编译原工程", "先归档，再编译并保存原工程"),
-            new Operation("code-edit", "代码修改", "在原工程增改块、类型和变量。按清单删除时每次确认"),
-            new Operation("configure", "组态配置", "在原工程修改硬件组态或 OPC UA 接口，每次确认，不含下载"),
+            new Operation("copy-edit", "副本修改", "仅在还原副本导入或删除对象，不修改原工程"),
+            new Operation("compile", "编译原工程", "编译所选 PLC，保存另需工程保存权限"),
+            new Operation("code-edit", "代码修改", "在原工程新增、修改或删除块、类型和变量"),
+            new Operation("configure", "组态配置", "在原工程修改硬件组态或 OPC UA 接口，不含下载"),
+            new Operation("save", "工程保存", "保存整个原工程，包括其他 PLC 及已有的未保存修改"),
             new Operation("download-changes", "软件增量下载", "更新有变化的程序，可能立即影响运行", true),
             new Operation("download-software", "完整软件下载", "下载全部软件，可能改变数据及输出", true),
             new Operation("download-all", "硬件和软件下载", "更改设备组态与全部软件", true),
-            new Operation("trial-download", "副本仿真下载", "仅本机 Softbus，另需副本验证、归档和完整软件下载权限", true),
+            new Operation("trial-download", "副本仿真下载", "仅本机 Softbus，另需副本验证、工程归档和仿真下载权限", true),
             new Operation("stop", "下载时停机", "允许 TIA 按需停止模块，影响现场输出", true),
-            new Operation("start", "下载后启动", "允许 TIA 启动模块，可能使设备动作", true)
+            new Operation("start", "下载后启动", "允许 TIA 启动模块，可能使设备动作", true),
+            new Operation("sim-download", "仿真下载", "允许向仿真 PLC 下载增量、完整软件或硬件和软件", true),
+            new Operation("sim-stop", "仿真下载时停机", "允许 TIA 在仿真下载时按需停止虚拟 CPU", true),
+            new Operation("sim-start", "仿真下载后启动", "允许 TIA 在仿真下载后启动虚拟 CPU", true)
         };
 
         // Historical layouts are positional. Never construct them by filtering
         // the current list: changing an action must not reinterpret a saved grant.
+        internal static readonly Operation[] V10Actions = new[] {
+            "status", "export", "archive", "trial", "copy-edit", "compile", "code-edit", "configure",
+            "download-changes", "download-software", "download-all", "trial-download", "stop", "start"
+        }.Select(key => Actions.Single(a => a.Key == key)).ToArray();
         internal static readonly Operation[] V9Actions = new[] {
             "status", "export", "archive", "trial", "retire", "cleanup", "pwm-apply", "compile", "apply",
             "download-changes", "download-software", "download-all", "trial-download", "stop", "start"
@@ -272,8 +280,6 @@ namespace OpennessDesk
                     !Enum.IsDefined(typeof(Mode), Modes[a.Key])) || Until < 0 || Until > DateTime.MaxValue.Ticks ||
                 InvalidField(Project) || InvalidField(SourceRoot))
                 throw new InvalidDataException("权限配置无效。");
-            if (Actions.Any(a => a.ConfirmOnly && Modes[a.Key] == Mode.Allow))
-                throw new InvalidDataException("组态配置只能设为禁止或每次确认。");
             if (Project.Length > 0) CheckProjectPath(Project);
             if (SourceRoot.Length > 0) CheckSourcePath(SourceRoot);
             if (Project.Length > 0 || Plcs.Length > 0) CheckNames(Plcs);
@@ -345,12 +351,11 @@ namespace OpennessDesk
         {
             Mode mode = Modes[action.Key];
             if (FieldReview && action.DefaultDeny) return Mode.Deny;
-            if (action.ConfirmOnly && mode == Mode.Allow) return Mode.Deny;
             return action.Field && mode == Mode.Allow && Until != 0 && now >= Until ? Mode.Deny : mode;
         }
 
         // Legacy layout for importing existing protected settings and round-trip tests only.
-        internal const string Format = "OpennessDesk/10";
+        internal const string Format = "OpennessDesk/11";
 
         internal byte[] Encode()
         {
@@ -374,11 +379,12 @@ namespace OpennessDesk
             var actions = previous ? BeforeRetire.Where(a => a.Key != "trial-download").ToArray() :
                 lines[0] == "OpennessDesk/6" ? BeforeRetire :
                 lines[0] == "OpennessDesk/8" ? V8Actions :
-                lines[0] == "OpennessDesk/9" ? V9Actions : Actions;
+                lines[0] == "OpennessDesk/9" ? V9Actions :
+                lines[0] == "OpennessDesk/10" ? V10Actions : Actions;
             int perPlc = legacy ? 7 : 10;
             int offset = header + actions.Length;
             if ((!previous && lines[0] != "OpennessDesk/6" && lines[0] != "OpennessDesk/8" &&
-                lines[0] != "OpennessDesk/9" && lines[0] != Format) ||
+                lines[0] != "OpennessDesk/9" && lines[0] != "OpennessDesk/10" && lines[0] != Format) ||
                 lines.Length <= offset || (lines.Length - offset) % perPlc != 0)
                 throw new InvalidDataException("权限文件格式不匹配。");
             var p = new Policy { Project = lines[1], SourceRoot = lines[2],
@@ -424,9 +430,12 @@ namespace OpennessDesk
                 var entry = lines[offset++].Split('=');
                 if (entry.Length != 2 || entry[0] != action.Key || !Enum.TryParse(entry[1], out Mode mode) ||
                     !Enum.IsDefined(typeof(Mode), mode) || mode.ToString() != entry[1] ||
-                    (mode == Mode.Allow && (action.Key == "cleanup" || action.Key == "pwm-apply")))
+                    (mode == Mode.Allow && (action.Key == "cleanup" || action.Key == "pwm-apply" ||
+                        (actions == V10Actions && action.Key == "configure"))))
                     throw new InvalidDataException("权限项或值无效。");
-                // Legacy command grants are validated but confer no domain writes.
+                // v10 grants did not cover unattended deletion or staged commits.
+                // Validate each historical entry, but require a fresh editing grant.
+                if (actions == V10Actions && action.DefaultDeny && !action.Field) continue;
                 if (Modes.ContainsKey(action.Key)) Modes[action.Key] = mode;
             }
         }
@@ -462,6 +471,8 @@ namespace OpennessDesk
         internal readonly Operation[] Required;
         internal readonly string[] Sources;
         internal readonly bool Field, Download, CompileTypes, ReviewRetire;
+        internal readonly bool ExportCurrent;
+        internal readonly BridgeRequest Bridge;
         private readonly NetworkCard selectedCard;
         internal bool Discovery => Command == "adapters" || Command == "search";
         internal bool TrialDownload => Command == "trial-download";
@@ -470,7 +481,6 @@ namespace OpennessDesk
         internal bool PwmApply => Command == "pwm-apply";
         internal bool Pwm => Command == "pwm-status" || Command == "pwm-preview" || PwmVerify || PwmApply;
         internal bool Deletes => RetirePath != null && !ReviewRetire;
-        internal bool AlwaysConfirm => Deletes || (Command == "apply" && CompileTypes) || Includes("configure");
         internal bool VerifyTarget => Download || Command == "probe";
         internal bool Includes(string name) => Required.Any(op => op.Key == name);
 
@@ -482,6 +492,7 @@ namespace OpennessDesk
             var keys = new List<string>();
             switch (Command)
             {
+                case "import": case "delete": case "references": case "compile-only": case "save": break;
                 case "adapters": case "search": case "probe": case "apply": break;
                 case "status": case "export": case "archive": case "trial": case "compile":
                 case "download-changes": case "download-software": case "download-all": case "trial-download":
@@ -507,6 +518,19 @@ namespace OpennessDesk
                 rest = rest.Skip(2).ToArray();
             }
             if (rest.Contains("--plc")) throw new ArgumentException("--plc 只能在命令之后指定一次。");
+            if (Command == "export" && rest.SequenceEqual(new[] { "--current" }))
+            {
+                if (PlcName == null) throw new ArgumentException("导出当前会话须用 export --plc <名称> --current。");
+                ExportCurrent = true;
+                rest = Array.Empty<string>();
+            }
+            if (BridgeRequest.Supports(Command))
+            {
+                Bridge = new BridgeRequest(Command, PlcName, rest);
+                Sources = Bridge.Inputs;
+                Required = Bridge.Permissions.Select(k => Policy.Actions.Single(a => a.Key == k)).ToArray();
+                return;
+            }
             if (TrialDownload && PlcName == null)
                 throw new ArgumentException("副本仿真下载必须用 --plc 明确指定已绑定的 Softbus PLC。");
             if (Cleanup && (PlcName == null || rest.Length != 2 || rest[0] != "--retire"))
@@ -575,7 +599,22 @@ namespace OpennessDesk
             if (Command == "apply") keys.AddRange(new[] { "trial", "compile" });
             if (Cleanup) keys.AddRange(new[] { "trial", "archive", "compile" });
             if (Command == "apply" || Command == "compile" || Command == "trial" || Download) keys.Add("archive");
+            if (Cleanup || Command == "apply" || Command == "compile") keys.Add("save");
             Required = keys.Select(k => Policy.Actions.Single(a => a.Key == k)).ToArray();
+        }
+
+        // Command switches describe the requested action. Authorization and
+        // the confirmation window must use the grant for the actual binding.
+        internal IEnumerable<Operation> RequiredFor(Policy policy)
+        {
+            foreach (var action in Required)
+            {
+                if (!Download || policy.Kind == BindingKind.Physical) { yield return action; continue; }
+                string key = action.Key;
+                if (key.StartsWith("download-", StringComparison.Ordinal)) key = "sim-download";
+                else if (key == "stop" || key == "start") key = "sim-" + key;
+                yield return Policy.Actions.Single(op => op.Key == key);
+            }
         }
 
         // A selection made in the panel is scoped to this search. CLI searches use the saved PLC interface.
@@ -606,10 +645,8 @@ namespace OpennessDesk
                 throw new UnauthorizedAccessException("副本仿真下载仅限已完整绑定的本机 Softbus 实例。");
             if (VerifyTarget && (policy.Project.Length == 0 || !policy.HasTarget))
                 throw new UnauthorizedAccessException("请先为 " + policy.PlcName + " 绑定网络目标或 Softbus 实例。");
-            // Direct editing never waives approval of deletions, configuration
-            // writes or the extra commit made by a staged original import.
-            bool confirm = AlwaysConfirm;
-            foreach (var action in Required)
+            bool confirm = false;
+            foreach (var action in RequiredFor(policy))
             {
                 var mode = policy.Effective(action, now);
                 if (mode == Mode.Deny)

@@ -33,6 +33,67 @@ namespace OpennessDesk
             return path == expected;
         }
 
+        // BlockEdges already established the local proxies and the direction.
+        // Bind only this location. A second access on the same peer is separate.
+        internal static RetireEdge BindData(RetireEdge raw, RetireBlock query, RetireBlock other,
+            ReferenceType type, Access access, bool direct, bool identified, bool exact, int depth,
+            string path, string plc, string device, object alias, string aliasName, string address,
+            string location, string referenceLocation,
+            Func<RetireBlock, RetireBlock, string, (string Proof, string[] Via)> verify)
+        {
+            InvalidDataException Reject(string reason) => new InvalidDataException(reason + " " + raw.Evidence);
+            if (string.IsNullOrWhiteSpace(plc) || device != plc) throw Reject("数据依赖缺少同一 PLC 的证据");
+            if (!identified || !exact || other == null) throw Reject("数据依赖成员层级、名称或对象代理未核实");
+            bool forward = type == ReferenceType.InstanceType && other.Kind == "UDT";
+            bool reverse = type == ReferenceType.TypeInstance && query.Kind == "UDT";
+            bool declaration = (forward || reverse) && access == Access.Declaration;
+            // A native direct root reference has no relative declaration to resolve.
+            if (direct && declaration)
+            {
+                var instance = forward ? query : other;
+                var typeObject = forward ? other : query;
+                if (depth != 0 || (instance.Kind == "InstanceDB" && instance.InstanceOf != typeObject.Name))
+                    throw Reject("无法从直接类型关系确认 UDT 成员声明，需要完整成员位置与所属类型");
+            }
+            if (direct) return raw;
+            if (!declaration)
+            {
+                if ((query.Kind == "UDT" || query.Kind == "GlobalDB") && alias == null &&
+                    (type == ReferenceType.UsedBy || type == ReferenceType.TypeInstance) &&
+                    MemberPath(query.Name, path, depth, aliasName)) return raw;
+                throw Reject("数据依赖的访问方式或别名未核实");
+            }
+
+            var consumer = forward ? query : other;
+            var udt = forward ? other : query;
+            if (raw.From != consumer.Name || raw.To != udt.Name || raw.LocalProjection || raw.Reoriented)
+                throw Reject("UDT 声明方向与实际对象不符");
+            if (alias != null || string.IsNullOrWhiteSpace(aliasName) || !string.IsNullOrEmpty(address) ||
+                !string.IsNullOrEmpty(location))
+                throw Reject("UDT 声明需要无代理的相对成员名且不得带地址或其他位置");
+            if (forward ? !MemberPath(query.Name, path, depth, aliasName) :
+                depth != 0 || path != Uri.EscapeDataString(query.Name))
+                throw Reject("UDT 声明的源层级或相对成员路径不符");
+            string root = consumer.Kind == "InstanceDB" ? consumer.InstanceOf : consumer.Name;
+            if (string.IsNullOrWhiteSpace(root) || root.IndexOf('"') >= 0 ||
+                referenceLocation != "@\"" + root + "\"." + aliasName + " ▶ Data type")
+                throw Reject("UDT 声明位置缺少精确的声明者、成员路径或 Data type 标记");
+            (string Proof, string[] Via) proof;
+            try
+            {
+                RetireDeclarationXml.MemberParts(aliasName);
+                if (verify == null) throw new InvalidDataException("缺少声明核验服务");
+                proof = verify(consumer, udt, aliasName);
+            }
+            catch (InvalidDataException ex)
+            {
+                throw new InvalidDataException(ex.Message + " " + raw.Evidence, ex);
+            }
+            if (string.IsNullOrWhiteSpace(proof.Proof)) throw Reject("缺少 UDT 成员声明的结构化证据");
+            return new RetireEdge(consumer.Name, udt.Name, proof.Proof + " " + raw.Evidence,
+                typeDeclaration: true, via: proof.Via);
+        }
+
         internal static void RejectUnresolved(IEnumerable<RetirePlan.Row> rows, string source, params string[] labels)
         {
             foreach (var row in rows.Where(r => r.Kind == "InstanceDB" || r.Kind == "GlobalDB" || r.Kind == "UDT"))

@@ -132,7 +132,7 @@ namespace OpennessDesk
         {
             CheckCallbackTrace();
             var request = new Request(new[] { "trial-download", "--plc", p.PlcName, "--start" });
-            foreach (var op in request.Required) p.Modes[op.Key] = Mode.Allow;
+            foreach (var op in request.RequiredFor(p)) p.Modes[op.Key] = Mode.Allow;
             Field.RequireRoute(request, p, endpoint.Id);
             Reject<UnauthorizedAccessException>(() => Field.RequireRoute(request, p, null));
             Reject<UnauthorizedAccessException>(() => Field.RequireRoute(new Request(new[] { "download-software" }), p, endpoint.Id));
@@ -156,9 +156,9 @@ namespace OpennessDesk
             Func<string> send = () => { ++calls; dirty = true; return "TIA=Success errors=0 warnings=0"; };
             Func<string> callbacks = () => " StopSelected=False StartSelected=True";
             Func<string> cpu = () => { ++reads; return "Stop"; };
-            p.Modes["start"] = Mode.Deny;
+            p.Modes["sim-start"] = Mode.Deny;
             Reject<UnauthorizedAccessException>(() => DownloadAttempt.Submit(original, ready, send, callbacks, cpu, log.Add));
-            p.Modes["start"] = Mode.Allow;
+            p.Modes["sim-start"] = Mode.Allow;
             Reject<InvalidOperationException>(() => DownloadAttempt.Submit(original,
                 () => Softbus.Verify(p, new[] { endpoint }, endpoint.Id + 1), send, callbacks, cpu, log.Add));
             Check(calls == 0 && reads == 0, "revocation or replaced instance stops before submission");

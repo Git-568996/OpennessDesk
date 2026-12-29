@@ -123,7 +123,7 @@ namespace OpennessDesk
             foreach (var unit in provider.UnitGroup.SafetyUnits) Unit(unit);
         }
 
-        internal RetireBlock[] Read(bool fingerprints, string target = null)
+        internal RetireBlock[] Read(bool fingerprints, string target = null, ISet<string> witnesses = null)
         {
             guard();
             current.Clear();
@@ -141,7 +141,7 @@ namespace OpennessDesk
                         throw new InvalidDataException("UDT 名称缺失或不唯一 " + name);
                     current.Add(name, type);
                     string identity = null;
-                    if (fingerprints || name == target)
+                    if (fingerprints || name == target || witnesses?.Contains(name) == true)
                     {
                         bool selected = reserved.Contains(name);
                         string ns = type.Namespace;
